@@ -35,7 +35,8 @@ parsed, the certificate PEM contains no usable certificate
 an expired leaf fails here), the private key does not belong to the leaf
 certificate (`error.KeyCertMismatch`), or the key type can't sign
 (`error.UnsupportedKey`, e.g. P-521). Supported keys: EC P-256, EC P-384,
-RSA (2048–4096), Ed25519.
+RSA (2048–4096 bits recommended; nothing rejects smaller keys, and keys up to
+4 KiB once decoded are supported), Ed25519.
 
 **Behavior.** Everything the threaded backend does works over TLS: keep-alive,
 request/response bodies of any size, streaming (`stream`/`streamPull`/SSE),
