@@ -28,7 +28,7 @@ Key file: [`src/main.zig`](../examples/hello-service/src/main.zig).
 ## [todo-api](../examples/todo-api)
 
 A REST/CRUD JSON API. Shows **mutable shared state** done safely: `App(*Store)` with an
-atomic spinlock (`std.atomic.Value(bool)` + `cmpxchgWeak`; `std.Thread.Mutex` was removed in Zig 0.16).
+atomic spinlock (`std.atomic.Value(bool)` + `cmpxchgWeak`; `std.Thread.Mutex` was removed in Zig 0.16 and is still absent in 0.17).
 Store methods copy results into the request arena under the lock so handlers serialize
 JSON lock-free and immune to concurrent mutation.
 

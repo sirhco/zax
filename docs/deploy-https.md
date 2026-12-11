@@ -1,6 +1,6 @@
 # HTTPS in production (TLS termination at a reverse proxy)
 
-Zig 0.16.0's standard library ships a TLS **client** (`std.crypto.tls.Client`) but
+Zig 0.17's standard library ships a TLS **client** (`std.crypto.tls.Client`) but
 **no server-side TLS**. Rather than vendor a from-scratch handshake or pull in a C
 crypto library, Zax terminates TLS at a reverse proxy and serves plaintext
 HTTP/1.1 on localhost. This is the standard, audited production pattern.

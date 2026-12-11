@@ -6,6 +6,16 @@ All notable changes to zax are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-11
+
+### Changed
+
+- **Requires Zig 0.17.x** (built and tested on 0.17.1; `minimum_zig_version = "0.17.0"`). Zig 0.16 support is dropped — **v0.19.0 is the last release supporting Zig 0.16**. No public API or runtime behavior change. The port covers 0.17's removal of the `**` array-repetition operator, the struct-of-arrays `@typeInfo` layout (`param_types`, `field_names`/`field_types`), `std.Build.args` (now `Run.addPassthruArgs()`), and `EnumSet.initEmpty()` (now `.empty`). CI and release workflows pin Zig 0.17.1; the bench regression baseline is regenerated on 0.17.1; the source tree is reformatted with 0.17's `zig fmt`.
+
+### Known issues
+
+- The cross-framework benchmark's vendored httpz package under `benchmarks/cross/` does not build on Zig 0.17 yet (it still uses `b.args` and the old `@typeInfo` fields). It is outside zax's build and CI.
+
 ## [0.19.0] - 2026-06-25
 
 ### Added

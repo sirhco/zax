@@ -1,5 +1,8 @@
 # Zig 0.16.0 API ground-truth notes (Phase 0)
 
+> **Historical.** Written against Zig 0.16.0. Since v0.20.0 zax targets Zig 0.17 —
+> see [`CHANGELOG.md`](../CHANGELOG.md) `[0.20.0]` for what changed.
+
 Verified against the **installed** std at
 `/opt/homebrew/Cellar/zig/0.16.0_1/lib/zig/std` (`zig version` → `0.16.0`).
 These are the real signatures Zax builds on. Where the original request's premises

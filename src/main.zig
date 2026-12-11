@@ -1,4 +1,4 @@
-//! Zax demo server, using the Zig 0.16.0 "Juicy Main" entry point: the runtime
+//! Zax demo server, using Zig's "Juicy Main" entry point: the runtime
 //! hands us a ready allocator (`init.gpa`) and Io implementation (`init.io`).
 //! Run with `zig build run`, then:
 //!   curl localhost:8080/

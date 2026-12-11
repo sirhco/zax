@@ -10,9 +10,11 @@
 
 [![CI](https://github.com/sirhco/zax/actions/workflows/ci.yml/badge.svg)](https://github.com/sirhco/zax/actions/workflows/ci.yml)
 
-An [Axum](https://github.com/tokio-rs/axum)-style HTTP web framework for **Zig 0.16.0**.
+An [Axum](https://github.com/tokio-rs/axum)-style HTTP web framework for **Zig 0.17**.
 Typed handlers, comptime extractors, a radix router, read-only shared state, and
 graceful shutdown — built from scratch on the new `std.Io` interface.
+
+> Requires Zig 0.17.x. v0.19.0 is the last release supporting Zig 0.16.
 
 **New here?** Read [`docs/getting-started.md`](docs/getting-started.md) and run the
 standalone consumer in [`examples/hello-service/`](examples/hello-service).
@@ -52,20 +54,20 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
-## Why 0.16.0
+## Why Zig 0.17 / std.Io
 
-Zax is built on genuinely-new 0.16.0 capabilities (verified against the shipped
-compiler — see [`docs/zig016-api-notes.md`](docs/zig016-api-notes.md)):
+Zax is built on the `std.Io` interface and other capabilities verified against
+Zig 0.17.1:
 
 - **`std.Io` as an interface.** The server takes a `std.Io` value the same way
   other code takes an `Allocator`. It names no concrete backend, so the same
-  framework code runs on `Io.Threaded` (thread pool) today and a future
-  `Io.Evented` (io_uring/kqueue) unchanged — your middleware and handlers are
-  portable across the concurrency model.
+  framework code runs on `Io.Threaded` (thread pool) and on zax's own evented
+  reactor (`App.serveEvented`, epoll/kqueue) unchanged — your middleware and
+  handlers are portable across the concurrency model.
 - **"Juicy Main."** `pub fn main(init: std.process.Init)` hands you a ready
   allocator (`init.gpa`) and Io (`init.io`) — no manual GPA/event-loop setup.
 - **Comptime signature reflection.** Handlers are plain functions; Zax inspects
-  their parameter types at compile time (`@typeInfo(...).@"fn".params` +
+  their parameter types at compile time (`@typeInfo(...).@"fn".param_types` +
   `std.meta.ArgsTuple`) and wires each to an extractor. Zero runtime dispatch.
 
 ## Extractors
@@ -581,7 +583,7 @@ try app.get("/assets/*path", serveAsset);
 
 ## HTTPS
 
-std 0.16 has no server-side TLS, so terminate TLS at a reverse proxy
+std 0.17 has no server-side TLS, so terminate TLS at a reverse proxy
 (nginx/Caddy/Cloudflare) and run Zax plaintext on localhost. Enable
 `.trust_forwarded = true` and read `zax.Forwarded` for the real scheme/host/IP.
 See [`docs/deploy-https.md`](docs/deploy-https.md).
@@ -862,7 +864,7 @@ both the threaded and evented backends.
 
 **Not yet built:** in-process TLS (blocked on std — use a proxy) and HTTP/2. The evented reactor (`App.serveEvented`, epoll/kqueue) is
 shipped and opt-in; the default backend remains `Io.Threaded`. (Zax's reactor is
-its own epoll/kqueue loop — std's `Io.Evented` still can't serve TCP in 0.16.0.)
+its own epoll/kqueue loop.)
 
 A `SIGINT`/`SIGTERM` handler is not auto-installed (`Io.Threaded` uses signals
 for cancellation) — wire one to call `app.requestShutdown(io)`.

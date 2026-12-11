@@ -55,7 +55,7 @@ const exe = b.addExecutable(.{
 
 ## 4. Write the service
 
-Zax uses Zig 0.16's "Juicy Main" — the runtime hands you an allocator and an Io.
+Zax uses Zig's "Juicy Main" — the runtime hands you an allocator and an Io.
 
 ```zig
 const std = @import("std");
@@ -286,14 +286,14 @@ curl localhost:8080/greet/ada
 
 ## 6. Production HTTPS
 
-std 0.16 has no server TLS. Terminate TLS at a reverse proxy and run Zax
+std 0.17 has no server TLS. Terminate TLS at a reverse proxy and run Zax
 plaintext on localhost; enable `.trust_forwarded = true` and read `zax.Forwarded`.
 See [`deploy-https.md`](deploy-https.md).
 
 ## Next
 
 - API reference and design notes: [`../README.md`](../README.md)
-- Verified 0.16.0 primitives Zax is built on: [`zig016-api-notes.md`](zig016-api-notes.md)
+- Historical Zig 0.16.0 API notes (zax now targets 0.17): [`zig016-api-notes.md`](zig016-api-notes.md)
 - Performance: `zig build bench` runs warmup + multi-sample benchmarks (median ns/op ± stddev) plus a
   memory section reporting `bytes/req` (allocator pressure per request, incl. amortized per-connection
   buffers) and process `peak RSS` in MB. Micros cover parse, routing (static/param/wildcard/nested),
