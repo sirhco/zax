@@ -583,10 +583,30 @@ try app.get("/assets/*path", serveAsset);
 
 ## HTTPS
 
-std 0.17 has no server-side TLS, so terminate TLS at a reverse proxy
-(nginx/Caddy/Cloudflare) and run Zax plaintext on localhost. Enable
-`.trust_forwarded = true` and read `zax.Forwarded` for the real scheme/host/IP.
-See [`docs/deploy-https.md`](docs/deploy-https.md).
+Zax can terminate TLS itself: `app.serveTls` serves HTTP/1.1 (and `wss://`)
+over TLS 1.3 on the threaded backend, using the pinned pure-Zig
+[ianic/tls.zig](https://github.com/ianic/tls.zig) package (ALPN `http/1.1`).
+Certificate and key are PEM, from a file path (relative to the process cwd) or
+from bytes:
+
+```zig
+try app.serveTls(io, .{ .ip4 = .unspecified(8443) }, .{
+    .cert = .{ .path = "/etc/zax/fullchain.pem" }, // leaf first
+    .key = .{ .path = "/etc/zax/privkey.pem" },    // PKCS#8 or SEC1 EC
+});
+// or embedded: .{ .cert = .{ .pem = @embedFile("cert.pem") }, .key = .{ .pem = key_bytes } }
+```
+
+`serveTls` fails before binding if the files can't be read/parsed or the key
+doesn't match the certificate. Handlers see `ctx.secure == true` and
+`zax.Forwarded` reports `https`. Limits: threaded backend only (not
+`serveEvented`), TLS 1.3 only, one certificate (no SNI), no mTLS, no hot
+reload, no 0-RTT/session resumption; ~33 KiB of extra buffers per TLS
+connection. **A reverse proxy (nginx/Caddy/Cloudflare) terminating TLS in front
+of plaintext `serve` is still the recommended production setup** — enable
+`.trust_forwarded = true` and read `zax.Forwarded` for the real
+scheme/host/IP. Both, plus an HTTP→HTTPS redirect recipe, are in
+[`docs/deploy-https.md`](docs/deploy-https.md).
 
 ## Run
 
@@ -847,8 +867,8 @@ core protocol; cross-connection broadcast is a future addition.
 ## Status & limitations
 
 A focused HTTP/1.1 framework. **Shipped:** routing, comptime extractors,
-keep-alive, middleware, graceful drain, HTTPS via reverse-proxy termination
-(forwarded-header trust), request size limits, read/idle timeouts, and full
+keep-alive, middleware, graceful drain, HTTPS via native TLS 1.3 (`serveTls`,
+threaded backend) or reverse-proxy termination (forwarded-header trust), request size limits, read/idle timeouts, and full
 standard HTTP status support (the `Status` enum covers all IANA-registered codes;
 `Response.fromCode(u16)` handles non-standard codes; the `zax.Error` set covers
 all common handler-facing statuses).
@@ -862,7 +882,7 @@ Streaming is full-featured: push (`stream`/`sse`) and pull
 inbound chunked request-body decoding, and a not-ready backoff + idle cap — on
 both the threaded and evented backends.
 
-**Not yet built:** in-process TLS (blocked on std — use a proxy) and HTTP/2. The evented reactor (`App.serveEvented`, epoll/kqueue) is
+**Not yet built:** HTTP/2, and TLS on the evented backend (`serveTls` is threaded-only). The evented reactor (`App.serveEvented`, epoll/kqueue) is
 shipped and opt-in; the default backend remains `Io.Threaded`. (Zax's reactor is
 its own epoll/kqueue loop.)
 

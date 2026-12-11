@@ -6,6 +6,21 @@ All notable changes to zax are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-11
+
+### Added
+
+- **Native TLS (threaded backend): `App.serveTls(io, addr, zax.Tls)`** serves HTTP/1.1 and `wss://` over TLS 1.3 using the pure-Zig [ianic/tls.zig](https://github.com/ianic/tls.zig) package, pinned to commit `99a8cd4` in `build.zig.zon` (zax's first package dependency; offline builds: `zig build --fetch`). Certificate and key are PEM from a path (resolved against the cwd) or from bytes: `zax.Tls{ .cert, .key }` with `zax.TlsSource = union(enum) { path, pem }`. The pair is loaded and validated **before binding**: unreadable/unparsable input, a certificate PEM with no usable certificate (`error.NoCertificate`; std drops expired certificates), a private key that does not match the leaf certificate (`error.KeyCertMismatch`), or an unsupported key (`error.UnsupportedKey`) all fail startup. EC P-256/P-384, RSA, and Ed25519 keys are supported. ALPN advertises `http/1.1`. Keep-alive, large bodies, streaming/SSE, WebSocket, timeouts, and terminal 408/400/413/431 responses all work over TLS; connections end with close_notify. The whole handshake is bounded by one absolute deadline (`read_timeout_ms`, else `idle_timeout_ms`); failed handshakes close silently without invoking observers. About 33 KiB of extra buffers per TLS connection; plain connections are unaffected.
+- **`Context.secure`** — true on `serveTls` connections. `zax.Forwarded` reports `scheme = "https"` on them when `trust_forwarded` is off; with it on, `X-Forwarded-Proto` still wins and a missing header falls back to the connection's scheme.
+
+### Changed
+
+- `build.zig` pins the unit-test run step's working directory to the build root (so tests can open repo-relative fixtures from any invocation directory). `zig-pkg/` (Zig 0.17's project-local package directory) is git-ignored.
+
+### Notes
+
+- Limits of `serveTls`: threaded backend only (`serveEvented` is unchanged and has no TLS option), TLS 1.3 only, a single certificate (no SNI), no mTLS, no hot reload, no session resumption/0-RTT. A TLS-terminating reverse proxy remains the recommended production setup; see `docs/deploy-https.md` (now also documents `serveTls` and an HTTP→HTTPS redirect recipe).
+
 ## [0.20.0] - 2026-12-11
 
 ### Changed

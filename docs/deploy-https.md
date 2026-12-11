@@ -1,9 +1,98 @@
-# HTTPS in production (TLS termination at a reverse proxy)
+# HTTPS in production
 
-Zig 0.17's standard library ships a TLS **client** (`std.crypto.tls.Client`) but
-**no server-side TLS**. Rather than vendor a from-scratch handshake or pull in a C
-crypto library, Zax terminates TLS at a reverse proxy and serves plaintext
-HTTP/1.1 on localhost. This is the standard, audited production pattern.
+Zax offers two ways to serve HTTPS:
+
+- **Reverse proxy (recommended for production).** Terminate TLS at
+  nginx/Caddy/Cloudflare and serve plaintext HTTP/1.1 on localhost. This is the
+  standard, audited pattern, gives you automatic certificates, HTTP/2 to
+  clients, and works with both backends.
+- **Native TLS (`App.serveTls`).** Zax terminates TLS 1.3 itself on the
+  threaded backend, using the pure-Zig [ianic/tls.zig](https://github.com/ianic/tls.zig)
+  package pinned in `build.zig.zon` (Zig 0.17's std has a TLS client but no
+  TLS server). Good for internal services, development, and single-binary
+  deployments.
+
+## Native TLS: `serveTls`
+
+```zig
+var app = try zax.App(*const Db).init(init.gpa, &db, .{});
+defer app.deinit(); // frees the loaded certificate/key
+// ...routes...
+try app.serveTls(init.io, .{ .ip4 = .unspecified(8443) }, .{
+    .cert = .{ .path = "/etc/zax/fullchain.pem" }, // PEM chain, leaf first
+    .key = .{ .path = "/etc/zax/privkey.pem" },    // PEM PKCS#8 or SEC1 "EC PRIVATE KEY"
+});
+```
+
+Each of `cert`/`key` is a `zax.TlsSource`: `.{ .path = "..." }` (resolved
+against the process cwd) or `.{ .pem = bytes }` (e.g. `@embedFile`, or a secret
+read from your secret store). Both kinds go through the same parser.
+
+**Startup checks.** `serveTls` loads the pair *before* binding. It returns an
+error (and the port stays free) if a file can't be read, the PEM can't be
+parsed, the certificate PEM contains no usable certificate
+(`error.NoCertificate` — note std silently drops **expired** certificates, so
+an expired leaf fails here), the private key does not belong to the leaf
+certificate (`error.KeyCertMismatch`), or the key type can't sign
+(`error.UnsupportedKey`, e.g. P-521). Supported keys: EC P-256, EC P-384,
+RSA (2048–4096), Ed25519.
+
+**Behavior.** Everything the threaded backend does works over TLS: keep-alive,
+request/response bodies of any size, streaming (`stream`/`streamPull`/SSE),
+WebSocket (`wss://`), timeouts and 408/400/413/431. The server offers ALPN
+`http/1.1`. Handlers see `ctx.secure == true`, and `zax.Forwarded` reports
+`scheme = "https"` (with `trust_forwarded`, an `X-Forwarded-Proto` header still
+wins; a missing one falls back to `https`). Connections end with a
+close_notify.
+
+**Handshake deadline.** The whole TLS handshake must finish within
+`read_timeout_ms` (or `idle_timeout_ms` if that is 0; unbounded only if both
+are 0), measured once from accept — a client trickling bytes cannot extend it.
+A failed or timed-out handshake closes the connection silently: no HTTP bytes,
+no access-log/observer record. Plaintext HTTP sent to a TLS port gets no
+response and is closed by that deadline.
+
+**Limits.** Threaded backend only (`serveEvented` has no TLS option); TLS 1.3
+only; one certificate (no SNI / multiple certificates); no client certificates
+(mTLS); no hot certificate reload (restart to rotate); no session resumption or
+0-RTT; no HTTP/2. Each TLS connection allocates about 33 KiB of extra buffers
+(`max_in_flight` bounds the total). Key-file permissions are not checked.
+
+**Building.** `zig build` now needs the tls.zig package in Zig's cache: on a
+networked machine this is automatic; for offline builds run `zig build --fetch`
+once while online.
+
+### Redirect HTTP → HTTPS
+
+Run a second, plain app on port 80 whose only job is a 301 to the HTTPS origin
+(a middleware short-circuits every request; the fallback makes it run for
+unmatched paths too):
+
+```zig
+const Redirect = zax.App(void);
+
+fn toHttps(ctx: *const Redirect.Context, _: *Redirect.Next) anyerror!zax.Response {
+    const host = ctx.req.header("host") orelse "example.com";
+    const name = host[0 .. std.mem.indexOfScalar(u8, host, ':') orelse host.len]; // drop :80
+    const loc = try std.fmt.allocPrint(ctx.arena, "https://{s}{s}", .{ name, ctx.req.target });
+    return zax.Response.fromStatus(.moved_permanently).withHeader(ctx.arena, "location", loc);
+}
+fn unreachableHandler() zax.Response {
+    return zax.Response.fromStatus(.not_found);
+}
+
+// in main, next to app.serveTls(io, :443, ...):
+var redirect = try Redirect.init(init.gpa, {}, .{});
+defer redirect.deinit();
+try redirect.use(&toHttps);
+try redirect.fallback(unreachableHandler);
+var redirect_fut = io.async(Redirect.serve, .{ &redirect, io, .{ .ip4 = .unspecified(80) } });
+defer _ = redirect_fut.cancel(io);
+```
+
+(If HTTPS is on a non-default port, append it to `name`.)
+
+## Reverse proxy (recommended)
 
 ```
 client ──HTTPS──▶  nginx / Caddy / Cloudflare  ──HTTP──▶  Zax (127.0.0.1:8080)
@@ -11,7 +100,13 @@ client ──HTTPS──▶  nginx / Caddy / Cloudflare  ──HTTP──▶  Za
                     sets X-Forwarded-*)
 ```
 
-## 1. Bind Zax to localhost only
+```
+client ──HTTPS──▶  nginx / Caddy / Cloudflare  ──HTTP──▶  Zax (127.0.0.1:8080)
+                   (terminates TLS,
+                    sets X-Forwarded-*)
+```
+
+### 1. Bind Zax to localhost only
 
 The proxy is the only thing that should reach Zax. Bind to `127.0.0.1` and enable
 forwarded-header trust **only because** a proxy you control sits in front:
@@ -35,7 +130,7 @@ fn whoami(f: zax.Forwarded) zax.Response {
 }
 ```
 
-## 2a. Caddy (automatic TLS)
+### 2a. Caddy (automatic TLS)
 
 Caddy obtains and renews Let's Encrypt certs automatically.
 
@@ -48,7 +143,7 @@ api.example.com {
 Caddy sets `X-Forwarded-Proto`, `X-Forwarded-Host`, and `X-Forwarded-For` by
 default — nothing else to configure.
 
-## 2b. nginx
+### 2b. nginx
 
 ```nginx
 server {
@@ -80,7 +175,7 @@ server {
 `proxy_http_version 1.1` + `Connection ""` lets nginx reuse Zax's keep-alive
 connections upstream.
 
-## Notes
+### Notes
 
 - Zax's `X-Forwarded-For` parsing takes the **first hop** as the originating
   client. Ensure your proxy appends (not overwrites) so spoofed values from
@@ -90,6 +185,5 @@ connections upstream.
   conditional requests return `304` and responses are gzipped at the origin.
   Rate limiting (`zax.rateLimit`) keys on the proxied client IP — it relies on
   `trust_forwarded = true` and the `X-Forwarded-For` first hop above.
-- In-process TLS (a `TlsStream` wrapping `Io.net.Stream`) is a candidate for a
-  future Zax version if/when std ships a TLS server, or via an optional C-crypto
-  build flag — out of scope today.
+- Native TLS (`serveTls`, above) and a proxy are independent: behind a proxy
+  use plain `serve` and `trust_forwarded`.
