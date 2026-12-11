@@ -440,8 +440,8 @@ pub fn handshakeTimeout(read_timeout_ms: u32, idle_timeout_ms: u32) Io.Timeout {
 }
 
 /// An `Io.Reader` over a socket. Every receive uses `deadline` (set by the
-/// caller: an absolute `.deadline` during the handshake, a per-receive `.duration`
-/// afterwards). On failure, `last` records why: `.timeout`, or `.closed` for
+/// caller: one absolute `.deadline` for the whole handshake, then one per
+/// `TlsConn.recv` call). On failure, `last` records why: `.timeout`, or `.closed` for
 /// EOF and every other error. tls.zig only sees `ReadFailed`/`EndOfStream`.
 pub const SocketReader = struct {
     io: Io,
@@ -546,11 +546,14 @@ pub const TlsConn = struct {
         self.established = true;
     }
 
-    /// Read decrypted bytes into `buf`; each socket receive uses `timeout`.
-    /// `Timeout` only when the socket timed out; EOF, close_notify, and every
-    /// TLS/socket error are `Closed`. Skips empty application-data records.
+    /// Read decrypted bytes into `buf`. `timeout` bounds the whole call: it is
+    /// turned into one absolute deadline at entry and every socket receive in
+    /// the loop uses it, so records that yield no plaintext (empty
+    /// application data, KeyUpdate, NewSessionTicket) cannot extend it
+    /// (`.none` stays unbounded). `Timeout` only when the socket timed out;
+    /// EOF, close_notify, and every TLS/socket error are `Closed`.
     pub fn recv(self: *TlsConn, buf: []u8, timeout: Io.Timeout) error{ Timeout, Closed }!usize {
-        self.reader.deadline = timeout;
+        self.reader.deadline = timeout.toDeadline(self.reader.io);
         self.reader.last = .none;
         while (true) {
             const n = self.conn.read(buf) catch
