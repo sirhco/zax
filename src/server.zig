@@ -447,9 +447,16 @@ pub fn App(comptime AppState: type) type {
         /// missing/unparsable file or a key that does not match the leaf
         /// certificate returns an error before the port is bound. Then binds
         /// and runs the same accept loop as `serve`. The pair is owned by the
-        /// App and freed by `deinit`.
+        /// App and freed by `deinit`. If binding fails, the pair is freed and
+        /// cleared again, so a later `serve` on the same App stays plaintext.
+        /// Calling `serveTls` (or `serve`) again while this App is serving
+        /// is unsupported.
         pub fn serveTls(self: *Self, io: Io, addr: net.IpAddress, cfg: tls_mod.Tls) !void {
             try self.loadTls(io, cfg);
+            errdefer if (self.tls_pair) |*p| {
+                p.deinit(self.gpa);
+                self.tls_pair = null;
+            };
             try self.bind(io, addr);
             self.acceptLoop(io);
         }
@@ -4885,4 +4892,21 @@ test "tls: serveTls fails before binding on a bad pair; no leaks" {
     var a = addr;
     var srv = try a.listen(io, .{});
     srv.socket.close(io);
+}
+
+test "tls: serveTls bind failure clears the loaded pair (later serve stays plaintext)" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "" };
+    const port: u16 = 18314;
+    var addr: net.IpAddress = .{ .ip4 = .loopback(port) };
+    // Occupy the port so serveTls's bind (after a successful loadTls) fails.
+    var blocker = try addr.listen(io, .{});
+    defer blocker.socket.close(io);
+    var app = try TestApp.init(testing.allocator, &db, .{});
+    defer app.deinit();
+    try testing.expectError(error.AddressInUse, app.serveTls(io, addr, tls_fx.ec_pem));
+    try testing.expect(app.tls_pair == null);
+    try testing.expect(app.server == null);
 }
