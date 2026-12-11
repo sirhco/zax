@@ -4855,6 +4855,40 @@ test "tls: oversized head -> 431 through the TLS writer, then close_notify" {
     }
 }
 
+test "tls: post-handshake read timeout -> 408 through the TLS writer, then close_notify" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "" };
+    var app = try TestApp.init(testing.allocator, &db, .{ .read_timeout_ms = 300 });
+    defer app.deinit();
+    try app.get("/", pingHandler);
+    const port: u16 = 18315;
+    var loop_fut = try startTlsTestApp(io, &app, port, tls_fx.ec_pem);
+    // Deferred so a failed expectation still drains (a skipped await would
+    // hang threaded.deinit).
+    defer {
+        app.requestShutdown(io);
+        loop_fut.await(io);
+    }
+
+    {
+        const c = try TlsTestClient.connect(io, port, .{ .strict_close_notify = true });
+        defer c.deinit(io);
+        // Handshake done; now a partial head that never completes.
+        try c.send("GET / HTTP/1.1\r\n");
+        const t0 = nowNs(io);
+        var o: [1024]u8 = undefined;
+        const r = readResp(c.reader(), &o);
+        const ms = @divTrunc(nowNs(io) - t0, 1_000_000);
+        try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 408"));
+        try testing.expect(ms < 2000);
+        // strict_close_notify: a bare TCP close would be TlsConnectionTruncated.
+        var tail: [64]u8 = undefined;
+        try testing.expectEqual(@as(usize, 0), try c.conn.read(&tail));
+    }
+}
+
 test "tls: serveTls fails before binding on a bad pair; no leaks" {
     var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
     defer threaded.deinit();
