@@ -2,7 +2,7 @@
     .name = .file_upload,
     .version = "0.0.0",
     .fingerprint = 0xafaac0a0ed0d823d, // Changing this has security and trust implications.
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.0",
     .dependencies = .{
         // Depend on Zax. This example uses a local path so it tracks this repo;
         // a real consumer would run `zig fetch --save git+https://…/zax` which
