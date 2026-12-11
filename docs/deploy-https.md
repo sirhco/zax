@@ -87,7 +87,7 @@ defer redirect.deinit();
 try redirect.use(&toHttps);
 try redirect.fallback(unreachableHandler);
 var redirect_fut = io.async(Redirect.serve, .{ &redirect, io, .{ .ip4 = .unspecified(80) } });
-defer _ = redirect_fut.cancel(io);
+defer redirect_fut.cancel(io) catch {};
 ```
 
 (If HTTPS is on a non-default port, append it to `name`.)
