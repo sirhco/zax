@@ -68,15 +68,19 @@ once while online.
 
 Run a second, plain app on port 80 whose only job is a 301 to the HTTPS origin
 (a middleware short-circuits every request; the fallback makes it run for
-unmatched paths too):
+unmatched paths too). The redirect uses a fixed canonical host, never the
+client's `Host` header, and only an origin-form path:
 
 ```zig
 const Redirect = zax.App(void);
+/// Your HTTPS origin's host (add ":8443" if HTTPS is on a non-default port).
+const canonical_host = "example.com";
 
 fn toHttps(ctx: *const Redirect.Context, _: *Redirect.Next) anyerror!zax.Response {
-    const host = ctx.req.header("host") orelse "example.com";
-    const name = host[0 .. std.mem.indexOfScalar(u8, host, ':') orelse host.len]; // drop :80
-    const loc = try std.fmt.allocPrint(ctx.arena, "https://{s}{s}", .{ name, ctx.req.target });
+    // Origin-form only: an absolute-form ("http://...") or "*" target becomes "/".
+    const t = ctx.req.target;
+    const path = if (t.len > 0 and t[0] == '/') t else "/";
+    const loc = try std.fmt.allocPrint(ctx.arena, "https://" ++ canonical_host ++ "{s}", .{path});
     return zax.Response.fromStatus(.moved_permanently).withHeader(ctx.arena, "location", loc);
 }
 fn unreachableHandler() zax.Response {
@@ -91,8 +95,6 @@ try redirect.fallback(unreachableHandler);
 var redirect_fut = io.async(Redirect.serve, .{ &redirect, io, .{ .ip4 = .unspecified(80) } });
 defer redirect_fut.cancel(io) catch {};
 ```
-
-(If HTTPS is on a non-default port, append it to `name`.)
 
 ## Reverse proxy (recommended)
 
