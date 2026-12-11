@@ -38,6 +38,9 @@ pub fn build(b: *std.Build) void {
         b.option(bool, "trace-latency", "Enable compile-time phase timers in handleConn (default: false)") orelse false,
     );
 
+    // Pure-Zig TLS 1.3 (ianic/tls.zig), pinned in build.zig.zon; used by serveTls.
+    const tls_dep = b.dependency("tls", .{ .target = target, .optimize = optimize });
+
     const mod = b.addModule("zax", .{
         // The root source file is the "entry point" of this module. Users of
         // this module will only be able to access public declarations contained
@@ -51,6 +54,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
     mod.addOptions("build_options", opts);
+    mod.addImport("tls", tls_dep.module("tls"));
 
     // Here we define an executable. An executable needs to have a root module
     // which needs to expose a `main` function. While we could add a main function
