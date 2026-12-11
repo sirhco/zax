@@ -89,6 +89,10 @@ pub const WsConn = ws.WsConn;
 pub const WsHandler = ws.Handler;
 pub const WebSocket = @import("extract/websocket.zig").WebSocket;
 
+// --- Native TLS (threaded backend: App.serveTls) ---
+pub const Tls = @import("tls.zig").Tls;
+pub const TlsSource = @import("tls.zig").TlsSource;
+
 // --- Server (Phase 4) ---
 pub const server = @import("server.zig");
 pub const App = server.App;
