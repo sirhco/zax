@@ -92,6 +92,7 @@ pub fn etag(comptime Ctx: type, comptime config: Etag) middleware.Chain(Ctx).Mid
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+const repeat = @import("test_util.zig").repeat;
 
 test "matches: exact strong match" {
     try testing.expect(matches("\"abc\"", "\"abc\""));
@@ -330,7 +331,7 @@ test "etag+compress: etag is over compressed bytes; 304 on INM match" {
     const a = arena.allocator();
 
     // Highly compressible body, well above compress's min_length (1024).
-    const body = "a" ** 4096;
+    const body = repeat("a", 4096);
 
     const C = middleware.Chain(TestCtx);
     const mws = [_]C.Middleware{

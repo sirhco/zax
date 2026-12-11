@@ -109,6 +109,7 @@ fn parseVersion(tok: []const u8) ParseError!u8 {
 // Tests
 // ----------------------------------------------------------------------------
 const testing = std.testing;
+const repeat = @import("../test_util.zig").repeat;
 
 fn parseFixture(buf: []const u8, hs: *[request.max_headers]Header) ParseError!Parsed {
     return parseHead(buf, hs);
@@ -190,7 +191,7 @@ test "fuzz: parseHead never panics on arbitrary input" {
         "POST /e HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello",
         "POST /e HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
         "BADLINE",
-        "GET / HTTP/1.1\r\n" ++ ("X: y\r\n" ** 80) ++ "\r\n",
+        "GET / HTTP/1.1\r\n" ++ repeat("X: y\r\n", 80) ++ "\r\n",
         "",
     } });
 }

@@ -71,7 +71,7 @@ pub fn Router(comptime Handler: type) type {
                 return .{ .found = .{ .handler = handler, .params = m.params } };
             }
             // Path exists but not for this method: report 405 + allowed set.
-            var allowed = MethodSet.initEmpty();
+            var allowed: MethodSet = .empty;
             inline for (std.meta.tags(Method)) |tag| {
                 if (m.value.entries.get(tag) != null) allowed.insert(tag);
             }

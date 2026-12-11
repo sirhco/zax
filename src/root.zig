@@ -115,4 +115,5 @@ test {
     // Pull every module into analysis so their `test` blocks run under
     // `zig build test`.
     std.testing.refAllDecls(@This());
+    _ = @import("test_util.zig");
 }

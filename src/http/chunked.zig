@@ -142,6 +142,7 @@ pub fn decodeInPlace(buf: []u8, max: usize) DecodeResult {
 }
 
 const testing = std.testing;
+const repeat = @import("../test_util.zig").repeat;
 
 test "ChunkedWriter frames each flush as a chunk + finish emits terminator" {
     var under_buf: [128]u8 = undefined;
@@ -179,7 +180,7 @@ test "writeChunk frames hex length + CRLFs" {
 test "writeChunk uses lowercase hex for larger lengths" {
     var buf: [64]u8 = undefined;
     var w = Writer.fixed(&buf);
-    const data = "x" ** 26; // 26 = 0x1a
+    const data = repeat("x", 26); // 26 = 0x1a
     try writeChunk(&w, data);
     try testing.expect(std.mem.startsWith(u8, w.buffered(), "1a\r\n"));
     try testing.expect(std.mem.endsWith(u8, w.buffered(), "\r\n"));

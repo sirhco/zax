@@ -971,7 +971,7 @@ fn testConnect(port: u16) !i32 {
         .family = std.posix.AF.INET,
         .port = std.mem.nativeToBig(u16, port),
         .addr = std.mem.nativeToBig(u32, 0x7F000001),
-        .zero = [_]u8{0} ** 8,
+        .zero = @splat(0),
     };
     const ok: bool = if (builtin.os.tag == .linux) blk: {
         const rc = linux.connect(@intCast(fd), @ptrCast(&sa_in), @sizeOf(std.posix.sockaddr.in));
@@ -1315,7 +1315,7 @@ test "worker: write-stall deadline — server reaps a peer that stops reading" {
         .family = std.posix.AF.INET,
         .port = std.mem.nativeToBig(u16, port),
         .addr = std.mem.nativeToBig(u32, 0x7F000001),
-        .zero = [_]u8{0} ** 8,
+        .zero = @splat(0),
     };
     const connect_rc = linux.connect(@intCast(cfd), @ptrCast(&sa_in), @sizeOf(std.posix.sockaddr.in));
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(connect_rc));

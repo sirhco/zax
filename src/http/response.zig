@@ -444,6 +444,7 @@ pub fn intoResponse(value: anytype) Response {
 // Tests
 // ----------------------------------------------------------------------------
 const testing = std.testing;
+const repeat = @import("../test_util.zig").repeat;
 
 fn serialize(buf: []u8, r: Response) []const u8 {
     var w = Writer.fixed(buf);
@@ -759,7 +760,7 @@ test "ssePull: comment framed; not_ready → chunk 0; done" {
 test "ssePull: event larger than the buffer → err" {
     const Ctx = struct {
         fn next(_: *@This()) SsePull {
-            return .{ .event = .{ .data = "x" ** 200 } };
+            return .{ .event = .{ .data = repeat("x", 200) } };
         }
     };
     var ctx = Ctx{};

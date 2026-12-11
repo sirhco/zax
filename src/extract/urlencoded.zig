@@ -12,18 +12,19 @@ const url = @import("../url.zig");
 pub fn bind(comptime T: type, source: []const u8, arena: std.mem.Allocator) !T {
     if (@typeInfo(T) != .@"struct") @compileError("urlencoded.bind: T must be a struct");
     var v: T = undefined;
-    inline for (@typeInfo(T).@"struct".fields) |f| {
-        const raw = find(source, f.name);
-        switch (@typeInfo(f.type)) {
+    const si = @typeInfo(T).@"struct";
+    inline for (si.field_names, si.field_types) |name, FT| {
+        const raw = find(source, name);
+        switch (@typeInfo(FT)) {
             .optional => |o| {
-                @field(v, f.name) = if (raw) |r|
+                @field(v, name) = if (raw) |r|
                     try scalar.parse(o.child, try url.decode(arena, r, true))
                 else
                     null;
             },
             else => {
                 const r = raw orelse return error.MissingField;
-                @field(v, f.name) = try scalar.parse(f.type, try url.decode(arena, r, true));
+                @field(v, name) = try scalar.parse(FT, try url.decode(arena, r, true));
             },
         }
     }

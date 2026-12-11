@@ -1118,6 +1118,7 @@ fn terminalResponse(io: Io, w: *Io.Writer, e: RequestError) void {
 // Tests  (real Io.Threaded, loopback sockets)
 // ----------------------------------------------------------------------------
 const testing = std.testing;
+const repeat = @import("test_util.zig").repeat;
 const Path = @import("extract/path.zig").Path;
 const State = @import("extract/state.zig").State;
 const Forwarded = @import("extract/forwarded.zig").Forwarded;
@@ -1921,7 +1922,7 @@ test "limits: oversized header block returns 431" {
     var loop_fut = startTestApp(io, &app, port);
 
     var rb: [2048]u8 = undefined;
-    const long = "GET / HTTP/1.1\r\nX-Long: " ++ ("a" ** 120) ++ "\r\n\r\n";
+    const long = "GET / HTTP/1.1\r\nX-Long: " ++ repeat("a", 120) ++ "\r\n\r\n";
     const r = doRequest(io, port, long, &rb);
     try testing.expect(std.mem.indexOf(u8, r, "431 Request Header Fields Too Large") != null);
 
@@ -2611,7 +2612,7 @@ test "validRid accepts safe tokens, rejects unsafe" {
     try testing.expect(!validRid("bad id"));   // space
     try testing.expect(!validRid("a\r\nb"));   // CRLF
     try testing.expect(!validRid("a/b"));      // slash
-    try testing.expect(!validRid("x" ** 129)); // too long
+    try testing.expect(!validRid(repeat("x", 129))); // too long
 }
 
 test "setNoDelay enables TCP_NODELAY on a socket" {
@@ -3019,7 +3020,7 @@ fn sevConnect(fd: i32, port: u16) bool {
         .family = std.posix.AF.INET,
         .port = std.mem.nativeToBig(u16, port),
         .addr = std.mem.nativeToBig(u32, 0x7F000001),
-        .zero = [_]u8{0} ** 8,
+        .zero = @splat(0),
     };
     if (builtin.os.tag == .linux) {
         const rc = std.os.linux.connect(@intCast(fd), @ptrCast(&sa_in), @sizeOf(std.posix.sockaddr.in));
@@ -3680,7 +3681,7 @@ test "e2e: OPTIONS on GET-only route without CORS still returns 405 with allow h
 }
 
 fn bigHandler() Response {
-    return Response.text("x" ** 2000);
+    return Response.text(repeat("x", 2000));
 }
 fn smallHandler() Response {
     return Response.text("hi");
