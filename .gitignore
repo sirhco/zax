@@ -1,5 +1,7 @@
 .zig-cache/
 zig-out/
+# Zig 0.17 unpacks fetched package dependencies (tls.zig) into the project
+zig-pkg/
 *.o
 
 # macOS
@@ -12,6 +14,7 @@ trace-*.log
 # Example app build artifacts
 examples/*/.zig-cache/
 examples/*/zig-out/
+examples/*/zig-pkg/
 
 # Local-only planning artifacts (spec/plan docs from the dev workflow)
 docs/superpowers/
