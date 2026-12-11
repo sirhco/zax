@@ -83,7 +83,7 @@ pub fn StoreT(comptime config: RateLimit) type {
             last_refill_ns: i128 = 0,
         };
 
-        slots: [config.max_keys]Slot = .{Slot{}} ** config.max_keys,
+        slots: [config.max_keys]Slot = @splat(Slot{}),
         locked: std.atomic.Value(bool) = .init(false),
 
         // --- spinlock (verbatim from src/observe.zig:53-57) ---

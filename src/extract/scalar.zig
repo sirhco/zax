@@ -11,7 +11,7 @@ pub fn parse(comptime T: type, s: []const u8) ParseError!T {
         .float => std.fmt.parseFloat(T, s) catch error.InvalidScalar,
         .bool => parseBool(s) orelse error.InvalidScalar,
         .@"enum" => std.meta.stringToEnum(T, s) orelse error.InvalidEnum,
-        .pointer => |p| if (T == []const u8 or (p.size == .slice and p.child == u8 and p.is_const))
+        .pointer => |p| if (T == []const u8 or (p.size == .slice and p.child == u8 and p.attrs.@"const"))
             s
         else
             @compileError("unsupported scalar pointer type: " ++ @typeName(T)),

@@ -71,7 +71,7 @@ pub const Status = enum(u16) {
     _,
 
     pub fn code(s: Status) u16 {
-        return @intFromEnum(s);
+        return @backingInt(s);
     }
 
     pub fn reason(s: Status) []const u8 {
@@ -223,7 +223,7 @@ pub const Response = struct {
     /// Build a bare response with an arbitrary numeric status (for codes outside the
     /// named set — proxies, custom). Named codes should prefer `fromStatus`.
     pub fn fromCode(code: u16) Response {
-        return .{ .status = @enumFromInt(code) };
+        return .{ .status = @fromBackingInt(@intCast(code)) };
     }
 
     /// A redirect to `location` with the given 3xx status.
@@ -444,6 +444,7 @@ pub fn intoResponse(value: anytype) Response {
 // Tests
 // ----------------------------------------------------------------------------
 const testing = std.testing;
+const repeat = @import("../test_util.zig").repeat;
 
 fn serialize(buf: []u8, r: Response) []const u8 {
     var w = Writer.fixed(buf);
@@ -652,7 +653,10 @@ test "streamPull: builds a Response with pull_streamer set, keep_alive false, no
     const Impl = struct {
         fn next(c: *Ctx, buf: []u8) PullResult {
             _ = buf;
-            if (!c.done) { c.done = true; return .{ .chunk = 0 }; }
+            if (!c.done) {
+                c.done = true;
+                return .{ .chunk = 0 };
+            }
             return .done;
         }
     };
@@ -720,7 +724,7 @@ test "status: expanded named codes" {
 }
 
 test "status: arbitrary code via non-exhaustive enum" {
-    const s: Status = @enumFromInt(@as(u16, 499));
+    const s: Status = @fromBackingInt(@intCast(@as(u16, 499)));
     try testing.expectEqual(@as(u16, 499), s.code());
     try testing.expectEqualStrings("", s.reason());
 }
@@ -759,7 +763,7 @@ test "ssePull: comment framed; not_ready → chunk 0; done" {
 test "ssePull: event larger than the buffer → err" {
     const Ctx = struct {
         fn next(_: *@This()) SsePull {
-            return .{ .event = .{ .data = "x" ** 200 } };
+            return .{ .event = .{ .data = repeat("x", 200) } };
         }
     };
     var ctx = Ctx{};
@@ -795,7 +799,10 @@ test "withCookie appends a set-cookie header before connection" {
     defer arena.deinit();
     var buf: [256]u8 = undefined;
     const r = try Response.text("hi").withCookie(arena.allocator(), .{
-        .name = "sid", .value = "abc", .path = "/", .http_only = true,
+        .name = "sid",
+        .value = "abc",
+        .path = "/",
+        .http_only = true,
     });
     const out = serialize(&buf, r);
     const sc_at = std.mem.indexOf(u8, out, "set-cookie: sid=abc; Path=/; HttpOnly\r\n").?;

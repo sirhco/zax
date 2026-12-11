@@ -106,6 +106,7 @@ fn hasHeader(r: Response, name: []const u8) bool {
 // ----------------------------------------------------------------------------
 
 const testing = std.testing;
+const repeat = @import("test_util.zig").repeat;
 const Request = @import("http/request.zig").Request;
 
 const TestCtx = struct {
@@ -149,7 +150,7 @@ test "compress: gzip a large text body and round-trip" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const body = "x" ** 2000;
+    const body = repeat("x", 2000);
     const req = fakeReq(&.{.{ .name = "Accept-Encoding", .value = "gzip" }});
     const r = try runCompress(a, .{}, &req, Response.text(body));
     try testing.expectEqualStrings("gzip", hdr(r, "content-encoding").?);
@@ -169,7 +170,7 @@ test "compress: body below min_length untouched" {
 test "compress: no gzip in accept-encoding untouched" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const body = "x" ** 2000;
+    const body = repeat("x", 2000);
     const req = fakeReq(&.{.{ .name = "Accept-Encoding", .value = "br, deflate" }});
     const r = try runCompress(arena.allocator(), .{}, &req, Response.text(body));
     try testing.expectEqual(@as(?[]const u8, null), hdr(r, "content-encoding"));
@@ -178,7 +179,7 @@ test "compress: no gzip in accept-encoding untouched" {
 test "compress: gzip;q=0 disables" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const body = "x" ** 2000;
+    const body = repeat("x", 2000);
     const req = fakeReq(&.{.{ .name = "Accept-Encoding", .value = "gzip;q=0" }});
     const r = try runCompress(arena.allocator(), .{}, &req, Response.text(body));
     try testing.expectEqual(@as(?[]const u8, null), hdr(r, "content-encoding"));
@@ -187,7 +188,7 @@ test "compress: gzip;q=0 disables" {
 test "compress: non-text content-type untouched" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const body = "x" ** 2000;
+    const body = repeat("x", 2000);
     const req = fakeReq(&.{.{ .name = "Accept-Encoding", .value = "gzip" }});
     var resp = Response.text(body);
     resp.content_type = "image/png";
@@ -199,7 +200,7 @@ test "compress: already content-encoded untouched" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const body = "x" ** 2000;
+    const body = repeat("x", 2000);
     const req = fakeReq(&.{.{ .name = "Accept-Encoding", .value = "gzip" }});
     const pre = try Response.text(body).withHeader(a, "content-encoding", "br");
     const r = try runCompress(a, .{}, &req, pre);
@@ -214,7 +215,7 @@ test "compress: streamed response untouched" {
     const req = fakeReq(&.{.{ .name = "Accept-Encoding", .value = "gzip" }});
     const Streamed = struct {
         fn run(_: *const u8, w: *std.Io.Writer) anyerror!void {
-            try w.writeAll("x" ** 2000);
+            try w.writeAll(repeat("x", 2000));
         }
     };
     const dummy: u8 = 0;
@@ -227,7 +228,7 @@ test "compress: level best and fastest both round-trip" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const body = "hello world " ** 200;
+    const body = repeat("hello world ", 200);
     const req = fakeReq(&.{.{ .name = "Accept-Encoding", .value = "gzip" }});
     inline for (.{ Compress.Level.fastest, Compress.Level.best }) |lvl| {
         const r = try runCompress(a, .{ .level = lvl }, &req, Response.text(body));

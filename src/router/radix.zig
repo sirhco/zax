@@ -291,8 +291,8 @@ test "static and param beat catch-all at the same node" {
     try put(&tree, "/a/exact", 3);
     var pb: [8]Param = undefined;
     try testing.expectEqual(@as(usize, 3), (try tree.match("/a/exact", &pb)).?.value); // static
-    try testing.expectEqual(@as(usize, 2), (try tree.match("/a/99", &pb)).?.value);    // param (single seg)
-    try testing.expectEqual(@as(usize, 1), (try tree.match("/a/x/y", &pb)).?.value);   // wildcard (deeper)
+    try testing.expectEqual(@as(usize, 2), (try tree.match("/a/99", &pb)).?.value); // param (single seg)
+    try testing.expectEqual(@as(usize, 1), (try tree.match("/a/x/y", &pb)).?.value); // wildcard (deeper)
 }
 
 test "root-level catch-all captures the whole path" {

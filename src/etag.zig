@@ -92,6 +92,7 @@ pub fn etag(comptime Ctx: type, comptime config: Etag) middleware.Chain(Ctx).Mid
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+const repeat = @import("test_util.zig").repeat;
 
 test "matches: exact strong match" {
     try testing.expect(matches("\"abc\"", "\"abc\""));
@@ -175,7 +176,7 @@ test "etag: 200 GET sets strong etag (18 chars)" {
     const req = fakeReq(.GET, &.{});
     const r = try runEtag(arena.allocator(), .{}, &req, Response.text("hello"));
     const tag = hdr(r, "etag") orelse return error.MissingEtag;
-    try testing.expectEqual(@as(u16, 200), @intFromEnum(r.status));
+    try testing.expectEqual(@as(u16, 200), @backingInt(r.status));
     try testing.expectEqual(@as(usize, 18), tag.len);
     try testing.expectEqual('"', tag[0]);
     try testing.expectEqual('"', tag[tag.len - 1]);
@@ -193,7 +194,7 @@ test "etag: INM match → 304 + same etag + empty body" {
     // Second: send If-None-Match with matching tag
     const req2 = fakeReq(.GET, &.{.{ .name = "if-none-match", .value = tag }});
     const r2 = try runEtag(a, .{}, &req2, Response.text("hello"));
-    try testing.expectEqual(@as(u16, 304), @intFromEnum(r2.status));
+    try testing.expectEqual(@as(u16, 304), @backingInt(r2.status));
     try testing.expectEqualStrings("", r2.body);
     try testing.expectEqualStrings(tag, hdr(r2, "etag").?);
 }
@@ -203,7 +204,7 @@ test "etag: INM mismatch → 200" {
     defer arena.deinit();
     const req = fakeReq(.GET, &.{.{ .name = "if-none-match", .value = "\"0000000000000000\"" }});
     const r = try runEtag(arena.allocator(), .{}, &req, Response.text("hello"));
-    try testing.expectEqual(@as(u16, 200), @intFromEnum(r.status));
+    try testing.expectEqual(@as(u16, 200), @backingInt(r.status));
 }
 
 test "etag: weak config emits W/\" and 304s on match" {
@@ -217,7 +218,7 @@ test "etag: weak config emits W/\" and 304s on match" {
 
     const req2 = fakeReq(.GET, &.{.{ .name = "if-none-match", .value = tag }});
     const r2 = try runEtag(a, .{ .weak = true }, &req2, Response.text("hello"));
-    try testing.expectEqual(@as(u16, 304), @intFromEnum(r2.status));
+    try testing.expectEqual(@as(u16, 304), @backingInt(r2.status));
 }
 
 test "etag: HEAD sets etag like GET" {
@@ -226,7 +227,7 @@ test "etag: HEAD sets etag like GET" {
     const req = fakeReq(.HEAD, &.{});
     const r = try runEtag(arena.allocator(), .{}, &req, Response.text("hello"));
     try testing.expect(hdr(r, "etag") != null);
-    try testing.expectEqual(@as(u16, 200), @intFromEnum(r.status));
+    try testing.expectEqual(@as(u16, 200), @backingInt(r.status));
 }
 
 test "etag: POST with If-None-Match:* → 200, no etag header" {
@@ -234,7 +235,7 @@ test "etag: POST with If-None-Match:* → 200, no etag header" {
     defer arena.deinit();
     const req = fakeReq(.POST, &.{.{ .name = "if-none-match", .value = "*" }});
     const r = try runEtag(arena.allocator(), .{}, &req, Response.text("hello"));
-    try testing.expectEqual(@as(u16, 200), @intFromEnum(r.status));
+    try testing.expectEqual(@as(u16, 200), @backingInt(r.status));
     try testing.expectEqual(@as(?[]const u8, null), hdr(r, "etag"));
 }
 
@@ -243,7 +244,7 @@ test "etag: non-200 response → no etag" {
     defer arena.deinit();
     const req = fakeReq(.GET, &.{});
     const r = try runEtag(arena.allocator(), .{}, &req, Response.fromStatus(.not_found));
-    try testing.expectEqual(@as(u16, 404), @intFromEnum(r.status));
+    try testing.expectEqual(@as(u16, 404), @backingInt(r.status));
     try testing.expectEqual(@as(?[]const u8, null), hdr(r, "etag"));
 }
 
@@ -256,7 +257,7 @@ test "etag: handler-set etag respected, used for comparison" {
     // INM matching the custom tag
     const req = fakeReq(.GET, &.{.{ .name = "if-none-match", .value = "\"custom\"" }});
     const r = try runEtag(a, .{}, &req, resp);
-    try testing.expectEqual(@as(u16, 304), @intFromEnum(r.status));
+    try testing.expectEqual(@as(u16, 304), @backingInt(r.status));
     try testing.expectEqualStrings("\"custom\"", hdr(r, "etag").?);
 }
 
@@ -295,7 +296,7 @@ test "etag: 304 preserves cache-control and vary" {
         .withHeader(a, "vary", "accept-encoding");
     const req2 = fakeReq(.GET, &.{.{ .name = "if-none-match", .value = tag }});
     const r2 = try runEtag(a, .{}, &req2, resp200b);
-    try testing.expectEqual(@as(u16, 304), @intFromEnum(r2.status));
+    try testing.expectEqual(@as(u16, 304), @backingInt(r2.status));
     try testing.expectEqualStrings("max-age=3600", hdr(r2, "cache-control").?);
     try testing.expectEqualStrings("accept-encoding", hdr(r2, "vary").?);
 }
@@ -306,7 +307,7 @@ test "etag: empty body gets etag" {
     const req = fakeReq(.GET, &.{});
     const r = try runEtag(arena.allocator(), .{}, &req, Response.text(""));
     try testing.expect(hdr(r, "etag") != null);
-    try testing.expectEqual(@as(u16, 200), @intFromEnum(r.status));
+    try testing.expectEqual(@as(u16, 200), @backingInt(r.status));
 }
 
 // ---------------------------------------------------------------------------
@@ -330,7 +331,7 @@ test "etag+compress: etag is over compressed bytes; 304 on INM match" {
     const a = arena.allocator();
 
     // Highly compressible body, well above compress's min_length (1024).
-    const body = "a" ** 4096;
+    const body = repeat("a", 4096);
 
     const C = middleware.Chain(TestCtx);
     const mws = [_]C.Middleware{
@@ -356,7 +357,7 @@ test "etag+compress: etag is over compressed bytes; 304 on INM match" {
     try testing.expectEqualStrings("gzip", hdr(r1, "content-encoding").?);
     // etag ran on the compressed body
     const tag = hdr(r1, "etag") orelse return error.MissingEtag;
-    try testing.expectEqual(@as(u16, 200), @intFromEnum(r1.status));
+    try testing.expectEqual(@as(u16, 200), @backingInt(r1.status));
     // Sanity: gzip magic bytes
     try testing.expect(r1.body.len >= 2 and r1.body[0] == 0x1f and r1.body[1] == 0x8b);
 
@@ -371,7 +372,7 @@ test "etag+compress: etag is over compressed bytes; 304 on INM match" {
     var ctx2 = TestCtx{ .req = &req2, .arena = a };
     const r2 = try C.run(&mws, &H.handler, &ctx2);
 
-    try testing.expectEqual(@as(u16, 304), @intFromEnum(r2.status));
+    try testing.expectEqual(@as(u16, 304), @backingInt(r2.status));
     try testing.expectEqualStrings("", r2.body);
     // ETag is preserved on the 304 response
     try testing.expectEqualStrings(tag, hdr(r2, "etag").?);
@@ -403,7 +404,7 @@ test "etag: 304 wire bytes — status line, etag header, empty body" {
 
     const req2 = fakeReq(.GET, &.{.{ .name = "if-none-match", .value = tag }});
     const r2 = try runEtag(a, .{}, &req2, Response.text("hello"));
-    try testing.expectEqual(@as(u16, 304), @intFromEnum(r2.status));
+    try testing.expectEqual(@as(u16, 304), @backingInt(r2.status));
 
     // Serialize to wire bytes.
     var buf: [512]u8 = undefined;

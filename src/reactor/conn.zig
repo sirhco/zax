@@ -49,7 +49,7 @@ pub const State = enum {
     reading_body,
     dispatching,
     writing,
-    streaming,         // mid-stream: head pumped, iterating pull_streamer.next()
+    streaming, // mid-stream: head pumped, iterating pull_streamer.next()
     keep_alive_idle,
     closing,
 };
@@ -1031,7 +1031,7 @@ test "conn: chunked body decoded in split delivery" {
     // Head + first chunk arrive on read #1 (would_block after).
     // Second chunk + terminator arrive on read #2.
     const head = "POST /up HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
-    const part1 = "6\r\nhello \r\n";     // first chunk only — no terminator yet
+    const part1 = "6\r\nhello \r\n"; // first chunk only — no terminator yet
     const part2 = "5\r\nworld\r\n0\r\n\r\n"; // second chunk + terminator
     var ft = FakeTransport.init(testing.allocator, &.{ head, part1, part2 });
     defer ft.deinit();
@@ -1804,7 +1804,8 @@ test "conn: pull streamer — 3 chunks then done → head + chunks written, done
     const StreamDispatch = struct {
         pull_ctx: *ThreeChunkCtx,
         fn dispatch(self_ctx: *anyopaque, req: *const request.Request, ar: *std.heap.ArenaAllocator) Response {
-            _ = req; _ = ar;
+            _ = req;
+            _ = ar;
             const s: *@This() = @ptrCast(@alignCast(self_ctx));
             return Response.streamPull(ThreeChunkCtx, s.pull_ctx, ThreeChunkCtx.next, "text/plain");
         }
@@ -1861,7 +1862,8 @@ test "conn: pull streamer — mid-chunk backpressure resume, no bytes lost or du
     const SingleDispatch = struct {
         p: *SingleChunkCtx,
         fn dispatch(self_ctx: *anyopaque, req: *const request.Request, ar: *std.heap.ArenaAllocator) Response {
-            _ = req; _ = ar;
+            _ = req;
+            _ = ar;
             const s: *@This() = @ptrCast(@alignCast(self_ctx));
             return Response.streamPull(SingleChunkCtx, s.p, SingleChunkCtx.next, "text/plain");
         }
@@ -1917,7 +1919,8 @@ test "conn: pull streamer — stream larger than write_buf proves true streaming
     const BigDispatch = struct {
         p: *BigStreamCtx,
         fn dispatch(self_ctx: *anyopaque, req: *const request.Request, ar: *std.heap.ArenaAllocator) Response {
-            _ = req; _ = ar;
+            _ = req;
+            _ = ar;
             const s: *@This() = @ptrCast(@alignCast(self_ctx));
             return Response.streamPull(BigStreamCtx, s.p, BigStreamCtx.next, "text/plain");
         }
@@ -1942,7 +1945,9 @@ test "conn: pull streamer — stream larger than write_buf proves true streaming
     try testing.expect(std.mem.startsWith(u8, written, "HTTP/1.1 200"));
     // Must contain 128 bytes of 'X' (4 × 32).
     var x_count: usize = 0;
-    for (written) |b| if (b == 'X') { x_count += 1; };
+    for (written) |b| if (b == 'X') {
+        x_count += 1;
+    };
     try testing.expectEqual(@as(usize, 128), x_count);
 }
 
@@ -1999,7 +2004,8 @@ test "conn: pull streamer — partial write mid-chunk advances w_off, no bytes l
     const MidDispatch = struct {
         p: *MidChunkCtx,
         fn dispatch(self_ctx: *anyopaque, req: *const request.Request, ar: *std.heap.ArenaAllocator) Response {
-            _ = req; _ = ar;
+            _ = req;
+            _ = ar;
             const s: *@This() = @ptrCast(@alignCast(self_ctx));
             return Response.streamPull(MidChunkCtx, s.p, MidChunkCtx.next, "text/plain");
         }
@@ -2081,7 +2087,8 @@ test "conn: sparse stream — chunk(0) parks, no synchronous re-call" {
     const SparseDispatch = struct {
         p: *SparseCtx,
         fn dispatch(self_ctx: *anyopaque, req: *const request.Request, ar: *std.heap.ArenaAllocator) Response {
-            _ = req; _ = ar;
+            _ = req;
+            _ = ar;
             const s: *@This() = @ptrCast(@alignCast(self_ctx));
             return Response.streamPull(SparseCtx, s.p, SparseCtx.next, "text/event-stream");
         }
@@ -2120,7 +2127,8 @@ test "conn: sparse stream — repoll re-drives and flushes data" {
     const SparseDispatch2 = struct {
         p: *SparseCtx,
         fn dispatch(self_ctx: *anyopaque, req: *const request.Request, ar: *std.heap.ArenaAllocator) Response {
-            _ = req; _ = ar;
+            _ = req;
+            _ = ar;
             const s: *@This() = @ptrCast(@alignCast(self_ctx));
             return Response.streamPull(SparseCtx, s.p, SparseCtx.next, "text/event-stream");
         }
@@ -2167,7 +2175,8 @@ test "conn: sparse stream — chunk(0) then chunk(n) then done closes clean" {
     const SparseDispatch3 = struct {
         p: *SparseCtx,
         fn dispatch(self_ctx: *anyopaque, req: *const request.Request, ar: *std.heap.ArenaAllocator) Response {
-            _ = req; _ = ar;
+            _ = req;
+            _ = ar;
             const s: *@This() = @ptrCast(@alignCast(self_ctx));
             return Response.streamPull(SparseCtx, s.p, SparseCtx.next, "text/event-stream");
         }
@@ -2222,7 +2231,8 @@ test "conn: sparse stream — chunk(0) then done closes clean, no extra body byt
     const ZeroDispatch = struct {
         p: *ZeroThenDoneCtx,
         fn dispatch(self_ctx: *anyopaque, req: *const request.Request, ar: *std.heap.ArenaAllocator) Response {
-            _ = req; _ = ar;
+            _ = req;
+            _ = ar;
             const s: *@This() = @ptrCast(@alignCast(self_ctx));
             return Response.streamPull(ZeroThenDoneCtx, s.p, ZeroThenDoneCtx.next, "text/event-stream");
         }
@@ -2269,7 +2279,8 @@ test "conn: sparse stream — knob=0 fallback, chunk(0) returns want_write" {
     const SparseDispatch5 = struct {
         p: *SparseCtx,
         fn dispatch(self_ctx: *anyopaque, req: *const request.Request, ar: *std.heap.ArenaAllocator) Response {
-            _ = req; _ = ar;
+            _ = req;
+            _ = ar;
             const s: *@This() = @ptrCast(@alignCast(self_ctx));
             return Response.streamPull(SparseCtx, s.p, SparseCtx.next, "text/event-stream");
         }
@@ -2313,7 +2324,8 @@ test "conn: sparse stream — both park sites fire want_stream_repoll" {
         const D6a = struct {
             p: *SparseCtx,
             fn dispatch(self_ctx: *anyopaque, req: *const request.Request, ar: *std.heap.ArenaAllocator) Response {
-                _ = req; _ = ar;
+                _ = req;
+                _ = ar;
                 const s: *@This() = @ptrCast(@alignCast(self_ctx));
                 return Response.streamPull(SparseCtx, s.p, SparseCtx.next, "text/plain");
             }
@@ -2361,7 +2373,8 @@ test "conn: sparse stream — both park sites fire want_stream_repoll" {
         const D6b = struct {
             p: *WroteAllSparseCtx,
             fn dispatch(self_ctx: *anyopaque, req: *const request.Request, ar: *std.heap.ArenaAllocator) Response {
-                _ = req; _ = ar;
+                _ = req;
+                _ = ar;
                 const s: *@This() = @ptrCast(@alignCast(self_ctx));
                 return Response.streamPull(WroteAllSparseCtx, s.p, WroteAllSparseCtx.next, "text/plain");
             }
@@ -2421,7 +2434,8 @@ test "conn: sparse stream — peer close while parked → done_close on re-drive
     const D = struct {
         p: *SparseCtx,
         fn dispatch(self_ctx: *anyopaque, req: *const request.Request, ar: *std.heap.ArenaAllocator) Response {
-            _ = req; _ = ar;
+            _ = req;
+            _ = ar;
             const s: *@This() = @ptrCast(@alignCast(self_ctx));
             return Response.streamPull(SparseCtx, s.p, SparseCtx.next, "text/event-stream");
         }
@@ -2700,7 +2714,8 @@ test "stream idle cap: chunk(0) past window hard-closes (no terminator)" {
     const D = struct {
         p: *AlwaysZeroCtx,
         fn dispatch(self_ctx: *anyopaque, req: *const request.Request, ar: *std.heap.ArenaAllocator) Response {
-            _ = req; _ = ar;
+            _ = req;
+            _ = ar;
             const s: *@This() = @ptrCast(@alignCast(self_ctx));
             return Response.streamPull(AlwaysZeroCtx, s.p, AlwaysZeroCtx.next, "text/event-stream");
         }
@@ -2748,7 +2763,8 @@ test "stream idle cap: real chunk resets window, subsequent chunk(0) parks (not 
     const D2 = struct {
         p: *ZeroThenRealCtx,
         fn dispatch(self_ctx: *anyopaque, req: *const request.Request, ar: *std.heap.ArenaAllocator) Response {
-            _ = req; _ = ar;
+            _ = req;
+            _ = ar;
             const s: *@This() = @ptrCast(@alignCast(self_ctx));
             return Response.streamPull(ZeroThenRealCtx, s.p, ZeroThenRealCtx.next, "text/event-stream");
         }
@@ -2795,7 +2811,8 @@ test "stream idle cap: disabled (timeout==0) never closes even with old stamp" {
     const D3 = struct {
         p: *AlwaysZeroCtx,
         fn dispatch(self_ctx: *anyopaque, req: *const request.Request, ar: *std.heap.ArenaAllocator) Response {
-            _ = req; _ = ar;
+            _ = req;
+            _ = ar;
             const s: *@This() = @ptrCast(@alignCast(self_ctx));
             return Response.streamPull(AlwaysZeroCtx, s.p, AlwaysZeroCtx.next, "text/event-stream");
         }
@@ -2840,7 +2857,8 @@ test "stream idle cap: busy-spin path (repoll_ms==0) + cap fires → done_close"
     const D4 = struct {
         p: *RealThenZeroCtx,
         fn dispatch(self_ctx: *anyopaque, req: *const request.Request, ar: *std.heap.ArenaAllocator) Response {
-            _ = req; _ = ar;
+            _ = req;
+            _ = ar;
             const s: *@This() = @ptrCast(@alignCast(self_ctx));
             return Response.streamPull(RealThenZeroCtx, s.p, RealThenZeroCtx.next, "text/event-stream");
         }
@@ -2906,7 +2924,8 @@ test "conn: large buffered body — head + body pumped in place, no 500" {
     const LargeDispatch = struct {
         b: []const u8,
         fn dispatch(self_ctx: *anyopaque, req: *const request.Request, ar: *std.heap.ArenaAllocator) Response {
-            _ = req; _ = ar;
+            _ = req;
+            _ = ar;
             const s: *@This() = @ptrCast(@alignCast(self_ctx));
             return Response.text(s.b);
         }
@@ -2961,7 +2980,8 @@ test "conn: large buffered body — pipelined second request served after state 
     const PipeDispatch = struct {
         b: []const u8,
         fn dispatch(self_ctx: *anyopaque, req: *const request.Request, ar: *std.heap.ArenaAllocator) Response {
-            _ = req; _ = ar;
+            _ = req;
+            _ = ar;
             const s: *@This() = @ptrCast(@alignCast(self_ctx));
             return Response.text(s.b);
         }
@@ -2993,7 +3013,9 @@ test "conn: large buffered body — pipelined second request served after state 
     try testing.expect(std.mem.indexOf(u8, written, "HTTP/1.1 500") == null);
     // All body bytes present (at least 2 × 500 = 1000 'Y' bytes).
     var y_count: usize = 0;
-    for (written) |b| if (b == 'Y') { y_count += 1; };
+    for (written) |b| if (b == 'Y') {
+        y_count += 1;
+    };
     try testing.expectEqual(@as(usize, 1000), y_count);
 }
 
@@ -3012,7 +3034,9 @@ test "conn: small buffered response — fast path unchanged, pending_body stays 
 
     const SmallDispatch = struct {
         fn dispatch(self_ctx: *anyopaque, req: *const request.Request, ar: *std.heap.ArenaAllocator) Response {
-            _ = self_ctx; _ = req; _ = ar;
+            _ = self_ctx;
+            _ = req;
+            _ = ar;
             return Response.text("hi");
         }
     };
@@ -3058,7 +3082,8 @@ test "conn: oversized HEAD — falls back to 500 and closes" {
     const HugeDispatch = struct {
         b: []const u8,
         fn dispatch(self_ctx: *anyopaque, req: *const request.Request, ar: *std.heap.ArenaAllocator) Response {
-            _ = req; _ = ar;
+            _ = req;
+            _ = ar;
             const s: *@This() = @ptrCast(@alignCast(self_ctx));
             return Response.text(s.b);
         }
@@ -3087,9 +3112,8 @@ test "conn: oversized HEAD — falls back to 500 and closes" {
 }
 
 test "Conn.step: an upgrade response serializes a 101 and returns .upgraded" {
-    var ft = transport_mod.FakeTransport.init(testing.allocator,
-        &.{"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
-            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"});
+    var ft = transport_mod.FakeTransport.init(testing.allocator, &.{"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"});
     defer ft.deinit();
     var rbuf: [1024]u8 = undefined;
     var wbuf: [1024]u8 = undefined;
@@ -3100,9 +3124,14 @@ test "Conn.step: an upgrade response serializes a 101 and returns .upgraded" {
     // Dispatcher that returns an upgrade Response (mimics the WebSocket extractor).
     const Disp = struct {
         var st: u8 = 0;
-        fn onMsg(conn: *ws.WsConn, f: ws.Frame) void { _ = conn; _ = f; }
+        fn onMsg(conn: *ws.WsConn, f: ws.Frame) void {
+            _ = conn;
+            _ = f;
+        }
         fn dispatchFn(ctx: *anyopaque, req: *const request.Request, ar: *std.heap.ArenaAllocator) Response {
-            _ = ctx; _ = req; _ = ar;
+            _ = ctx;
+            _ = req;
+            _ = ar;
             var accept: [28]u8 = undefined;
             _ = ws.acceptKey("dGhlIHNhbXBsZSBub25jZQ==", &accept);
             var r = Response.fromStatus(.switching_protocols);

@@ -141,8 +141,7 @@ test "isChunked detects chunked transfer-encoding" {
 test "hasFramingConflict detects smuggling framing" {
     const mk = struct {
         fn req(hs: []const Header) Request {
-            return .{ .method = .POST, .target = "/", .path = "/", .query = "",
-                      .version_minor = 1, .headers = hs, .body = "" };
+            return .{ .method = .POST, .target = "/", .path = "/", .query = "", .version_minor = 1, .headers = hs, .body = "" };
         }
     };
     // CL + TE → conflict
@@ -161,11 +160,11 @@ test "hasFramingConflict detects smuggling framing" {
         .{ .name = "transfer-encoding", .value = "chunked" },
     }).hasFramingConflict());
     // CL only → ok
-    try std.testing.expect(!mk.req(&.{ .{ .name = "Content-Length", .value = "5" } }).hasFramingConflict());
+    try std.testing.expect(!mk.req(&.{.{ .name = "Content-Length", .value = "5" }}).hasFramingConflict());
     // TE chunked only → ok
-    try std.testing.expect(!mk.req(&.{ .{ .name = "Transfer-Encoding", .value = "chunked" } }).hasFramingConflict());
+    try std.testing.expect(!mk.req(&.{.{ .name = "Transfer-Encoding", .value = "chunked" }}).hasFramingConflict());
     // single TE with coding list, no CL → ok
-    try std.testing.expect(!mk.req(&.{ .{ .name = "Transfer-Encoding", .value = "gzip, chunked" } }).hasFramingConflict());
+    try std.testing.expect(!mk.req(&.{.{ .name = "Transfer-Encoding", .value = "gzip, chunked" }}).hasFramingConflict());
     // no framing headers → ok
-    try std.testing.expect(!mk.req(&.{ .{ .name = "Host", .value = "x" } }).hasFramingConflict());
+    try std.testing.expect(!mk.req(&.{.{ .name = "Host", .value = "x" }}).hasFramingConflict());
 }

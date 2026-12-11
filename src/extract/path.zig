@@ -21,10 +21,10 @@ pub fn Path(comptime T: type) type {
             switch (@typeInfo(T)) {
                 .@"struct" => |s| {
                     var v: T = undefined;
-                    inline for (s.fields) |f| {
-                        const raw = find(ctx.params, f.name) orelse return error.MissingPathParam;
+                    inline for (s.field_names, s.field_types) |name, FT| {
+                        const raw = find(ctx.params, name) orelse return error.MissingPathParam;
                         const decoded = try url.decode(ctx.arena, raw, false);
-                        @field(v, f.name) = try scalar.parse(f.type, decoded);
+                        @field(v, name) = try scalar.parse(FT, decoded);
                     }
                     return .{ .value = v };
                 },

@@ -1,6 +1,6 @@
-//! Zax — an Axum-style HTTP framework for Zig 0.16.0.
+//! Zax — an Axum-style HTTP framework for Zig 0.17.
 //! Public API surface. (Filled out across the build; see docs/zig016-api-notes.md
-//! for the verified 0.16.0 primitives this is built on.)
+//! for the historical 0.16.0 API notes this was first built on.)
 
 const std = @import("std");
 
@@ -115,4 +115,5 @@ test {
     // Pull every module into analysis so their `test` blocks run under
     // `zig build test`.
     std.testing.refAllDecls(@This());
+    _ = @import("test_util.zig");
 }

@@ -35,9 +35,9 @@ pub fn Context(comptime AppState: type) type {
 pub fn signatureValid(comptime T: type) bool {
     const info = @typeInfo(T);
     if (info != .@"fn") return false;
-    const params = info.@"fn".params;
-    inline for (params, 0..) |p, i| {
-        const P = p.type orelse return false;
+    const params = info.@"fn".param_types;
+    inline for (params, 0..) |maybe_p, i| {
+        const P = maybe_p orelse return false;
         if (!isExtractor(P)) return false;
         if (isBody(P) and i != params.len - 1) return false;
     }
@@ -59,9 +59,9 @@ fn isBody(comptime P: type) bool {
 fn validate(comptime T: type) void {
     const info = @typeInfo(T);
     if (info != .@"fn") @compileError("handler must be a function, got " ++ @typeName(T));
-    const params = info.@"fn".params;
-    inline for (params, 0..) |p, i| {
-        const P = p.type orelse @compileError("handler has a generic/anytype parameter");
+    const params = info.@"fn".param_types;
+    inline for (params, 0..) |maybe_p, i| {
+        const P = maybe_p orelse @compileError("handler has a generic/anytype parameter");
         if (!isExtractor(P))
             @compileError("handler parameter " ++ digits(i) ++ " (" ++ @typeName(P) ++ ") is not a Zax extractor");
         if (isBody(P) and i != params.len - 1)
@@ -81,8 +81,8 @@ pub fn callHandler(comptime handler: anytype, ctx: anytype) !Response {
     comptime validate(F);
     const info = @typeInfo(F).@"fn";
     var args: std.meta.ArgsTuple(F) = undefined;
-    inline for (info.params, 0..) |p, i| {
-        const extracted = try p.type.?.fromContext(ctx);
+    inline for (info.param_types, 0..) |P, i| {
+        const extracted = try P.?.fromContext(ctx);
         args[i] = extracted;
     }
     const ret = @call(.auto, handler, args);
