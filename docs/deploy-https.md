@@ -102,12 +102,6 @@ client ──HTTPS──▶  nginx / Caddy / Cloudflare  ──HTTP──▶  Za
                     sets X-Forwarded-*)
 ```
 
-```
-client ──HTTPS──▶  nginx / Caddy / Cloudflare  ──HTTP──▶  Zax (127.0.0.1:8080)
-                   (terminates TLS,
-                    sets X-Forwarded-*)
-```
-
 ### 1. Bind Zax to localhost only
 
 The proxy is the only thing that should reach Zax. Bind to `127.0.0.1` and enable
