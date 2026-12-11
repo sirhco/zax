@@ -1,10 +1,13 @@
-//! `Forwarded` — connection info derived from reverse-proxy headers. Zig 0.16
-//! std has no server-side TLS, so the production HTTPS story is to terminate TLS
-//! at a proxy (nginx/Caddy/Cloudflare) that forwards plaintext to Zax and sets
-//! `X-Forwarded-Proto/Host/For`. This extractor surfaces those — but ONLY when
-//! `Options.trust_forwarded` is enabled (the flag rides on the request context).
+//! `Forwarded` — connection info derived from reverse-proxy headers and the
+//! connection itself. Zax can terminate TLS natively (`App.serveTls`, threaded
+//! backend), in which case the request context's `secure` flag is true; the
+//! recommended production setup is still a TLS-terminating proxy
+//! (nginx/Caddy/Cloudflare) that forwards plaintext to Zax and sets
+//! `X-Forwarded-Proto/Host/For`. This extractor surfaces those headers ONLY when
+//! `Options.trust_forwarded` is enabled (the flag rides on the request context);
+//! a missing `X-Forwarded-Proto` then falls back to the connection's own scheme.
 //! When untrusted, it ignores the forwarded headers and reports the direct
-//! connection so a client cannot spoof `https`.
+//! connection (`https` iff `secure`) so a client cannot spoof `https`.
 //!
 //! All fields are borrowed slices into the request buffer (zero-copy).
 
@@ -23,15 +26,17 @@ pub const Forwarded = struct {
 
     pub fn fromContext(ctx: anytype) error{}!@This() {
         const req = ctx.req;
+        // The direct connection's scheme: native TLS (serveTls) sets ctx.secure.
+        const direct: []const u8 = if (ctx.secure) "https" else "http";
         if (ctx.trust_forwarded) {
             return .{
-                .scheme = req.header("x-forwarded-proto") orelse "http",
+                .scheme = req.header("x-forwarded-proto") orelse direct,
                 .host = req.header("x-forwarded-host") orelse (req.header("host") orelse ""),
                 .client_ip = firstHop(req.header("x-forwarded-for")),
             };
         }
         return .{
-            .scheme = "http",
+            .scheme = direct,
             .host = req.header("host") orelse "",
             .client_ip = "",
         };
@@ -54,7 +59,13 @@ const testing = std.testing;
 const Request = @import("../http/request.zig").Request;
 const Header = @import("../http/request.zig").Header;
 
-fn ctxWith(trust: bool, headers: []const Header) struct { req: *const Request, trust_forwarded: bool } {
+const TestCtx = struct { req: *const Request, trust_forwarded: bool, secure: bool };
+
+fn ctxWith(trust: bool, headers: []const Header) TestCtx {
+    return ctxSecure(trust, false, headers);
+}
+
+fn ctxSecure(trust: bool, secure: bool, headers: []const Header) TestCtx {
     const S = struct {
         var req: Request = undefined;
     };
@@ -67,7 +78,7 @@ fn ctxWith(trust: bool, headers: []const Header) struct { req: *const Request, t
         .headers = headers,
         .body = "",
     };
-    return .{ .req = &S.req, .trust_forwarded = trust };
+    return .{ .req = &S.req, .trust_forwarded = trust, .secure = secure };
 }
 
 test "trusted: reads forwarded proto/host/for (first hop)" {
@@ -102,4 +113,17 @@ test "trusted but headers absent: sensible defaults" {
     try testing.expectEqualStrings("http", f.scheme);
     try testing.expectEqualStrings("h:80", f.host);
     try testing.expectEqualStrings("", f.client_ip);
+}
+
+test "secure (native TLS): untrusted -> https; trusted falls back to https, header wins" {
+    const f1 = try Forwarded.fromContext(ctxSecure(false, true, &.{
+        .{ .name = "X-Forwarded-Proto", .value = "http" },
+        .{ .name = "Host", .value = "h" },
+    }));
+    try testing.expectEqualStrings("https", f1.scheme);
+    try testing.expect(f1.isHttps());
+    const f2 = try Forwarded.fromContext(ctxSecure(true, true, &.{.{ .name = "Host", .value = "h" }}));
+    try testing.expectEqualStrings("https", f2.scheme);
+    const f3 = try Forwarded.fromContext(ctxSecure(true, true, &.{.{ .name = "X-Forwarded-Proto", .value = "http" }}));
+    try testing.expectEqualStrings("http", f3.scheme);
 }

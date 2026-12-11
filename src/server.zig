@@ -40,6 +40,7 @@ const middleware = @import("middleware.zig");
 const err_mod = @import("error.zig");
 const observe_mod = @import("observe.zig");
 const ws_mod = @import("ws.zig");
+const tls_mod = @import("tls.zig");
 
 // ---------------------------------------------------------------------------
 // Compile-time-gated latency tracer.
@@ -238,6 +239,9 @@ pub fn App(comptime AppState: type) type {
         /// Pointers to live evented workers — set by `serveEvented` before threads
         /// start, cleared before the frame returns. `requestShutdown` wakes them.
         evented_workers: ?[]*worker_mod.Worker = null,
+        /// Certificate/key pair for `serveTls` (loaded by `loadTls`); owned by
+        /// the App, freed by `deinit`. Null for plain `serve`.
+        tls_pair: ?tls_mod.CertKeyPair = null,
 
         pub fn init(gpa: std.mem.Allocator, state: AppState, opts: Options) std.mem.Allocator.Error!Self {
             return .{ .gpa = gpa, .state = state, .router = try R.init(gpa), .opts = opts };
@@ -247,6 +251,7 @@ pub fn App(comptime AppState: type) type {
             self.mws.deinit(self.gpa);
             self.observers.deinit(self.gpa);
             self.router.deinit();
+            if (self.tls_pair) |*p| p.deinit(self.gpa);
         }
 
         /// Append a middleware to the global chain. Middleware run in
@@ -413,6 +418,7 @@ pub fn App(comptime AppState: type) type {
             var conn_group: Io.Group = .init;
             var sem: Io.Semaphore = .{ .permits = self.opts.max_in_flight };
             const cap = self.opts.max_in_flight != 0;
+            const tls_pair: ?*tls_mod.CertKeyPair = if (self.tls_pair) |*p| p else null;
             while (!self.shutting_down.load(.acquire)) {
                 const srv = if (self.server) |*s| s else break;
                 if (cap) sem.waitUncancelable(io); // backpressure: block at cap
@@ -425,7 +431,7 @@ pub fn App(comptime AppState: type) type {
                     if (cap) sem.post(io); // release on accept error
                     break;
                 };
-                conn_group.async(io, handleConn, .{ self, io, stream, if (cap) &sem else null });
+                conn_group.async(io, handleConn, .{ self, io, stream, if (cap) &sem else null, tls_pair });
             }
             conn_group.await(io) catch {};
         }
@@ -434,6 +440,26 @@ pub fn App(comptime AppState: type) type {
         pub fn serve(self: *Self, io: Io, addr: net.IpAddress) !void {
             try self.bind(io, addr);
             self.acceptLoop(io);
+        }
+
+        /// Serve HTTPS: HTTP/1.1 (and `wss://`) over TLS 1.3, ALPN `http/1.1`,
+        /// on the threaded backend. Loads the cert/key pair first, so a
+        /// missing/unparsable file or a key that does not match the leaf
+        /// certificate returns an error before the port is bound. Then binds
+        /// and runs the same accept loop as `serve`. The pair is owned by the
+        /// App and freed by `deinit`.
+        pub fn serveTls(self: *Self, io: Io, addr: net.IpAddress, cfg: tls_mod.Tls) !void {
+            try self.loadTls(io, cfg);
+            try self.bind(io, addr);
+            self.acceptLoop(io);
+        }
+
+        /// Load (and validate) the TLS pair; subsequent `acceptLoop` connections
+        /// use TLS. Split from `serveTls` so tests can `loadTls` + `bind` + spawn.
+        fn loadTls(self: *Self, io: Io, cfg: tls_mod.Tls) !void {
+            const pair = try tls_mod.loadCertKeyPair(self.gpa, io, cfg);
+            if (self.tls_pair) |*old| old.deinit(self.gpa);
+            self.tls_pair = pair;
         }
 
         /// Start the epoll-based evented backend. Linux only.
@@ -491,7 +517,7 @@ pub fn App(comptime AppState: type) type {
                         conn_mod.monotonicNow()
                     else
                         0;
-                    var resp = b.app.dispatch(b.io, req, arena, rid);
+                    var resp = b.app.dispatch(b.io, req, arena, rid, false);
                     // Echo request-id on the response header (mirrors threaded backend).
                     if (b.app.opts.request_id) {
                         resp = resp.withHeader(arena.allocator(), "x-request-id", rid) catch resp;
@@ -636,7 +662,7 @@ pub fn App(comptime AppState: type) type {
         /// Serve a connection: a keep-alive loop of request/response cycles over
         /// one stream. Read/write buffers and the request arena persist for the
         /// whole connection; the arena is reset (capacity retained) each request.
-        fn handleConn(self: *Self, io: Io, stream_in: net.Stream, sem: ?*Io.Semaphore) void {
+        fn handleConn(self: *Self, io: Io, stream_in: net.Stream, sem: ?*Io.Semaphore, tls_pair: ?*tls_mod.CertKeyPair) void {
             defer if (sem) |s| s.post(io);
             var stream = stream_in;
             defer stream.close(io);
@@ -651,9 +677,35 @@ pub fn App(comptime AppState: type) type {
             var arena = std.heap.ArenaAllocator.init(self.gpa);
             defer arena.deinit();
 
-            var cr = ConnReader{ .socket = stream.socket, .io = io, .buf = read_buf };
+            var cr = ConnReader{ .src = .{ .plain = stream.socket }, .io = io, .buf = read_buf };
             var sw = stream.writer(io, write_buf);
-            const w = &sw.interface;
+            var w: *Io.Writer = &sw.interface;
+
+            // Native TLS (serveTls): handshake under one absolute deadline, then
+            // every read goes through the TlsConn and every write through its
+            // plaintext writer (which reuses write_buf). TLS buffers are
+            // allocated only for TLS connections. `tc` is never moved after
+            // the handshake (tls.Connection holds pointers into it).
+            var tls_in: []u8 = &.{};
+            defer if (tls_in.len != 0) self.gpa.free(tls_in);
+            var tls_out: []u8 = &.{};
+            defer if (tls_out.len != 0) self.gpa.free(tls_out);
+            var tc: tls_mod.TlsConn = undefined;
+            var secure = false;
+            // Runs before the buffer frees and `stream.close` above (LIFO):
+            // best-effort close_notify, then the socket closes.
+            defer if (secure) tc.close();
+            if (tls_pair) |pair| {
+                tls_in = self.gpa.alloc(u8, tls_mod.input_buffer_len) catch return;
+                tls_out = self.gpa.alloc(u8, tls_mod.output_buffer_len) catch return;
+                tc = tls_mod.TlsConn.init(io, stream, tls_in, tls_out, write_buf);
+                const hs_deadline = tls_mod.handshakeTimeout(self.opts.read_timeout_ms, self.opts.idle_timeout_ms).toDeadline(io);
+                // Failed/timed-out handshake: close silently (no HTTP bytes, no observers).
+                tc.handshake(io, pair, hs_deadline) catch return;
+                secure = true;
+                cr.src = .{ .tls = &tc };
+                w = tc.writer();
+            }
 
             const read_to = msTimeout(self.opts.read_timeout_ms);
             const idle_to = msTimeout(self.opts.idle_timeout_ms);
@@ -689,7 +741,7 @@ pub fn App(comptime AppState: type) type {
                 const rid: []const u8 = if (self.opts.request_id) self.computeRid(&parsed.request, arena.allocator()) else "";
 
                 const t0: i96 = if (self.observers.items.len > 0) nowNs(io) else 0;
-                var resp = self.dispatch(io, &parsed.request, &arena, rid);
+                var resp = self.dispatch(io, &parsed.request, &arena, rid, secure);
 
                 const t_disp: i96 = if (comptime build_options.trace_latency) nowNs(io) else 0;
 
@@ -756,9 +808,8 @@ pub fn App(comptime AppState: type) type {
                         // buffer here means a single incomplete frame exceeds read_buf -> stop.
                         if (end == read_buf.len) break; // frame larger than buffer -> stop
                         // Blocking read more bytes into read_buf[end..].
-                        const msg = stream.socket.receiveTimeout(io, read_buf[end..], idle_to) catch break;
-                        if (msg.data.len == 0) break; // EOF
-                        end += msg.data.len;
+                        // Through ConnReader so wss:// reads are decrypted; error/EOF -> stop.
+                        end += cr.recvInto(read_buf[end..], idle_to) catch break;
                     }
                     if (up.handler.on_close) |f| f(&conn);
                     break; // -> defer stream.close
@@ -803,7 +854,7 @@ pub fn App(comptime AppState: type) type {
 
         /// Route one already-read request and run its handler. Every failure
         /// path maps to an HTTP status rather than propagating.
-        fn makeCtx(self: *Self, io: Io, req: *const request.Request, params: []const Param, arena: *std.heap.ArenaAllocator, request_id: []const u8) Ctx {
+        fn makeCtx(self: *Self, io: Io, req: *const request.Request, params: []const Param, arena: *std.heap.ArenaAllocator, request_id: []const u8, secure: bool) Ctx {
             return .{
                 .req = req,
                 .params = params,
@@ -812,6 +863,7 @@ pub fn App(comptime AppState: type) type {
                 .io = io,
                 .trust_forwarded = self.opts.trust_forwarded,
                 .request_id = request_id,
+                .secure = secure,
             };
         }
 
@@ -833,22 +885,22 @@ pub fn App(comptime AppState: type) type {
             return .{ .status = info.status, .body = info.reason };
         }
 
-        fn dispatch(self: *Self, io: Io, req: *const request.Request, arena: *std.heap.ArenaAllocator, request_id: []const u8) Response {
+        fn dispatch(self: *Self, io: Io, req: *const request.Request, arena: *std.heap.ArenaAllocator, request_id: []const u8, secure: bool) Response {
             var params_buf: [max_params]Param = undefined;
             const outcome = self.router.match(req.method, req.path, &params_buf) catch {
-                const ctx = self.makeCtx(io, req, &.{}, arena, request_id);
+                const ctx = self.makeCtx(io, req, &.{}, arena, request_id, secure);
                 return self.renderError(err_mod.Error.BadRequest, &ctx);
             };
 
             switch (outcome) {
                 .not_found => {
-                    const ctx = self.makeCtx(io, req, &.{}, arena, request_id);
+                    const ctx = self.makeCtx(io, req, &.{}, arena, request_id, secure);
                     if (self.fallback_handler) |fb|
                         return Chn.run(self.mws.items, fb, &ctx) catch |e| self.renderError(e, &ctx);
                     return self.renderError(err_mod.Error.NotFound, &ctx);
                 },
                 .method_not_allowed => |allowed| {
-                    const ctx = self.makeCtx(io, req, &.{}, arena, request_id);
+                    const ctx = self.makeCtx(io, req, &.{}, arena, request_id, secure);
                     if (req.method == .OPTIONS) {
                         // Auto-preflight: run the global chain so a CORS middleware can
                         // answer the preflight (it short-circuits to 204 before the
@@ -871,7 +923,7 @@ pub fn App(comptime AppState: type) type {
                     return resp;
                 },
                 .found => |f| {
-                    const ctx = self.makeCtx(io, req, f.params, arena, request_id);
+                    const ctx = self.makeCtx(io, req, f.params, arena, request_id, secure);
                     return Chn.run(self.mws.items, f.handler, &ctx) catch |e| self.renderError(e, &ctx);
                 },
             }
@@ -997,13 +1049,16 @@ fn nowNs(io: Io) i96 {
 /// [start, end) window of received-but-unconsumed bytes. Compaction runs only at
 /// request boundaries, so slices the parser hands out never move mid-request.
 const ConnReader = struct {
-    socket: net.Socket,
+    src: Source,
     io: Io,
     buf: []u8,
     start: usize = 0,
     end: usize = 0,
 
     const FillError = error{ Timeout, BufferFull, Closed };
+
+    /// Where bytes come from: the raw socket, or a TLS connection (decrypted).
+    const Source = union(enum) { plain: net.Socket, tls: *tls_mod.TlsConn };
 
     fn buffered(self: *const ConnReader) []const u8 {
         return self.buf[self.start..self.end];
@@ -1026,16 +1081,27 @@ const ConnReader = struct {
     /// when the buffer is full rather than moving in-use slices.
     fn fill(self: *ConnReader, timeout: Io.Timeout) FillError!void {
         if (self.end == self.buf.len) return error.BufferFull;
-        const msg = self.socket.receiveTimeout(self.io, self.buf[self.end..], timeout) catch |err| switch (err) {
-            error.Timeout => return error.Timeout,
-            // Every other receive failure ends this connection: peer reset/close,
-            // cancellation during graceful shutdown (error.Canceled), and resource
-            // exhaustion all mean "stop reading and close" — handleConn closes the
-            // socket on error.Closed regardless, so distinct handling would be unused.
-            else => return error.Closed,
-        };
-        if (msg.data.len == 0) return error.Closed;
-        self.end += msg.data.len;
+        self.end += try self.recvInto(self.buf[self.end..], timeout);
+    }
+
+    /// One receive into `dst` (not the window) with `timeout`; > 0 bytes or an
+    /// error. Shared by `fill` and the WebSocket takeover loop.
+    fn recvInto(self: *ConnReader, dst: []u8, timeout: Io.Timeout) FillError!usize {
+        switch (self.src) {
+            .plain => |sock| {
+                const msg = sock.receiveTimeout(self.io, dst, timeout) catch |err| switch (err) {
+                    error.Timeout => return error.Timeout,
+                    // Every other receive failure ends this connection: peer reset/close,
+                    // cancellation during graceful shutdown (error.Canceled), and resource
+                    // exhaustion all mean "stop reading and close" — handleConn closes the
+                    // socket on error.Closed regardless, so distinct handling would be unused.
+                    else => return error.Closed,
+                };
+                if (msg.data.len == 0) return error.Closed;
+                return msg.data.len;
+            },
+            .tls => |tc| return tc.recv(dst, timeout),
+        }
     }
 };
 
@@ -1642,7 +1708,7 @@ test "hot path: static-handler dispatch + serialize make zero heap allocations" 
     var hs: [request.max_headers]Header = undefined;
     const parsed = parser.parseHead("GET /ping HTTP/1.1\r\nHost: x\r\n\r\n", &hs) catch unreachable;
 
-    const resp = app.dispatch(undefined, &parsed.request, &arena, "");
+    const resp = app.dispatch(undefined, &parsed.request, &arena, "", false);
     try testing.expectEqualStrings("pong", resp.body);
 
     var ob: [256]u8 = undefined;
@@ -1669,7 +1735,7 @@ test "contrast: Json handler does allocate (discriminates the alloc check)" {
     var parsed = parser.parseHead(raw, &hs) catch unreachable;
     parsed.request.body = raw[parsed.head_len .. parsed.head_len + parsed.request.contentLength().?];
 
-    const resp = app.dispatch(undefined, &parsed.request, &arena, "");
+    const resp = app.dispatch(undefined, &parsed.request, &arena, "", false);
     try testing.expectEqualStrings("grace", resp.body);
     try testing.expect(failing.allocations > 0); // JSON parse used the arena
 }
@@ -1860,7 +1926,7 @@ test "middleware: auth short-circuit and post-process header injection" {
 
 test "ConnReader buffer mechanics: buffered/consume/compact" {
     var backing: [16]u8 = "ABCDEFGH________".*;
-    var cr = ConnReader{ .socket = undefined, .io = undefined, .buf = &backing, .start = 0, .end = 8 };
+    var cr = ConnReader{ .src = .{ .plain = undefined }, .io = undefined, .buf = &backing, .start = 0, .end = 8 };
     try testing.expectEqualStrings("ABCDEFGH", cr.buffered());
     cr.consume(3); // drop "ABC"
     try testing.expectEqualStrings("DEFGH", cr.buffered());
@@ -4173,4 +4239,650 @@ test "end-to-end (evented): websocket fragmentation, ping, and close" {
     app.requestShutdown(shutdown_threaded.io());
     srv_thread.join();
     try testing.expect(serve_ctx.err == null);
+}
+
+// ---------------------------------------------------------------------------
+// Native TLS (serveTls) end-to-end tests. Ports 18300-18319 only.
+// ---------------------------------------------------------------------------
+const tls_lib = @import("tls");
+const tls_fx = struct {
+    const ec_cert = @embedFile("testdata/tls/ec_cert.pem");
+    const ec_key = @embedFile("testdata/tls/ec_key.pem");
+    const ec2_key = @embedFile("testdata/tls/ec2_key.pem");
+    const rsa_cert = @embedFile("testdata/tls/rsa_cert.pem");
+    const rsa_key = @embedFile("testdata/tls/rsa_key.pem");
+    /// Repo-relative: the unit-test run step's cwd is pinned to the build root.
+    const ec_path: tls_mod.Tls = .{
+        .cert = .{ .path = "src/testdata/tls/ec_cert.pem" },
+        .key = .{ .path = "src/testdata/tls/ec_key.pem" },
+    };
+    const ec_pem: tls_mod.Tls = .{ .cert = .{ .pem = ec_cert }, .key = .{ .pem = ec_key } };
+    const rsa_pem: tls_mod.Tls = .{ .cert = .{ .pem = rsa_cert }, .key = .{ .pem = rsa_key } };
+};
+
+/// loadTls + bind + spawn the accept loop (the TLS twin of startTestApp).
+fn startTlsTestApp(io: Io, app: *TestApp, port: u16, cfg: tls_mod.Tls) !Io.Future(void) {
+    try app.loadTls(io, cfg);
+    return startTestApp(io, app, port);
+}
+
+/// Test-only TLS client over tls.zig's client side. Heap-allocated and never
+/// moved: tls.Connection keeps pointers to sock_r/sock_w, rd points at conn.
+const TlsTestClient = struct {
+    stream: net.Stream,
+    sock_r: net.Stream.Reader,
+    sock_w: net.Stream.Writer,
+    conn: tls_lib.Connection,
+    rd: tls_lib.Connection.Reader,
+    root_ca: std.crypto.Certificate.Bundle,
+    rng_src: std.Random.IoSource,
+    in_buf: [tls_lib.input_buffer_len]u8,
+    out_buf: [tls_lib.output_buffer_len]u8,
+    plain: []u8,
+
+    const Opts = struct {
+        cert_pem: []const u8 = tls_fx.ec_cert,
+        alpn: []const []const u8 = &.{"http/1.1"},
+        strict_close_notify: bool = false,
+        /// Plaintext reader buffer; readResp needs a whole response in it.
+        plain_len: usize = 16 * 1024,
+    };
+
+    fn connect(io: Io, port: u16, o: Opts) !*TlsTestClient {
+        const gpa = testing.allocator;
+        const c = try gpa.create(TlsTestClient);
+        errdefer gpa.destroy(c);
+        c.plain = try gpa.alloc(u8, o.plain_len);
+        errdefer gpa.free(c.plain);
+        var caddr: net.IpAddress = .{ .ip4 = .loopback(port) };
+        c.stream = try caddr.connect(io, .{ .mode = .stream });
+        errdefer c.stream.close(io);
+        armRecvTimeout(c.stream.socket.handle);
+        c.root_ca = try tls_lib.config.cert.fromSlice(gpa, io, o.cert_pem);
+        errdefer c.root_ca.deinit(gpa);
+        c.rng_src = .{ .io = io };
+        c.sock_r = c.stream.reader(io, &c.in_buf);
+        c.sock_w = c.stream.writer(io, &c.out_buf);
+        c.conn = try tls_lib.client(&c.sock_r.interface, &c.sock_w.interface, .{
+            .host = "localhost",
+            .root_ca = c.root_ca,
+            .alpn_protocols = o.alpn,
+            .rng = c.rng_src.interface(),
+            .now = Io.Clock.real.now(io),
+            .strict_close_notify = o.strict_close_notify,
+        });
+        c.rd = c.conn.reader(c.plain);
+        return c;
+    }
+
+    fn send(c: *TlsTestClient, bytes: []const u8) !void {
+        try c.conn.writeAll(bytes);
+    }
+
+    fn reader(c: *TlsTestClient) *Io.Reader {
+        return &c.rd.interface;
+    }
+
+    fn deinit(c: *TlsTestClient, io: Io) void {
+        const gpa = testing.allocator;
+        c.conn.close() catch {};
+        c.stream.close(io);
+        c.root_ca.deinit(gpa);
+        gpa.free(c.plain);
+        gpa.destroy(c);
+    }
+};
+
+/// One request on a fresh TLS connection; the response is copied into out.
+fn tlsRequest(io: Io, port: u16, o: TlsTestClient.Opts, raw: []const u8, out: []u8) ![]const u8 {
+    const c = try TlsTestClient.connect(io, port, o);
+    defer c.deinit(io);
+    try c.send(raw);
+    return readResp(c.reader(), out);
+}
+
+const CountObs = struct {
+    n: std.atomic.Value(usize) = .init(0),
+    fn func(ctx: *anyopaque, _: observe_mod.AccessRecord) void {
+        const s: *CountObs = @ptrCast(@alignCast(ctx));
+        _ = s.n.fetchAdd(1, .monotonic);
+    }
+};
+
+/// Read until the server closes (EOF/reset), bounded by 2 s. Returns the
+/// elapsed ms and how many bytes arrived (copied into got).
+fn waitServerClose(io: Io, sock: net.Socket, got: []u8) !struct { ms: i96, n: usize } {
+    const t0 = nowNs(io);
+    var n: usize = 0;
+    while (true) {
+        if (nowNs(io) - t0 > 2_000_000_000) return error.TestTimeout;
+        const msg = sock.receiveTimeout(io, got[n..], msTimeout(100)) catch |e| switch (e) {
+            error.Timeout => continue,
+            else => break, // reset counts as closed
+        };
+        if (msg.data.len == 0) break;
+        n += msg.data.len;
+    }
+    return .{ .ms = @divTrunc(nowNs(io) - t0, 1_000_000), .n = n };
+}
+
+test "tls: GET over TLS (EC, path) + POST" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, .{});
+    defer app.deinit();
+    try app.get("/ping", pingHandler);
+    try app.post("/echo", echoBody);
+    const port: u16 = 18300;
+    var loop_fut = try startTlsTestApp(io, &app, port, tls_fx.ec_path);
+    // Deferred so a failed expectation still drains (a skipped await would
+    // hang threaded.deinit).
+    defer {
+        app.requestShutdown(io);
+        loop_fut.await(io);
+    }
+
+    var rb1: [2048]u8 = undefined;
+    const r1 = try tlsRequest(io, port, .{}, "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n", &rb1);
+    try testing.expect(std.mem.startsWith(u8, r1, "HTTP/1.1 200 OK"));
+    try testing.expect(std.mem.endsWith(u8, r1, "pong"));
+
+    var rb2: [2048]u8 = undefined;
+    const r2 = try tlsRequest(io, port, .{}, "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\n\r\nhello world", &rb2);
+    try testing.expect(std.mem.startsWith(u8, r2, "HTTP/1.1 200 OK"));
+    try testing.expect(std.mem.endsWith(u8, r2, "hello world"));
+}
+
+test "tls: GET over TLS (RSA, pem)" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "pong-rsa" };
+    var app = try TestApp.init(testing.allocator, &db, .{});
+    defer app.deinit();
+    try app.get("/ping", pingHandler);
+    const port: u16 = 18301;
+    var loop_fut = try startTlsTestApp(io, &app, port, tls_fx.rsa_pem);
+    // Deferred so a failed expectation still drains (a skipped await would
+    // hang threaded.deinit).
+    defer {
+        app.requestShutdown(io);
+        loop_fut.await(io);
+    }
+
+    var rb: [2048]u8 = undefined;
+    const r = try tlsRequest(io, port, .{ .cert_pem = tls_fx.rsa_cert }, "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n", &rb);
+    try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 OK"));
+    try testing.expect(std.mem.endsWith(u8, r, "pong-rsa"));
+}
+
+test "tls: keep-alive — two requests on one TLS connection" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, .{});
+    defer app.deinit();
+    try app.get("/ping", pingHandler);
+    try app.get("/users/:id", echoId);
+    const port: u16 = 18302;
+    var loop_fut = try startTlsTestApp(io, &app, port, tls_fx.ec_pem);
+    // Deferred so a failed expectation still drains (a skipped await would
+    // hang threaded.deinit).
+    defer {
+        app.requestShutdown(io);
+        loop_fut.await(io);
+    }
+
+    {
+        // Scoped: the client must close before shutdown, or the server's
+        // keep-alive read waits out idle_timeout_ms before the drain finishes.
+        const c = try TlsTestClient.connect(io, port, .{});
+        defer c.deinit(io);
+        try c.send("GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        var o1: [2048]u8 = undefined;
+        const r1 = readResp(c.reader(), &o1);
+        try testing.expect(std.mem.startsWith(u8, r1, "HTTP/1.1 200 OK"));
+        try testing.expect(std.mem.indexOf(u8, r1, "connection: keep-alive") != null);
+        try testing.expect(std.mem.endsWith(u8, r1, "pong"));
+        try c.send("GET /users/42 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        var o2: [2048]u8 = undefined;
+        const r2 = readResp(c.reader(), &o2);
+        try testing.expect(std.mem.startsWith(u8, r2, "HTTP/1.1 200 OK"));
+        try testing.expect(std.mem.endsWith(u8, r2, "forty-two"));
+    }
+}
+
+test "tls: 64 KiB request and response bodies round-trip across many records" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "" };
+    var app = try TestApp.init(testing.allocator, &db, .{ .read_buffer_size = 96 * 1024 });
+    defer app.deinit();
+    try app.post("/echo", echoBody);
+    const port: u16 = 18303;
+    var loop_fut = try startTlsTestApp(io, &app, port, tls_fx.ec_pem);
+    // Deferred so a failed expectation still drains (a skipped await would
+    // hang threaded.deinit).
+    defer {
+        app.requestShutdown(io);
+        loop_fut.await(io);
+    }
+
+    const n = 64 * 1024;
+    const head = "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65536\r\n\r\n";
+    const req = try testing.allocator.alloc(u8, head.len + n);
+    defer testing.allocator.free(req);
+    @memcpy(req[0..head.len], head);
+    for (req[head.len..], 0..) |*b, i| b.* = @intCast(i % 251);
+
+    {
+        // Scoped: the client must close before shutdown, or the server's
+        // keep-alive read waits out idle_timeout_ms before the drain finishes.
+        const c = try TlsTestClient.connect(io, port, .{ .plain_len = 96 * 1024 });
+        defer c.deinit(io);
+        try c.send(req);
+        const out = try testing.allocator.alloc(u8, 96 * 1024);
+        defer testing.allocator.free(out);
+        const r = readResp(c.reader(), out);
+        try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 OK"));
+        try testing.expectEqual(@as(usize, n), parseClen(r));
+        try testing.expect(r.len > n);
+        try testing.expectEqualSlices(u8, req[head.len..], r[r.len - n ..]);
+    }
+}
+
+test "tls: push, pull, and SSE streaming use chunked framing over TLS" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, .{});
+    defer app.deinit();
+    try app.get("/push", streamHandler);
+    try app.get("/chunks", twoChunksPullHandler);
+    try app.get("/events", sseHandler);
+    try app.get("/ping", pingHandler);
+    const port: u16 = 18304;
+    var loop_fut = try startTlsTestApp(io, &app, port, tls_fx.ec_pem);
+    // Deferred so a failed expectation still drains (a skipped await would
+    // hang threaded.deinit).
+    defer {
+        app.requestShutdown(io);
+        loop_fut.await(io);
+    }
+
+    {
+        // Scoped: the client must close before shutdown, or the server's
+        // keep-alive read waits out idle_timeout_ms before the drain finishes.
+        const c = try TlsTestClient.connect(io, port, .{});
+        defer c.deinit(io);
+
+        try c.send("GET /push HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        var o1: [4096]u8 = undefined;
+        const r1 = readChunkedResp(c.reader(), &o1);
+        try testing.expect(std.mem.indexOf(u8, r1, "transfer-encoding: chunked") != null);
+        try testing.expect(std.mem.endsWith(u8, r1, "12\r\nline0\nline1\nline2\n\r\n0\r\n\r\n"));
+
+        try c.send("GET /chunks HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        var o2: [4096]u8 = undefined;
+        const r2 = readChunkedResp(c.reader(), &o2);
+        try testing.expect(std.mem.endsWith(u8, r2, "3\r\none\r\n3\r\ntwo\r\n0\r\n\r\n"));
+
+        try c.send("GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        var o3: [4096]u8 = undefined;
+        const r3 = readChunkedResp(c.reader(), &o3);
+        try testing.expect(std.mem.indexOf(u8, r3, "content-type: text/event-stream\r\n") != null);
+        try testing.expect(std.mem.indexOf(u8, r3, "event: tick\nid: 1\ndata: hi\n\n") != null);
+
+        // Still alive after three streams.
+        try c.send("GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        var o4: [1024]u8 = undefined;
+        try testing.expect(std.mem.endsWith(u8, readResp(c.reader(), &o4), "pong"));
+    }
+}
+
+test "tls: wss — WebSocket handshake and echo over TLS" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "" };
+    var app = try TestApp.init(testing.allocator, &db, .{});
+    defer app.deinit();
+    try app.get("/ws", wsEchoHandler);
+    const port: u16 = 18305;
+    var loop_fut = try startTlsTestApp(io, &app, port, tls_fx.ec_pem);
+    // Deferred so a failed expectation still drains (a skipped await would
+    // hang threaded.deinit).
+    defer {
+        app.requestShutdown(io);
+        loop_fut.await(io);
+    }
+
+    {
+        // Scoped: the client must close before shutdown, or the server's
+        // keep-alive read waits out idle_timeout_ms before the drain finishes.
+        const c = try TlsTestClient.connect(io, port, .{});
+        defer c.deinit(io);
+        const r = c.reader();
+        try c.send("GET /ws HTTP/1.1\r\nHost: localhost\r\n" ++
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n" ++
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+        var tries: usize = 0;
+        while (std.mem.indexOf(u8, r.buffered(), "\r\n\r\n") == null) : (tries += 1) {
+            if (tries > 1000) return error.TestTimeout;
+            try r.fillMore();
+        }
+        const head_end = std.mem.indexOf(u8, r.buffered(), "\r\n\r\n").? + 4;
+        try testing.expect(std.mem.startsWith(u8, r.buffered(), "HTTP/1.1 101 Switching Protocols"));
+        try testing.expect(std.mem.indexOf(u8, r.buffered()[0..head_end], "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") != null);
+        r.toss(head_end);
+
+        // Two echoes: both post-upgrade reads go through the TLS path.
+        inline for (.{ "hi", "yo" }) |m| {
+            try c.send(&[_]u8{ 0x81, 0x82, 0, 0, 0, 0, m[0], m[1] });
+            tries = 0;
+            while (r.buffered().len < 4) : (tries += 1) {
+                if (tries > 1000) return error.TestTimeout;
+                try r.fillMore();
+            }
+            try testing.expectEqualSlices(u8, &[_]u8{ 0x81, 0x02, m[0], m[1] }, r.buffered()[0..4]);
+            r.toss(4);
+        }
+        try c.send(&[_]u8{ 0x88, 0x80, 0, 0, 0, 0 });
+        tries = 0;
+        while (r.buffered().len < 2) : (tries += 1) {
+            if (tries > 1000) return error.TestTimeout;
+            r.fillMore() catch break;
+        }
+        try testing.expectEqualSlices(u8, &[_]u8{ 0x88, 0x00 }, r.buffered()[0..2]);
+    }
+}
+
+test "tls: Context.secure + Forwarded report https (untrusted)" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "" };
+    var app = try TestApp.init(testing.allocator, &db, .{});
+    defer app.deinit();
+    try app.get("/scheme", schemeHandler);
+    const port: u16 = 18306;
+    var loop_fut = try startTlsTestApp(io, &app, port, tls_fx.ec_pem);
+    // Deferred so a failed expectation still drains (a skipped await would
+    // hang threaded.deinit).
+    defer {
+        app.requestShutdown(io);
+        loop_fut.await(io);
+    }
+
+    var rb: [1024]u8 = undefined;
+    // A spoofed header is ignored when untrusted; the connection is TLS.
+    const r = try tlsRequest(io, port, .{}, "GET /scheme HTTP/1.1\r\nHost: x\r\nX-Forwarded-Proto: http\r\n\r\n", &rb);
+    try testing.expect(std.mem.endsWith(u8, r, "\r\n\r\nhttps"));
+}
+
+test "tls: trusted Forwarded — missing header falls back to https, header wins" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "" };
+    var app = try TestApp.init(testing.allocator, &db, .{ .trust_forwarded = true });
+    defer app.deinit();
+    try app.get("/scheme", schemeHandler);
+    const port: u16 = 18307;
+    var loop_fut = try startTlsTestApp(io, &app, port, tls_fx.ec_pem);
+    // Deferred so a failed expectation still drains (a skipped await would
+    // hang threaded.deinit).
+    defer {
+        app.requestShutdown(io);
+        loop_fut.await(io);
+    }
+
+    var rb1: [1024]u8 = undefined;
+    const r1 = try tlsRequest(io, port, .{}, "GET /scheme HTTP/1.1\r\nHost: x\r\n\r\n", &rb1);
+    try testing.expect(std.mem.endsWith(u8, r1, "\r\n\r\nhttps"));
+    var rb2: [1024]u8 = undefined;
+    const r2 = try tlsRequest(io, port, .{}, "GET /scheme HTTP/1.1\r\nHost: x\r\nX-Forwarded-Proto: http\r\n\r\n", &rb2);
+    try testing.expect(std.mem.endsWith(u8, r2, "\r\n\r\nhttp"));
+}
+
+test "tls: ALPN negotiates http/1.1; a client without ALPN still connects" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, .{});
+    defer app.deinit();
+    try app.get("/ping", pingHandler);
+    const port: u16 = 18308;
+    var loop_fut = try startTlsTestApp(io, &app, port, tls_fx.ec_pem);
+    // Deferred so a failed expectation still drains (a skipped await would
+    // hang threaded.deinit).
+    defer {
+        app.requestShutdown(io);
+        loop_fut.await(io);
+    }
+
+    {
+        const c = try TlsTestClient.connect(io, port, .{ .alpn = &.{ "h2", "http/1.1" } });
+        defer c.deinit(io);
+        try testing.expectEqualStrings("http/1.1", c.conn.alpn_protocol.?);
+        try c.send("GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        var o: [1024]u8 = undefined;
+        try testing.expect(std.mem.endsWith(u8, readResp(c.reader(), &o), "pong"));
+    }
+    {
+        const c = try TlsTestClient.connect(io, port, .{ .alpn = &.{} });
+        defer c.deinit(io);
+        try testing.expect(c.conn.alpn_protocol == null);
+        try c.send("GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        var o: [1024]u8 = undefined;
+        try testing.expect(std.mem.startsWith(u8, readResp(c.reader(), &o), "HTTP/1.1 200 OK"));
+    }
+}
+
+test "tls: handshake deadline closes a silent TCP client (no observers)" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "" };
+    var app = try TestApp.init(testing.allocator, &db, .{ .read_timeout_ms = 300 });
+    defer app.deinit();
+    var obs: CountObs = .{};
+    try app.observe(.{ .context = &obs, .func = CountObs.func });
+    try app.get("/", pingHandler);
+    const port: u16 = 18309;
+    var loop_fut = try startTlsTestApp(io, &app, port, tls_fx.ec_pem);
+    // Deferred so a failed expectation still drains (a skipped await would
+    // hang threaded.deinit).
+    defer {
+        app.requestShutdown(io);
+        loop_fut.await(io);
+    }
+
+    var caddr: net.IpAddress = .{ .ip4 = .loopback(port) };
+    var cs = try caddr.connect(io, .{ .mode = .stream });
+    defer cs.close(io);
+    var got: [256]u8 = undefined;
+    const res = try waitServerClose(io, cs.socket, &got);
+    try testing.expect(res.ms < 2000);
+    try testing.expect(!std.mem.startsWith(u8, got[0..res.n], "HTTP/"));
+    try testing.expectEqual(@as(usize, 0), obs.n.load(.monotonic));
+}
+
+test "tls: handshake deadline is absolute — a trickled ClientHello is cut off" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "" };
+    var app = try TestApp.init(testing.allocator, &db, .{ .read_timeout_ms = 300 });
+    defer app.deinit();
+    var obs: CountObs = .{};
+    try app.observe(.{ .context = &obs, .func = CountObs.func });
+    try app.get("/", pingHandler);
+    const port: u16 = 18310;
+    var loop_fut = try startTlsTestApp(io, &app, port, tls_fx.ec_pem);
+    // Deferred so a failed expectation still drains (a skipped await would
+    // hang threaded.deinit).
+    defer {
+        app.requestShutdown(io);
+        loop_fut.await(io);
+    }
+
+    // A real ClientHello, produced by tls.zig's non-blocking client.
+    const rng_src: std.Random.IoSource = .{ .io = io };
+    var hello_cli = tls_lib.nonblock.Client.init(.{
+        .rng = rng_src.interface(),
+        .root_ca = .empty,
+        .host = "localhost",
+        .insecure_skip_verify = true,
+        .now = Io.Clock.real.now(io),
+    });
+    var hello_buf: [tls_lib.max_ciphertext_record_len]u8 = undefined;
+    const hello = (try hello_cli.run(&.{}, &hello_buf)).send;
+    try testing.expect(hello.len > 20); // ≥ 2 s of trickling at 100 ms/byte
+
+    var caddr: net.IpAddress = .{ .ip4 = .loopback(port) };
+    var cs = try caddr.connect(io, .{ .mode = .stream });
+    defer cs.close(io);
+    var wb: [16]u8 = undefined;
+    var cw = cs.writer(io, &wb);
+    const t0 = nowNs(io);
+    var closed = false;
+    var got: [256]u8 = undefined;
+    var n: usize = 0;
+    for (hello) |byte| {
+        if (nowNs(io) - t0 > 2_000_000_000) break; // fail fast below if never closed
+        cw.interface.writeByte(byte) catch break;
+        cw.interface.flush() catch break;
+        // ~100 ms between bytes, watching for the server's close meanwhile.
+        const msg = cs.socket.receiveTimeout(io, got[n..], msTimeout(100)) catch |e| switch (e) {
+            error.Timeout => continue,
+            else => {
+                closed = true;
+                break;
+            },
+        };
+        if (msg.data.len == 0) {
+            closed = true;
+            break;
+        }
+        n += msg.data.len;
+    }
+    if (!closed) {
+        const res = try waitServerClose(io, cs.socket, got[n..]);
+        n += res.n;
+    }
+    const ms = @divTrunc(nowNs(io) - t0, 1_000_000);
+    try testing.expect(ms < 2000);
+    try testing.expect(!std.mem.startsWith(u8, got[0..n], "HTTP/"));
+    try testing.expectEqual(@as(usize, 0), obs.n.load(.monotonic));
+}
+
+test "tls: plaintext HTTP to a TLS port gets no HTTP response, closed by the deadline" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "" };
+    var app = try TestApp.init(testing.allocator, &db, .{ .read_timeout_ms = 300 });
+    defer app.deinit();
+    var obs: CountObs = .{};
+    try app.observe(.{ .context = &obs, .func = CountObs.func });
+    try app.get("/", pingHandler);
+    const port: u16 = 18311;
+    var loop_fut = try startTlsTestApp(io, &app, port, tls_fx.ec_pem);
+    // Deferred so a failed expectation still drains (a skipped await would
+    // hang threaded.deinit).
+    defer {
+        app.requestShutdown(io);
+        loop_fut.await(io);
+    }
+
+    var caddr: net.IpAddress = .{ .ip4 = .loopback(port) };
+    var cs = try caddr.connect(io, .{ .mode = .stream });
+    defer cs.close(io);
+    var wb: [64]u8 = undefined;
+    var cw = cs.writer(io, &wb);
+    try cw.interface.writeAll("GET / HTTP/1.1\r\n\r\n");
+    try cw.interface.flush();
+    var got: [256]u8 = undefined;
+    const res = try waitServerClose(io, cs.socket, &got);
+    try testing.expect(res.ms < 2000);
+    try testing.expect(!std.mem.startsWith(u8, got[0..res.n], "HTTP/"));
+    try testing.expectEqual(@as(usize, 0), obs.n.load(.monotonic));
+}
+
+test "tls: oversized head -> 431 through the TLS writer, then close_notify" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "" };
+    var app = try TestApp.init(testing.allocator, &db, .{ .read_buffer_size = 64 });
+    defer app.deinit();
+    try app.get("/", pingHandler);
+    const port: u16 = 18312;
+    var loop_fut = try startTlsTestApp(io, &app, port, tls_fx.ec_pem);
+    // Deferred so a failed expectation still drains (a skipped await would
+    // hang threaded.deinit).
+    defer {
+        app.requestShutdown(io);
+        loop_fut.await(io);
+    }
+
+    {
+        // Scoped: the client must close before shutdown, or the server's
+        // keep-alive read waits out idle_timeout_ms before the drain finishes.
+        const c = try TlsTestClient.connect(io, port, .{ .strict_close_notify = true });
+        defer c.deinit(io);
+        try c.send("GET / HTTP/1.1\r\nX-Long: " ++ repeat("a", 120) ++ "\r\n\r\n");
+        var o: [1024]u8 = undefined;
+        const r = readResp(c.reader(), &o);
+        try testing.expect(std.mem.indexOf(u8, r, "431 Request Header Fields Too Large") != null);
+        // strict_close_notify: a bare TCP close would be TlsConnectionTruncated.
+        var tail: [64]u8 = undefined;
+        try testing.expectEqual(@as(usize, 0), try c.conn.read(&tail));
+    }
+}
+
+test "tls: serveTls fails before binding on a bad pair; no leaks" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "" };
+    const port: u16 = 18313;
+    const addr: net.IpAddress = .{ .ip4 = .loopback(port) };
+    {
+        var app = try TestApp.init(testing.allocator, &db, .{});
+        defer app.deinit();
+        try testing.expectError(error.KeyCertMismatch, app.serveTls(io, addr, .{
+            .cert = .{ .pem = tls_fx.ec_cert },
+            .key = .{ .pem = tls_fx.ec2_key },
+        }));
+        try testing.expect(app.server == null);
+        try testing.expectError(error.KeyCertMismatch, app.serveTls(io, addr, .{
+            .cert = .{ .pem = tls_fx.ec_cert },
+            .key = .{ .pem = tls_fx.rsa_key },
+        }));
+        try testing.expectError(error.NoCertificate, app.serveTls(io, addr, .{
+            .cert = .{ .pem = "not a certificate" },
+            .key = .{ .pem = tls_fx.ec_key },
+        }));
+        try testing.expect(std.meta.isError(app.serveTls(io, addr, .{
+            .cert = .{ .pem = tls_fx.ec_cert },
+            .key = .{ .pem = "garbage" },
+        })));
+        try testing.expectError(error.FileNotFound, app.serveTls(io, addr, .{
+            .cert = .{ .path = "src/testdata/tls/missing.pem" },
+            .key = .{ .path = "src/testdata/tls/ec_key.pem" },
+        }));
+        try testing.expect(app.server == null);
+    }
+    // The port was never bound: a fresh listener (no SO_REUSEADDR) gets it.
+    var a = addr;
+    var srv = try a.listen(io, .{});
+    srv.socket.close(io);
 }

@@ -25,6 +25,9 @@ pub fn Context(comptime AppState: type) type {
         /// Per-request id (validated incoming `X-Request-Id` or a generated one);
         /// empty unless `Options.request_id` is enabled. Exposed via `RequestId`.
         request_id: []const u8 = "",
+        /// True when the request arrived over native TLS (`App.serveTls`);
+        /// false for plain `serve` and `serveEvented`. Read by `Forwarded`.
+        secure: bool = false,
     };
 }
 
