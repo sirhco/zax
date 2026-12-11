@@ -57,6 +57,8 @@ only; one certificate (no SNI / multiple certificates); no client certificates
 (mTLS); no hot certificate reload (restart to rotate); no session resumption or
 0-RTT; no HTTP/2. Each TLS connection allocates about 33 KiB of extra buffers
 (`max_in_flight` bounds the total). Key-file permissions are not checked.
+Private keys larger than 4096 bytes once decoded (e.g. RSA-8192) are not
+supported (a tls.zig limit).
 
 **Building.** `zig build` now needs the tls.zig package in Zig's cache: on a
 networked machine this is automatic; for offline builds run `zig build --fetch`
