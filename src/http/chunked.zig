@@ -153,9 +153,9 @@ test "ChunkedWriter frames each flush as a chunk + finish emits terminator" {
     const w = cw.writer();
 
     try w.writeAll("ab");
-    try w.flush();        // → "2\r\nab\r\n"
+    try w.flush(); // → "2\r\nab\r\n"
     try w.writeAll("cde");
-    try cw.finish();      // flush "cde" → "3\r\ncde\r\n", then terminator "0\r\n\r\n"
+    try cw.finish(); // flush "cde" → "3\r\ncde\r\n", then terminator "0\r\n\r\n"
 
     try testing.expectEqualStrings("2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n", under.buffered());
 }
@@ -165,8 +165,8 @@ test "ChunkedWriter: empty flush emits no chunk" {
     var under = Writer.fixed(&under_buf);
     var cw_buf: [32]u8 = undefined;
     var cw = ChunkedWriter.init(&under, &cw_buf);
-    try cw.writer().flush();   // nothing buffered → no chunk
-    try cw.finish();           // just the terminator
+    try cw.writer().flush(); // nothing buffered → no chunk
+    try cw.finish(); // just the terminator
     try testing.expectEqualStrings("0\r\n\r\n", under.buffered());
 }
 
@@ -275,7 +275,7 @@ test "fuzz: decodeInPlace never panics on arbitrary input" {
             const n = smith.sliceWithHash(&buf, 0x9002);
             _ = decodeInPlace(buf[0..n], 4096); // bounded max
             const n2 = smith.sliceWithHash(&buf, 0x9003);
-            _ = decodeInPlace(buf[0..n2], 0);   // unbounded max
+            _ = decodeInPlace(buf[0..n2], 0); // unbounded max
         }
     }.one, .{ .corpus = &.{
         "5\r\nhello\r\n0\r\n\r\n",

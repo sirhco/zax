@@ -96,10 +96,18 @@ const Trace = struct {
         // Tally dominant segment for this request.
         var max_val = h;
         var dom: TraceSeg = .head;
-        if (b2 > max_val) { max_val = b2; dom = .body; }
-        if (d > max_val) { max_val = d; dom = .dispatch; }
-        if (w > max_val) { dom = .write; }
-        _ = self.dominant[@intFromEnum(dom)].fetchAdd(1, .monotonic);
+        if (b2 > max_val) {
+            max_val = b2;
+            dom = .body;
+        }
+        if (d > max_val) {
+            max_val = d;
+            dom = .dispatch;
+        }
+        if (w > max_val) {
+            dom = .write;
+        }
+        _ = self.dominant[@backingInt(dom)].fetchAdd(1, .monotonic);
     }
 
     fn dump(self: *const Trace) void {
@@ -447,8 +455,7 @@ pub fn App(comptime AppState: type) type {
             // Supported on Linux (epoll) and macOS/BSD (kqueue).
             // Unsupported on Windows and wasm — no epoll/kqueue there.
             const reactor_supported = comptime switch (builtin.os.tag) {
-                .linux, .macos, .ios, .tvos, .watchos, .visionos, .maccatalyst, .driverkit,
-                .freebsd, .dragonfly, .netbsd, .openbsd => true,
+                .linux, .macos, .ios, .tvos, .watchos, .visionos, .maccatalyst, .driverkit, .freebsd, .dragonfly, .netbsd, .openbsd => true,
                 else => false,
             };
             if (comptime !reactor_supported) return error.EventedUnsupported;
@@ -713,8 +720,7 @@ pub fn App(comptime AppState: type) type {
                         }
                     };
                     var sink = ThreadedSink{ .writer = w };
-                    var conn = ws_mod.WsConn{ .ctx = &sink, .vtable = &ThreadedSink.vt,
-                        .state_ptr = up.state_ptr, .arena = arena.allocator() };
+                    var conn = ws_mod.WsConn{ .ctx = &sink, .vtable = &ThreadedSink.vt, .state_ptr = up.state_ptr, .arena = arena.allocator() };
 
                     // Seed the frame buffer with any pipelined post-handshake bytes.
                     cr.consume(consumed);
@@ -1409,30 +1415,22 @@ test "security: CL+TE request smuggling attempt rejected with 400" {
 
     // CL + TE → 400 (framing conflict)
     var rb1: [2048]u8 = undefined;
-    const resp1 = doRequest(io, port,
-        "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nhello",
-        &rb1);
+    const resp1 = doRequest(io, port, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nhello", &rb1);
     try testing.expect(std.mem.startsWith(u8, resp1, "HTTP/1.1 400"));
 
     // Duplicate Content-Length → 400
     var rb2: [2048]u8 = undefined;
-    const resp2 = doRequest(io, port,
-        "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\ncontent-length: 5\r\n\r\nhello",
-        &rb2);
+    const resp2 = doRequest(io, port, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\ncontent-length: 5\r\n\r\nhello", &rb2);
     try testing.expect(std.mem.startsWith(u8, resp2, "HTTP/1.1 400"));
 
     // Normal CL POST → 200 (no false positive)
     var rb3: [2048]u8 = undefined;
-    const resp3 = doRequest(io, port,
-        "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello",
-        &rb3);
+    const resp3 = doRequest(io, port, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello", &rb3);
     try testing.expect(std.mem.indexOf(u8, resp3, "200") != null);
 
     // Normal chunked POST → 200 (no false positive)
     var rb4: [2048]u8 = undefined;
-    const resp4 = doRequest(io, port,
-        "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
-        &rb4);
+    const resp4 = doRequest(io, port, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", &rb4);
     try testing.expect(std.mem.indexOf(u8, resp4, "200") != null);
 
     app.requestShutdown(io);
@@ -1458,9 +1456,7 @@ test "security: duplicate Transfer-Encoding rejected with 400" {
 
     // Two Transfer-Encoding headers → 400 (multi-TE smuggling vector)
     var rb: [2048]u8 = undefined;
-    const resp = doRequest(io, port,
-        "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n",
-        &rb);
+    const resp = doRequest(io, port, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n", &rb);
     try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 400"));
 
     app.requestShutdown(io);
@@ -2609,9 +2605,9 @@ test "validRid accepts safe tokens, rejects unsafe" {
     try testing.expect(validRid("abc-123"));
     try testing.expect(validRid("00000000000000a1"));
     try testing.expect(!validRid(""));
-    try testing.expect(!validRid("bad id"));   // space
-    try testing.expect(!validRid("a\r\nb"));   // CRLF
-    try testing.expect(!validRid("a/b"));      // slash
+    try testing.expect(!validRid("bad id")); // space
+    try testing.expect(!validRid("a\r\nb")); // CRLF
+    try testing.expect(!validRid("a/b")); // slash
     try testing.expect(!validRid(repeat("x", 129))); // too long
 }
 
@@ -2985,8 +2981,7 @@ test "streaming: persistent push-stream uses chunked framing and keeps connectio
 
 /// True when the evented reactor is available on this platform.
 const evented_supported = switch (builtin.os.tag) {
-    .linux, .macos, .ios, .tvos, .watchos, .visionos, .maccatalyst, .driverkit,
-    .freebsd, .dragonfly, .netbsd, .openbsd => true,
+    .linux, .macos, .ios, .tvos, .watchos, .visionos, .maccatalyst, .driverkit, .freebsd, .dragonfly, .netbsd, .openbsd => true,
     else => false,
 };
 
@@ -3107,8 +3102,7 @@ test "serveEvented: returns EventedUnsupported on non-Linux" {
     // (Windows, wasm). On Linux and macOS/BSD the reactor is supported and
     // serveEvented would actually start — so we skip there.
     const reactor_supported = switch (builtin.os.tag) {
-        .linux, .macos, .ios, .tvos, .watchos, .visionos, .maccatalyst, .driverkit,
-        .freebsd, .dragonfly, .netbsd, .openbsd => true,
+        .linux, .macos, .ios, .tvos, .watchos, .visionos, .maccatalyst, .driverkit, .freebsd, .dragonfly, .netbsd, .openbsd => true,
         else => false,
     };
     if (reactor_supported) return error.SkipZigTest;
@@ -3639,8 +3633,7 @@ test "e2e: cors preflight 204 and actual request gets allow-origin" {
 
     // Preflight: OPTIONS with Origin + Access-Control-Request-Method → 204 + allow-methods.
     var rb1: [1024]u8 = undefined;
-    const pre = doRequest(io, port,
-        "OPTIONS /x HTTP/1.1\r\nHost: x\r\nOrigin: https://a.com\r\nAccess-Control-Request-Method: GET\r\n\r\n", &rb1);
+    const pre = doRequest(io, port, "OPTIONS /x HTTP/1.1\r\nHost: x\r\nOrigin: https://a.com\r\nAccess-Control-Request-Method: GET\r\n\r\n", &rb1);
     try testing.expect(std.mem.indexOf(u8, pre, "HTTP/1.1 204") != null);
     try testing.expect(std.mem.indexOf(u8, pre, "access-control-allow-methods:") != null);
 
@@ -3851,7 +3844,7 @@ test "end-to-end: websocket fragmentation, ping, and close (threaded)" {
 
     // 2. Fragmented message: text fin=0 "Hel" + continuation fin=1 "lo" -> echoed whole "Hello".
     const frag1 = [_]u8{ 0x01, 0x83, 0x00, 0x00, 0x00, 0x00, 'H', 'e', 'l' }; // opcode text(0x1), fin=0
-    const frag2 = [_]u8{ 0x80, 0x82, 0x00, 0x00, 0x00, 0x00, 'l', 'o' };       // opcode continuation(0x0), fin=1
+    const frag2 = [_]u8{ 0x80, 0x82, 0x00, 0x00, 0x00, 0x00, 'l', 'o' }; // opcode continuation(0x0), fin=1
     cw.interface.writeAll(&frag1) catch unreachable;
     cw.interface.writeAll(&frag2) catch unreachable;
     cw.interface.flush() catch unreachable;
@@ -4107,7 +4100,7 @@ test "end-to-end (evented): websocket fragmentation, ping, and close" {
 
     // 3. Fragmented message: text fin=0 "Hel" + continuation fin=1 "lo" -> echoed whole "Hello".
     const frag1 = [_]u8{ 0x01, 0x83, 0x00, 0x00, 0x00, 0x00, 'H', 'e', 'l' }; // opcode text(0x1), fin=0
-    const frag2 = [_]u8{ 0x80, 0x82, 0x00, 0x00, 0x00, 0x00, 'l', 'o' };       // opcode continuation(0x0), fin=1
+    const frag2 = [_]u8{ 0x80, 0x82, 0x00, 0x00, 0x00, 0x00, 'l', 'o' }; // opcode continuation(0x0), fin=1
     try sevWrite(cfd, &frag1);
     try sevWrite(cfd, &frag2);
     var frag_buf: [64]u8 = undefined;

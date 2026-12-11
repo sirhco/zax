@@ -51,7 +51,10 @@ pub const Files = struct {
     /// Serve an explicit (handler-controlled) file path, relative to the cwd.
     pub fn file(self: Files, path: []const u8) !Response {
         const bytes = std.Io.Dir.cwd().readFileAlloc(
-            self.io, path, self.arena, std.Io.Limit.limited(default_max_file_size),
+            self.io,
+            path,
+            self.arena,
+            std.Io.Limit.limited(default_max_file_size),
         ) catch |e| switch (e) {
             error.FileNotFound, error.NotDir, error.IsDir => return error.NotFound,
             error.AccessDenied, error.PermissionDenied => return error.Forbidden,

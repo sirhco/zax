@@ -101,7 +101,7 @@ test "WebSocket.fromContext rejects each missing handshake header" {
 
 test "WebSocket.fromContext rejects a non-13 version" {
     const pairs = [_][2][]const u8{
-        .{ "Upgrade", "websocket" }, .{ "Connection", "Upgrade" },
+        .{ "Upgrade", "websocket" },       .{ "Connection", "Upgrade" },
         .{ "Sec-WebSocket-Version", "8" }, .{ "Sec-WebSocket-Key", "x" },
     };
     const req = FakeReq{ .pairs = &pairs };
@@ -112,7 +112,10 @@ test "WebSocket.onUpgrade builds a 101 with the RFC accept value" {
     const req = FakeReq{ .pairs = &valid_pairs };
     const w = try WebSocket.fromContext(ctxWith(&req));
     const H = struct {
-        fn onMsg(conn: *ws.WsConn, f: ws.Frame) void { _ = conn; _ = f; }
+        fn onMsg(conn: *ws.WsConn, f: ws.Frame) void {
+            _ = conn;
+            _ = f;
+        }
     };
     const resp = w.onUpgrade(.{ .on_message = H.onMsg });
     try testing.expectEqual(@import("../http/response.zig").Status.switching_protocols, resp.status);
@@ -129,7 +132,7 @@ test "classify maps NotWebSocketUpgrade to 426" {
 
 test "WebSocket.fromContext rejects an Upgrade header without the websocket token" {
     const pairs = [_][2][]const u8{
-        .{ "Upgrade", "not-websocket" }, .{ "Connection", "Upgrade" },
+        .{ "Upgrade", "not-websocket" },    .{ "Connection", "Upgrade" },
         .{ "Sec-WebSocket-Version", "13" }, .{ "Sec-WebSocket-Key", "x" },
     };
     const req = FakeReq{ .pairs = &pairs };
@@ -139,7 +142,7 @@ test "WebSocket.fromContext rejects an Upgrade header without the websocket toke
 test "WebSocket.fromContext accepts a Connection list and rejects a non-token substring" {
     // Real browsers send e.g. "Connection: keep-alive, Upgrade" -> accepted.
     const ok_pairs = [_][2][]const u8{
-        .{ "Upgrade", "websocket" }, .{ "Connection", "keep-alive, Upgrade" },
+        .{ "Upgrade", "websocket" },        .{ "Connection", "keep-alive, Upgrade" },
         .{ "Sec-WebSocket-Version", "13" }, .{ "Sec-WebSocket-Key", "x" },
     };
     const ok_req = FakeReq{ .pairs = &ok_pairs };
@@ -147,7 +150,7 @@ test "WebSocket.fromContext accepts a Connection list and rejects a non-token su
 
     // "upgrade-insecure-requests" contains "upgrade" as a substring but is not the token -> rejected.
     const bad_pairs = [_][2][]const u8{
-        .{ "Upgrade", "websocket" }, .{ "Connection", "upgrade-insecure-requests" },
+        .{ "Upgrade", "websocket" },        .{ "Connection", "upgrade-insecure-requests" },
         .{ "Sec-WebSocket-Version", "13" }, .{ "Sec-WebSocket-Key", "x" },
     };
     const bad_req = FakeReq{ .pairs = &bad_pairs };

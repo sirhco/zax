@@ -87,8 +87,7 @@ pub const WorkerOpts = struct {
 
 // Whether this platform has a functional reactor backend.
 const reactor_supported = switch (builtin.os.tag) {
-    .linux, .macos, .ios, .tvos, .watchos, .visionos, .maccatalyst, .driverkit,
-    .freebsd, .dragonfly, .netbsd, .openbsd => true,
+    .linux, .macos, .ios, .tvos, .watchos, .visionos, .maccatalyst, .driverkit, .freebsd, .dragonfly, .netbsd, .openbsd => true,
     else => false,
 };
 
@@ -614,7 +613,12 @@ pub const Worker = struct {
                     return;
                 };
                 slot.ws = ws_session.WsSession.init(
-                    slot.read_buf, slot.ws_out_buf, up.handler, up.state_ptr, slot.arena.allocator(), self.opts.ws_max_message_size,
+                    slot.read_buf,
+                    slot.ws_out_buf,
+                    up.handler,
+                    up.state_ptr,
+                    slot.arena.allocator(),
+                    self.opts.ws_max_message_size,
                 );
                 slot.ws.?.bind();
                 slot.ws.?.seed(c.read_buf[c.r_start..c.r_end]);
@@ -671,7 +675,10 @@ pub const Worker = struct {
     fn drainAll(self: *Worker) void {
         for (self.slots, 0..) |*slot, i| {
             if (!slot.active) continue;
-            if (slot.ws) |*sess| { sess.onClose(); slot.ws = null; }
+            if (slot.ws) |*sess| {
+                sess.onClose();
+                slot.ws = null;
+            }
             self.poller.del(slot.fd);
             closeFd(slot.fd);
             self.timer.remove(i);
@@ -1333,7 +1340,10 @@ test "worker: write-stall deadline — server reaps a peer that stops reading" {
         var inner: usize = 0;
         while (inner < 256) : (inner += 1) {
             const n = testReadNonblock(cfd, &drain_buf);
-            if (n == 0 or n == -2) { got_close = true; break; }
+            if (n == 0 or n == -2) {
+                got_close = true;
+                break;
+            }
             if (n == -1) break;
         }
         if (got_close) break;

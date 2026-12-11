@@ -35,8 +35,7 @@ const linux = std.os.linux;
 // ---------------------------------------------------------------------------
 
 const is_bsd = switch (builtin.os.tag) {
-    .macos, .ios, .tvos, .watchos, .visionos, .maccatalyst, .driverkit,
-    .freebsd, .dragonfly, .netbsd, .openbsd => true,
+    .macos, .ios, .tvos, .watchos, .visionos, .maccatalyst, .driverkit, .freebsd, .dragonfly, .netbsd, .openbsd => true,
     else => false,
 };
 

@@ -19,7 +19,7 @@ pub const Opcode = enum(u4) {
     _,
 
     pub fn isControl(op: Opcode) bool {
-        return @intFromEnum(op) >= 0x8;
+        return @backingInt(op) >= 0x8;
     }
 };
 
@@ -63,7 +63,7 @@ pub fn parseFrame(buf: []u8) ParseError!Parsed {
     const b0 = buf[0];
     const b1 = buf[1];
     const fin = (b0 & 0x80) != 0;
-    const opcode: Opcode = @enumFromInt(@as(u4, @truncate(b0 & 0x0F)));
+    const opcode: Opcode = @fromBackingInt(@intCast(@as(u4, @truncate(b0 & 0x0F))));
     const masked = (b1 & 0x80) != 0;
     const len7: u7 = @truncate(b1 & 0x7F);
 
@@ -104,7 +104,7 @@ pub fn parseFrame(buf: []u8) ParseError!Parsed {
 /// Serialize ONE server frame (FIN = 1, unmasked) to `w`: header (with the
 /// minimal 7/16/64-bit length form) + `payload`.
 pub fn writeFrame(w: *std.Io.Writer, opcode: Opcode, payload: []const u8) std.Io.Writer.Error!void {
-    try w.writeByte(0x80 | @as(u8, @intFromEnum(opcode)));
+    try w.writeByte(0x80 | @as(u8, @backingInt(opcode)));
     if (payload.len < 126) {
         try w.writeByte(@intCast(payload.len));
     } else if (payload.len <= 0xFFFF) {
@@ -289,7 +289,7 @@ pub fn pump(buf: []u8, start: *usize, end: *usize, conn: *WsConn, handler: Handl
 
 // Test helper: build a masked client frame into `out`, return the used slice.
 fn buildMaskedFrame(out: []u8, fin: bool, opcode: Opcode, key: [4]u8, payload: []const u8) []u8 {
-    out[0] = (if (fin) @as(u8, 0x80) else 0) | @as(u8, @intFromEnum(opcode));
+    out[0] = (if (fin) @as(u8, 0x80) else 0) | @as(u8, @backingInt(opcode));
     var i: usize = 0;
     if (payload.len < 126) {
         out[1] = 0x80 | @as(u8, @intCast(payload.len));
@@ -663,7 +663,7 @@ test "ws: pump rejects a reserved control opcode with 1002" {
     var buf: [32]u8 = undefined;
     const key = [4]u8{ 8, 8, 8, 8 };
     // 0xB is a reserved control opcode (fin=1, small payload) — must close with 1002.
-    const frame = buildMaskedFrame(&buf, true, @as(Opcode, @enumFromInt(0xB)), key, "hi");
+    const frame = buildMaskedFrame(&buf, true, @as(Opcode, @fromBackingInt(@intCast(0xB))), key, "hi");
     var sink = TestSink{ .gpa = std.testing.allocator };
     defer sink.sent.deinit(std.testing.allocator);
     var conn = makeConn(&sink);
