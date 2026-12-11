@@ -160,6 +160,10 @@ pub fn build(b: *std.Build) void {
 
     // A run step that will run the test executable.
     const run_mod_tests = b.addRunArtifact(mod_tests);
+    // The test process inherits the cwd `zig build` was invoked from; pin it to
+    // the build root so tests that open repo-relative paths (the TLS `.path`
+    // fixtures under src/testdata/tls/) work from any subdirectory.
+    run_mod_tests.setCwd(b.path("."));
 
     // Creates an executable that will run `test` blocks from the executable's
     // root module. Note that test executables only test one module at a time,
