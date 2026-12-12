@@ -276,8 +276,9 @@ pub const Conn = struct {
     linger_bytes: usize = 0,
     /// R7: the peer has shut down its sending side (a hup event, or a read
     /// that returned EOF). What the kernel still holds is read and complete
-    /// requests are answered (the last with `connection: close`); after that
-    /// the connection closes — `step` never returns `.want_read` again.
+    /// requests are answered (the last with `connection: close`, as far as
+    /// the look-ahead in `step` can tell); after that the connection closes —
+    /// `step` never returns `.want_read` or `.want_stream_repoll` again.
     peer_eof: bool = false,
 
     /// Absolute monotonic deadline in nanoseconds for the current state.
@@ -599,9 +600,10 @@ pub const Conn = struct {
     }
 
     /// R7: whether `read_buf[r_start..r_end]` holds another request that will
-    /// get a response: a complete one, or one that already fails (bad head,
-    /// oversized body). Never mutates the buffer (a chunked body is checked
-    /// on an arena copy, since a complete decode compacts in place).
+    /// get a response: a complete one, or one that already fails (bad head, or
+    /// a body too large even once `compact` has moved it to the front). Never
+    /// mutates the buffer (a chunked body is checked on an arena copy, since a
+    /// complete decode compacts in place).
     fn nextRequestComplete(self: *Conn) bool {
         const buf = self.read_buf[self.r_start..self.r_end];
         if (buf.len == 0) return false;
@@ -612,7 +614,7 @@ pub const Conn = struct {
         switch (p.framing) {
             .none => return true,
             .length => |n| {
-                const buf_bound = self.read_buf.len - (self.r_start + p.head_len);
+                const buf_bound = self.read_buf.len - p.head_len;
                 const limit = if (self.max_body_size == 0) buf_bound else @min(self.max_body_size, buf_bound);
                 return n > limit or body.len >= n;
             },
@@ -810,11 +812,15 @@ pub const Conn = struct {
                             self.head_scan = 0; // request boundary
 
                             // R7: after the peer's EOF, the last complete buffered
-                            // request is answered with `connection: close`.
+                            // request is answered with `connection: close`. A full
+                            // buffer leaves that undecided (the kernel may hold the
+                            // rest of the next request): stay persistent, and the
+                            // loop compacts and reads on after this response.
                             var last_after_eof = false;
                             if (self.peer_eof) {
                                 self.drainKernel(t);
-                                last_after_eof = !self.nextRequestComplete();
+                                last_after_eof = self.r_end < self.read_buf.len and
+                                    !self.nextRequestComplete();
                             }
 
                             // Keep-alive decision (mirrors server.zig handleConn).
@@ -920,6 +926,12 @@ pub const Conn = struct {
                             switch (ps.next(self.pullDst())) {
                                 .chunk => |n| {
                                     if (n == 0) {
+                                        // R7: no hup can follow to reap it, so do not wait.
+                                        if (self.peer_eof) {
+                                            self.pull_streamer = null;
+                                            self.state = .closing;
+                                            return .done_close;
+                                        }
                                         // Whole-stream idle cap: no data for too long → hard close (truncate).
                                         if (self.stream_idle_timeout_ms != 0) {
                                             const now = monotonicNow();
@@ -995,6 +1007,12 @@ pub const Conn = struct {
                                 switch (ps.next(self.pullDst())) {
                                     .chunk => |n| {
                                         if (n == 0) {
+                                            // R7: no hup can follow to reap it, so do not wait.
+                                            if (self.peer_eof) {
+                                                self.pull_streamer = null;
+                                                self.state = .closing;
+                                                return .done_close;
+                                            }
                                             if (self.stream_idle_timeout_ms != 0) {
                                                 const now = monotonicNow();
                                                 if (now - self.last_produce_ns >
@@ -1091,11 +1109,10 @@ pub const Conn = struct {
                                 // pipelined data present — stay in the loop
                                 continue;
                             }
-                            if (self.peer_eof) {
-                                // R7: nothing left to answer and nothing more will come.
-                                self.state = .closing;
-                                return .done_close;
-                            }
+                            // R7: the peer's EOF may have been seen only during this
+                            // write, with more requests still in the kernel. Read on;
+                            // `.reading_head` closes silently once nothing is left.
+                            if (self.peer_eof) continue;
                             // Enter idle state and set idle deadline.
                             self.armIdle();
                             return .want_read;
@@ -3569,6 +3586,108 @@ test "conn: R7 after peer EOF an incomplete request closes silently" {
     c.peer_eof = true;
     try testing.expectEqual(StepResult.done_close, c.step(ft.transport(), makeEchoDispatcher()));
     try testing.expectEqual(@as(usize, 0), ft.written.items.len);
+}
+
+test "conn: R7 a request that arrives while a response is blocked mid-write is answered after the hup" {
+    var ft = FakeTransport.init(testing.allocator, &.{
+        "GET /a HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET /b HTTP/1.1\r\nHost: x\r\n\r\n",
+    }); // then EOF
+    defer ft.deinit();
+    ft.write_block_after_bytes = 10;
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var c = Conn.init(&rbuf, &wbuf, &arena);
+    const t = ft.transport();
+    const d = makeEchoDispatcher();
+    try testing.expectEqual(StepResult.want_write, c.step(t, d)); // partial write
+    try testing.expectEqual(StepResult.want_write, c.step(t, d)); // blocked
+    try testing.expectEqual(State.writing, c.state);
+    c.peer_eof = true; // the hup arrives during the write; /b is still in the kernel
+    try testing.expectEqual(StepResult.done_close, c.step(t, d));
+    const out = ft.written.items;
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "HTTP/1.1 200 "));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "connection: close\r\n"));
+    try testing.expect(std.mem.endsWith(u8, out, "/b"));
+}
+
+test "conn: R7 after peer EOF, a request straddling the end of read_buf is answered" {
+    const nexts = [_][]const u8{
+        "GET /b HTTP/1.1\r\nHost: x\r\n\r\n",
+        "POST /b HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+    };
+    const fill: [1024]u8 = @splat('b');
+    var rbuf: [1024]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    // The first request's body length sweeps the buffer end across the whole
+    // second request, including a first request that fills read_buf exactly.
+    var exact_fills: usize = 0;
+    for (nexts) |next| for (850..rbuf.len) |body_len| {
+        var raw: [2048]u8 = undefined;
+        const first = try std.fmt.bufPrint(&raw, "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: {d}\r\n\r\n{s}", .{ body_len, fill[0..body_len] });
+        if (first.len > rbuf.len) break;
+        if (first.len == rbuf.len) exact_fills += 1;
+        @memcpy(raw[first.len..][0..next.len], next);
+        var ft = FakeTransport.init(testing.allocator, &.{raw[0 .. first.len + next.len]}); // then EOF
+        defer ft.deinit();
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var c = Conn.init(&rbuf, &wbuf, &arena);
+        c.peer_eof = true;
+        try testing.expectEqual(StepResult.done_close, c.step(ft.transport(), makeEchoDispatcher()));
+        const out = ft.written.items;
+        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "HTTP/1.1 200 "));
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "connection: close\r\n"));
+        try testing.expect(std.mem.endsWith(u8, out, "/b"));
+    };
+    try testing.expectEqual(nexts.len, exact_fills);
+}
+
+test "conn: R7 after peer EOF, a truncated body does not count as a next request" {
+    const fill: [600]u8 = @splat('b');
+    const head = "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 600\r\n\r\n";
+    // The second body would fit in an empty read_buf, but not in what is left
+    // of it before compaction; the FIN cuts it off after 100 bytes.
+    var ft = FakeTransport.init(testing.allocator, &.{ head, &fill, head, fill[0..100] });
+    defer ft.deinit();
+    var rbuf: [1024]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var c = Conn.init(&rbuf, &wbuf, &arena);
+    c.peer_eof = true;
+    try testing.expectEqual(StepResult.done_close, c.step(ft.transport(), makeEchoDispatcher()));
+    const out = ft.written.items;
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "HTTP/1.1 "));
+    try testing.expect(std.mem.indexOf(u8, out, "connection: close\r\n") != null);
+}
+
+test "conn: R7 after peer EOF, a stream with nothing ready closes instead of parking or spinning" {
+    const Never = struct {
+        fn next(_: *anyopaque, _: []u8) response_mod.PullResult {
+            return .{ .chunk = 0 };
+        }
+        fn dispatch(ctx: *anyopaque, _: *const request.Request, _: *std.heap.ArenaAllocator) Response {
+            return .{ .pull_streamer = .{ .context = ctx, .nextFn = next } };
+        }
+    };
+    var dummy: u8 = 0;
+    const d = Dispatcher{ .ctx = &dummy, .dispatchFn = Never.dispatch };
+    for ([_]u32{ 5, 0 }) |repoll_ms| { // 0: no parking, the step asks for a write instead
+        var ft = FakeTransport.init(testing.allocator, &.{"GET /sse HTTP/1.1\r\nHost: x\r\n\r\n"});
+        defer ft.deinit();
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var c = Conn.init(&rbuf, &wbuf, &arena);
+        c.stream_repoll_ms = repoll_ms;
+        c.peer_eof = true;
+        try testing.expectEqual(StepResult.done_close, c.step(ft.transport(), d));
+        try testing.expect(std.mem.startsWith(u8, ft.written.items, "HTTP/1.1 200 "));
+    }
 }
 
 test "conn: R8 a new connection waits under the idle deadline and closes silently" {

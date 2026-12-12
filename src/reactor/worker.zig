@@ -590,7 +590,7 @@ pub const Worker = struct {
                 }
             },
             .want_write => {
-                self.rearm(fd, slot_idx, c, false, true) catch {
+                self.rearmWrite(fd, slot_idx, c) catch {
                     self.closeSlot(slot_idx, fd);
                     return;
                 };
@@ -604,7 +604,13 @@ pub const Worker = struct {
                 // Producer returned chunk(0) — not ready yet (e.g. sparse SSE stream).
                 // Disarm WRITE to stop busy-spin; KEEP READ armed so a peer disconnect
                 // during a parked stream is reaped (RDHUP/EOF → hup → closeSlot).
-                self.rearm(fd, slot_idx, c, true, false) catch {
+                // R7: after the peer's EOF no hup would come to reap it, so it
+                // closes at once (Conn does not park then, but be safe).
+                if (c.peer_eof) {
+                    self.closeSlot(slot_idx, fd);
+                    return;
+                }
+                self.poller.mod(fd, @intCast(slot_idx), true, false) catch {
                     self.closeSlot(slot_idx, fd);
                     return;
                 };
@@ -644,11 +650,11 @@ pub const Worker = struct {
         }
     }
 
-    /// Re-arm a connection's interest set. After the peer's EOF (R7) the
-    /// read side (which would report the EOF forever) is left out.
-    fn rearm(self: *Worker, fd: i32, slot_idx: usize, c: *const Conn, read: bool, write: bool) !void {
-        if (c.peer_eof) return self.poller.modNoHup(fd, @intCast(slot_idx), write);
-        return self.poller.mod(fd, @intCast(slot_idx), read, write);
+    /// Re-arm a connection for writing. After the peer's EOF (R7) the hup
+    /// (which would be reported forever) is left out.
+    fn rearmWrite(self: *Worker, fd: i32, slot_idx: usize, c: *const Conn) !void {
+        if (c.peer_eof) return self.poller.modNoHup(fd, @intCast(slot_idx), true);
+        return self.poller.mod(fd, @intCast(slot_idx), false, true);
     }
 
     fn closeWsSlot(self: *Worker, slot_idx: usize, fd: i32) void {
@@ -870,7 +876,8 @@ fn expiredCb(slot_idx: usize) void {
             // onDeadline for .streaming returns .want_write, not .want_stream_repoll.
             // This branch is unreachable in practice but required by the exhaustive switch.
             // Treat as another park: keep read armed, re-insert the timer.
-            w.rearm(fd, slot_idx, &slot.conn, true, false) catch {
+            if (slot.conn.peer_eof) return w.closeSlot(slot_idx, fd);
+            w.poller.mod(fd, @intCast(slot_idx), true, false) catch {
                 w.closeSlot(slot_idx, fd);
                 return;
             };
@@ -1521,17 +1528,12 @@ test "evented slot ensureBuffers allocates once and is idempotent" {
     try std.testing.expectEqual(wptr, slot.write_buf.ptr);
 }
 
-test "worker: R7 a hup on a reading slot still produces the response" {
-    if (!reactor_supported) return error.SkipZigTest;
+/// Run a one-off worker against a client that has already queued one GET and
+/// its FIN, so the worker's first readable event for the slot carries the hup.
+/// Reads the reply into `buf`; `eof` is false if the server had not closed the
+/// connection after 5 s.
+fn testRequestThenFin(disp: Dispatcher, buf: []u8) !struct { got: []const u8, eof: bool } {
     const testing = std.testing;
-
-    const DispCtx = struct {
-        fn dispatch(_: *anyopaque, _: *const request.Request, _: *std.heap.ArenaAllocator) Response {
-            return Response.text("ok");
-        }
-    };
-    var dummy: u8 = 0;
-    const disp = Dispatcher{ .ctx = @ptrCast(&dummy), .dispatchFn = DispCtx.dispatch };
     const opts = WorkerOpts{
         .max_connections = 8,
         .read_buffer_size = 4 * 1024,
@@ -1549,8 +1551,6 @@ test "worker: R7 a hup on a reading slot still produces the response" {
     defer worker.deinit();
     const port = testGetPort(worker.listen_fd);
 
-    // Deterministic: the request and the FIN are both queued before the
-    // worker runs, so its first readable event for the slot carries the hup.
     const cfd = try testConnect(port);
     defer closeFd(cfd);
     try testWrite(cfd, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
@@ -1564,7 +1564,6 @@ test "worker: R7 a hup on a reading slot still produces the response" {
 
     const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
 
-    var buf: [2048]u8 = undefined;
     var total: usize = 0;
     var eof = false;
     while (total < buf.len) {
@@ -1580,10 +1579,42 @@ test "worker: R7 a hup on a reading slot still produces the response" {
     shutdown.store(true, .release);
     worker.wake();
     thread.join();
+    return .{ .got = buf[0..total], .eof = eof };
+}
 
-    const got = buf[0..total];
-    try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 200 "));
-    try testing.expect(std.mem.indexOf(u8, got, "connection: close\r\n") != null);
-    try testing.expect(std.mem.endsWith(u8, got, "ok"));
-    try testing.expect(eof);
+test "worker: R7 a hup on a reading slot still produces the response" {
+    if (!reactor_supported) return error.SkipZigTest;
+    const testing = std.testing;
+
+    const DispCtx = struct {
+        fn dispatch(_: *anyopaque, _: *const request.Request, _: *std.heap.ArenaAllocator) Response {
+            return Response.text("ok");
+        }
+    };
+    var dummy: u8 = 0;
+    var buf: [2048]u8 = undefined;
+    const r = try testRequestThenFin(.{ .ctx = @ptrCast(&dummy), .dispatchFn = DispCtx.dispatch }, &buf);
+    try testing.expect(std.mem.startsWith(u8, r.got, "HTTP/1.1 200 "));
+    try testing.expect(std.mem.indexOf(u8, r.got, "connection: close\r\n") != null);
+    try testing.expect(std.mem.endsWith(u8, r.got, "ok"));
+    try testing.expect(r.eof);
+}
+
+test "worker: R7 a stream that parks after the hup is closed" {
+    if (!reactor_supported) return error.SkipZigTest;
+    const testing = std.testing;
+
+    const DispCtx = struct {
+        fn neverReady(_: *anyopaque, _: []u8) @import("../http/response.zig").PullResult {
+            return .{ .chunk = 0 };
+        }
+        fn dispatch(ctx: *anyopaque, _: *const request.Request, _: *std.heap.ArenaAllocator) Response {
+            return .{ .pull_streamer = .{ .context = ctx, .nextFn = neverReady } };
+        }
+    };
+    var dummy: u8 = 0;
+    var buf: [2048]u8 = undefined;
+    const r = try testRequestThenFin(.{ .ctx = @ptrCast(&dummy), .dispatchFn = DispCtx.dispatch }, &buf);
+    try testing.expect(std.mem.startsWith(u8, r.got, "HTTP/1.1 200 "));
+    try testing.expect(r.eof);
 }
