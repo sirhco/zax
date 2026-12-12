@@ -511,6 +511,14 @@ pub fn App(comptime AppState: type) type {
             const AppIoBundle = struct {
                 app: *Self,
                 io: Io,
+                /// R10: the dispatched request's record, held from `dispatch`
+                /// until `finish` knows what was really written. One slot, no
+                /// locking: only this bundle's worker thread touches it, and
+                /// `Conn.step` dispatches, prepares the response and finishes
+                /// without returning to the event loop, so requests never overlap.
+                /// `path` and `request_id` alias the connection's read buffer and
+                /// arena, neither of which is reused before `finish`.
+                pending: ?observe_mod.AccessRecord = null,
             };
 
             const DispatchFn = struct {
@@ -533,23 +541,31 @@ pub fn App(comptime AppState: type) type {
                         resp = resp.withHeader(arena.allocator(), "x-request-id", rid) catch resp;
                     }
                     // R15: replace a response whose headers could split it with a
-                    // 500 that closes (Conn.step honours close_connection), before
-                    // observers so they record the 500.
+                    // 500 that closes (Conn.step honours close_connection).
                     if (!resp.headersValid()) resp = Response.invalidHeaders();
                     if (b.app.observers.items.len > 0) {
                         const dur: u64 = @intCast(@max(@as(i96, 0), conn_mod.monotonicNow() - t0));
-                        const rec = observe_mod.AccessRecord{
+                        b.pending = .{
                             .method = req.method,
                             .path = req.path,
-                            .status = resp.status.code(),
+                            .status = undefined, // set by `finish`
                             .duration_ns = dur,
-                            // R10: 0 when no body bytes will be written (1xx/204/304, HEAD).
-                            .bytes = if (response.writesBody(resp.status, req.method)) resp.body.len else 0,
+                            .bytes = undefined, // set by `finish`
                             .request_id = rid,
                         };
-                        for (b.app.observers.items) |obs| obs.func(obs.context, rec);
                     }
                     return resp;
+                }
+
+                /// R10: run the observers with the status and body byte count the
+                /// client is sent (a 500 when `Conn` had to replace the response).
+                fn finish(ctx: *anyopaque, status: response.Status, bytes: usize) void {
+                    const b: *AppIoBundle = @ptrCast(@alignCast(ctx));
+                    var rec = b.pending orelse return; // no observers
+                    b.pending = null;
+                    rec.status = status.code();
+                    rec.bytes = bytes;
+                    for (b.app.observers.items) |obs| obs.func(obs.context, rec);
                 }
             };
 
@@ -594,6 +610,7 @@ pub fn App(comptime AppState: type) type {
                 const disp = Dispatcher{
                     .ctx = @ptrCast(&bundles[i]),
                     .dispatchFn = DispatchFn.dispatch,
+                    .finishFn = DispatchFn.finish,
                 };
                 workers_slice[i] = Worker.init(
                     self.gpa,
@@ -6163,4 +6180,69 @@ test "idle: a silent new connection closes at idle_timeout_ms without 408 (event
     srv_thread.join();
     try testing.expect(serve_ctx.err == null);
     try testing.expect(ok);
+}
+
+// ---------------------------------------------------------------------------
+// R10: a response the evented backend has to replace with a 500 is recorded
+// as that 500, not as the handler's status. Port 18438.
+// ---------------------------------------------------------------------------
+
+/// Streams 2 KiB, more than the test's write buffer.
+fn oversizePushHandler(a: @import("extract/alloc.zig").Alloc) !Response {
+    const Big = struct {
+        fn write(_: *const @This(), w: *Io.Writer) anyerror!void {
+            for (0..128) |_| try w.writeAll("0123456789abcdef");
+        }
+    };
+    return Response.stream(Big, try a.value.create(Big), Big.write, "text/plain");
+}
+
+test "observe: R10 a push stream that overflows write_buf is recorded as the 500 sent (evented)" {
+    if (!evented_supported) return error.SkipZigTest;
+
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, .{ .write_buffer_size = 512 });
+    defer app.deinit();
+    var obs = SemObs{};
+    try app.get("/bigpush", oversizePushHandler);
+    try app.get("/ping", pingHandler);
+    try app.observe(.{ .context = &obs, .func = SemObs.func });
+
+    const port: u16 = 18438;
+    const ServeCtx = struct { app: *TestApp, io: Io, port: u16, err: ?anyerror = null };
+    var srv_threaded = Io.Threaded.init(testing.allocator, .{});
+    defer srv_threaded.deinit();
+    var serve_ctx = ServeCtx{ .app = &app, .io = srv_threaded.io(), .port = port };
+    const srv_thread = try std.Thread.spawn(.{}, struct {
+        fn run(ctx: *ServeCtx) void {
+            ctx.app.serveEvented(ctx.io, .{ .ip4 = .loopback(ctx.port) }, .{ .workers = 1 }) catch |e| {
+                ctx.err = e;
+            };
+        }
+    }.run, .{&serve_ctx});
+    sevWaitListening(port, 50);
+
+    var big_buf: [4096]u8 = undefined;
+    const big = semExchange(port, "GET /bigpush HTTP/1.1\r\nHost: x\r\n\r\n", &big_buf);
+    var ping_buf: [1024]u8 = undefined;
+    const ping = semExchange(port, "GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &ping_buf);
+
+    var shutdown_threaded = Io.Threaded.init(testing.allocator, .{});
+    defer shutdown_threaded.deinit();
+    app.requestShutdown(shutdown_threaded.io());
+    srv_thread.join();
+
+    try testing.expect(serve_ctx.err == null);
+    try testing.expect(std.mem.startsWith(u8, big, "HTTP/1.1 500 "));
+    try testing.expect(semHas(semHead(big), "\r\nconnection: close\r\n"));
+    try testing.expectEqual(semHead(big).len, big.len); // no body, no partial 200
+    try testing.expect(std.mem.startsWith(u8, ping, "HTTP/1.1 200 "));
+
+    try testing.expectEqual(@as(usize, 2), obs.n.load(.acquire)); // once per request
+    const big_rec = obs.find(.GET, "/bigpush") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u16, 500), big_rec.status);
+    try testing.expectEqual(@as(usize, 0), big_rec.bytes);
+    const ping_rec = obs.find(.GET, "/ping") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u16, 200), ping_rec.status);
+    try testing.expectEqual(semHead(ping).len + ping_rec.bytes, ping.len);
 }

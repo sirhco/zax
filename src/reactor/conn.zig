@@ -33,9 +33,18 @@ const Header = request.Header;
 pub const Dispatcher = struct {
     ctx: *anyopaque,
     dispatchFn: *const fn (ctx: *anyopaque, req: *const request.Request, arena: *std.heap.ArenaAllocator) Response,
+    /// R10: called exactly once after each `dispatchFn`, when the response (or
+    /// the 500 that replaces it) is ready in `write_buf`, with the status and
+    /// body byte count the client is sent. The request and everything in its
+    /// arena are still valid. Null = not interested.
+    finishFn: ?*const fn (ctx: *anyopaque, status: response_mod.Status, bytes: usize) void = null,
 
     pub fn dispatch(self: Dispatcher, req: *const request.Request, arena: *std.heap.ArenaAllocator) Response {
         return self.dispatchFn(self.ctx, req, arena);
+    }
+
+    pub fn finish(self: Dispatcher, status: response_mod.Status, bytes: usize) void {
+        if (self.finishFn) |f| f(self.ctx, status, bytes);
     }
 };
 
@@ -225,8 +234,10 @@ pub const Conn = struct {
     /// reserved — not yet wired to any read site; w_off/w_len serve this role currently.
     stream_chunk_len: usize = 0,
 
-    /// Observer hook: called after each response is serialized, before writing.
-    /// Null = zero-cost no-op. Task 8 will wire this up; the seam is here.
+    /// Observer hook: called once per dispatched request after its response is
+    /// serialized, before writing, with the response actually sent (R10: the
+    /// replacement 500 when the handler's could not be). Not called for a
+    /// successful WebSocket upgrade. Null = zero-cost no-op.
     on_response: ?*const fn (req: *const request.Request, resp: *const Response) void = null,
 
     // -----------------------------------------------------------------------
@@ -565,6 +576,66 @@ pub const Conn = struct {
         return true;
     }
 
+    /// Load a bodyless 500 in place of a response that could not be prepared,
+    /// close after it, and return it.
+    fn replaceWith500(self: *Conn) Response {
+        self.serializeError(.internal_server_error);
+        self.close_after_write = true;
+        return Response.fromStatus(.internal_server_error);
+    }
+
+    /// Load `resp` into `write_buf` and set up everything the `.writing` state
+    /// needs to send it. Returns the response the client will get: `resp` (with
+    /// its final `keep_alive`), or the 500 that replaces it when it cannot be
+    /// prepared.
+    fn prepareResponse(self: *Conn, req: *const request.Request, resp: Response, persistent: bool) Response {
+        var sent = resp;
+
+        // WebSocket upgrade: serialize the 101; once it has drained, `step`
+        // signals the worker.
+        if (resp.upgrade) |up| {
+            // 101 won't fit (absurdly small write_buf) — 500 + close.
+            _ = self.serializeUpgrade(up.accept) catch return self.replaceWith500();
+            self.ws_upgrade = up;
+            sent.status = .switching_protocols; // what serializeUpgrade wrote
+            return sent;
+        }
+
+        // R1: the single framing decision. The evented backend has
+        // no true push streaming: a push `streamer` that runs is
+        // rendered into write_buf and the connection closes
+        // (close-delimited), but rules 1-2 (no body) keep the
+        // request's persistence.
+        const is_push = resp.streamer != null and resp.pull_streamer == null;
+        var pl = response_mod.plan(resp, req.method, req.version_minor, persistent);
+        if (is_push and pl.run_producer) pl = response_mod.plan(resp, req.method, req.version_minor, false);
+        sent.keep_alive = pl.keep_alive;
+
+        if (pl.run_producer) {
+            if (resp.pull_streamer) |ps| {
+                // Pull-streamed responses: true non-blocking streaming.
+                // Head won't fit (extremely small write_buf) — 500 + close.
+                _ = self.serializeHeadPlanned(sent, pl) catch return self.replaceWith500();
+                self.stream_chunked = pl.mode == .chunked;
+                self.pull_streamer = ps; // `.writing` pumps the head first
+                self.last_produce_ns = monotonicNow();
+            } else {
+                // Push stream: head + the producer's output, rendered into
+                // write_buf (close-delimited); 500 when it does not fit.
+                if (!self.renderPush(sent, pl)) return self.replaceWith500();
+            }
+        } else if (self.serializePlanned(sent, pl)) |_| {} else |_| {
+            // Response body overflowed write_buf — send the head from
+            // write_buf, then pump the body in place (no copy).
+            // Only fall back to 500 if the head itself overflows.
+            _ = self.serializeHeadPlanned(sent, pl) catch return self.replaceWith500();
+            self.pending_body = if (pl.write_body) resp.body else &.{};
+            self.body_phase = false; // head first; body_phase set after wrote_all
+        }
+        if (!pl.keep_alive) self.close_after_write = true;
+        return sent;
+    }
+
     /// R6: whether the close that follows the current write must linger:
     /// always after a terminal error or `close_connection` response, else only
     /// when input past the consumed request is already buffered.
@@ -830,77 +901,18 @@ pub const Conn = struct {
                                 !last_after_eof;
 
                             // Dispatch → Response.
-                            var resp = d.dispatch(&p.request, self.arena);
+                            const resp = d.dispatch(&p.request, self.arena);
                             // A response may demand a close (e.g. the R15 500).
                             persistent = persistent and !resp.close_connection;
                             if (resp.close_connection) self.linger_after_write = true; // R6
 
-                            // WebSocket upgrade: serialize the 101 and signal the worker.
-                            if (resp.upgrade) |up| {
-                                self.ws_upgrade = up;
-                                if (self.serializeUpgrade(up.accept)) |_| {} else |_| {
-                                    // 101 won't fit (absurdly small write_buf) — 500 + close.
-                                    self.ws_upgrade = null;
-                                    self.serializeError(.internal_server_error);
-                                    self.close_after_write = true;
-                                    self.state = .writing;
-                                    continue;
-                                }
-                                self.state = .writing; // drain the 101, then signal upgraded
-                                continue;
-                            }
-
-                            // R1: the single framing decision. The evented backend has
-                            // no true push streaming: a push `streamer` that runs is
-                            // rendered into write_buf and the connection closes
-                            // (close-delimited), but rules 1-2 (no body) keep the
-                            // request's persistence.
-                            const is_push = resp.streamer != null and resp.pull_streamer == null;
-                            var pl = response_mod.plan(resp, p.request.method, p.request.version_minor, persistent);
-                            if (is_push and pl.run_producer) pl = response_mod.plan(resp, p.request.method, p.request.version_minor, false);
-                            resp.keep_alive = pl.keep_alive;
-
-                            // Observer hook (zero-cost when null).
-                            if (self.on_response) |hook| hook(&p.request, &resp);
-
-                            // Pull-streamed responses: true non-blocking streaming.
-                            if (pl.run_producer and resp.pull_streamer != null) {
-                                self.stream_chunked = pl.mode == .chunked;
-                                if (self.serializeHeadPlanned(resp, pl)) |_| {} else |_| {
-                                    // Head won't fit (extremely small write_buf) — 500 + close.
-                                    self.serializeError(.internal_server_error);
-                                    self.stream_chunked = false;
-                                    self.close_after_write = true;
-                                    self.state = .writing;
-                                    continue;
-                                }
-                                self.pull_streamer = resp.pull_streamer.?;
-                                self.last_produce_ns = monotonicNow();
-                                self.close_after_write = !pl.keep_alive; // chunked → keep-alive after terminator
-                                self.state = .writing; // pump the head first
-                                continue;
-                            }
-
-                            if (pl.run_producer) {
-                                // Push stream: head + the producer's output, rendered into
-                                // write_buf (close-delimited); 500 when it does not fit.
-                                self.close_after_write = true;
-                                if (!self.renderPush(resp, pl)) self.serializeError(.internal_server_error);
-                            } else if (self.serializePlanned(resp, pl)) |_| {
-                                if (!pl.keep_alive) self.close_after_write = true;
-                            } else |_| {
-                                // Response body overflowed write_buf — send the head from
-                                // write_buf, then pump the body in place (no copy).
-                                // Only fall back to 500 if the head itself overflows.
-                                if (self.serializeHeadPlanned(resp, pl)) |_| {
-                                    self.pending_body = if (pl.write_body) resp.body else &.{};
-                                    self.body_phase = false; // head first; body_phase set after wrote_all
-                                    if (!pl.keep_alive) self.close_after_write = true;
-                                } else |_| {
-                                    // Head too large — synthesize 500 and close.
-                                    self.serializeError(.internal_server_error);
-                                    self.close_after_write = true;
-                                }
+                            // R10: report what write_buf now holds, not what the
+                            // handler returned. Nothing has been sent, compacted or
+                            // reset yet, so the request's slices are still valid.
+                            const sent = self.prepareResponse(&p.request, resp, persistent);
+                            d.finish(sent.status, if (response_mod.writesBody(sent.status, p.request.method)) sent.body.len else 0);
+                            if (self.ws_upgrade == null) {
+                                if (self.on_response) |hook| hook(&p.request, &sent);
                             }
 
                             self.state = .writing;
@@ -3740,4 +3752,172 @@ test "conn: R5 100 Continue is written once, then the body is read and answered"
     const out = ft.written.items;
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "100 Continue"));
     try testing.expect(std.mem.indexOf(u8, out, "HTTP/1.1 200 ") != null);
+}
+
+// ---------------------------------------------------------------------------
+// R10: finish and on_response report the response actually written
+// ---------------------------------------------------------------------------
+
+/// Serves one canned response and records every report about it.
+const ReportProbe = struct {
+    const Report = struct { status: response_mod.Status, bytes: usize };
+
+    resp: Response,
+    dispatched: usize = 0,
+    finished: usize = 0,
+    finish: Report = undefined,
+
+    // `on_response` carries no context, so its record is container-level.
+    var hook_calls: usize = 0;
+    var hook: Response = undefined;
+
+    fn dispatchFn(ctx: *anyopaque, _: *const request.Request, _: *std.heap.ArenaAllocator) Response {
+        const p: *ReportProbe = @ptrCast(@alignCast(ctx));
+        p.dispatched += 1;
+        return p.resp;
+    }
+    fn finishFn(ctx: *anyopaque, status: response_mod.Status, bytes: usize) void {
+        const p: *ReportProbe = @ptrCast(@alignCast(ctx));
+        p.finished += 1;
+        p.finish = .{ .status = status, .bytes = bytes };
+    }
+    fn onResponse(_: *const request.Request, resp: *const Response) void {
+        hook_calls += 1;
+        hook = resp.*;
+    }
+
+    /// Drive one request through a Conn whose write buffer is `wbuf`.
+    fn run(p: *ReportProbe, ft: *FakeTransport, wbuf: []u8) StepResult {
+        hook_calls = 0;
+        var rbuf: [1024]u8 = undefined;
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var c = Conn.init(&rbuf, wbuf, &arena);
+        c.on_response = onResponse;
+        const d = Dispatcher{ .ctx = p, .dispatchFn = dispatchFn, .finishFn = finishFn };
+        return c.step(ft.transport(), d);
+    }
+
+    /// The handler's response was replaced: one whole 500 on the wire, and
+    /// both reports say so.
+    fn expectReplacedBy500(p: *ReportProbe, wbuf: []u8) !void {
+        var ft = FakeTransport.init(testing.allocator, &.{"GET /x HTTP/1.1\r\nHost: x\r\n\r\n"});
+        defer ft.deinit();
+        try testing.expectEqual(StepResult.done_close, p.run(&ft, wbuf));
+
+        const out = ft.written.items;
+        try testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 500 "));
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "HTTP/1.1 "));
+        try testing.expect(std.mem.indexOf(u8, out, "\r\nconnection: close\r\n") != null);
+        try testing.expect(std.mem.endsWith(u8, out, "\r\n\r\n"));
+
+        try testing.expectEqual(@as(usize, 1), p.dispatched);
+        try testing.expectEqual(@as(usize, 1), p.finished);
+        try testing.expectEqual(Report{ .status = .internal_server_error, .bytes = 0 }, p.finish);
+        try testing.expectEqual(@as(usize, 1), hook_calls);
+        try testing.expectEqual(response_mod.Status.internal_server_error, hook.status);
+        try testing.expect(!hook.keep_alive);
+    }
+};
+
+test "conn: R10 a push producer that fails is reported as the 500 written" {
+    const Push = struct {
+        fn run(_: *const anyopaque, w: *std.Io.Writer) anyerror!void {
+            try w.writeAll("partial");
+            return error.ProducerFailed;
+        }
+    };
+    var p = ReportProbe{ .resp = .{ .streamer = .{ .context = &{}, .func = Push.run } } };
+    var wbuf: [512]u8 = undefined;
+    try p.expectReplacedBy500(&wbuf);
+}
+
+test "conn: R10 push output larger than write_buf is reported as the 500 written" {
+    const Push = struct {
+        fn run(_: *const anyopaque, w: *std.Io.Writer) anyerror!void {
+            for (0..64) |_| try w.writeAll("0123456789abcdef");
+        }
+    };
+    var p = ReportProbe{ .resp = .{ .streamer = .{ .context = &{}, .func = Push.run } } };
+    var wbuf: [512]u8 = undefined;
+    try p.expectReplacedBy500(&wbuf);
+}
+
+test "conn: R10 a head that does not fit is reported as the 500 written" {
+    const Pull = struct {
+        fn next(_: *anyopaque, _: []u8) response_mod.PullResult {
+            return .done;
+        }
+    };
+    const headers: []const Header = &.{.{ .name = "x-big", .value = repeat("h", 300) }};
+    var dummy: u8 = 0;
+    var wbuf: [256]u8 = undefined;
+
+    var buffered = ReportProbe{ .resp = .{ .body = "hello", .headers = headers } };
+    try buffered.expectReplacedBy500(&wbuf);
+    var pulled = ReportProbe{ .resp = .{ .headers = headers, .pull_streamer = .{ .context = &dummy, .nextFn = Pull.next } } };
+    try pulled.expectReplacedBy500(&wbuf);
+}
+
+fn ignoreWsMessage(_: *ws.WsConn, _: ws.Frame) void {}
+
+test "conn: R10 a 101 handshake that does not fit is reported as the 500 written" {
+    var st: u8 = 0;
+    var p = ReportProbe{ .resp = .{ .status = .switching_protocols, .upgrade = .{
+        .accept = @splat('a'),
+        .handler = .{ .on_message = ignoreWsMessage },
+        .state_ptr = &st,
+    } } };
+    // One byte short of the 129-byte handshake; the 500 head still fits.
+    var wbuf: [128]u8 = undefined;
+    try p.expectReplacedBy500(&wbuf);
+}
+
+test "conn: R10 a successful upgrade finishes as 101 without on_response" {
+    var st: u8 = 0;
+    var p = ReportProbe{ .resp = .{ .status = .switching_protocols, .upgrade = .{
+        .accept = @splat('a'),
+        .handler = .{ .on_message = ignoreWsMessage },
+        .state_ptr = &st,
+    } } };
+    var ft = FakeTransport.init(testing.allocator, &.{"GET /ws HTTP/1.1\r\nHost: x\r\n\r\n"});
+    defer ft.deinit();
+    var wbuf: [129]u8 = undefined;
+    try testing.expectEqual(StepResult.upgraded, p.run(&ft, &wbuf));
+    try testing.expectEqual(@as(usize, 1), p.finished);
+    try testing.expectEqual(ReportProbe.Report{ .status = .switching_protocols, .bytes = 0 }, p.finish);
+    try testing.expectEqual(@as(usize, 0), ReportProbe.hook_calls);
+}
+
+test "conn: R10 a response that is written is reported once with its body length" {
+    const Case = struct { raw: []const u8, body: []const u8, bytes: usize };
+    const cases = [_]Case{
+        .{ .raw = "GET /x HTTP/1.1\r\nHost: x\r\n\r\n", .body = "hello", .bytes = 5 },
+        .{ .raw = "HEAD /x HTTP/1.1\r\nHost: x\r\n\r\n", .body = "hello", .bytes = 0 },
+        // Head fits, body is pumped in place.
+        .{ .raw = "GET /x HTTP/1.1\r\nHost: x\r\n\r\n", .body = repeat("b", 1000), .bytes = 1000 },
+    };
+    for (cases) |case| {
+        var p = ReportProbe{ .resp = Response.text(case.body) };
+        var ft = FakeTransport.init(testing.allocator, &.{case.raw});
+        defer ft.deinit();
+        var wbuf: [256]u8 = undefined;
+        _ = p.run(&ft, &wbuf);
+        try testing.expect(std.mem.startsWith(u8, ft.written.items, "HTTP/1.1 200 "));
+        try testing.expectEqual(@as(usize, 1), p.finished);
+        try testing.expectEqual(ReportProbe.Report{ .status = .ok, .bytes = case.bytes }, p.finish);
+        try testing.expectEqual(@as(usize, 1), ReportProbe.hook_calls);
+        try testing.expectEqual(response_mod.Status.ok, ReportProbe.hook.status);
+        try testing.expect(ReportProbe.hook.keep_alive);
+    }
+}
+
+test "conn: R10 a terminal parse error is not dispatched, so it is not reported" {
+    var p = ReportProbe{ .resp = Response.text("unused") };
+    var ft = FakeTransport.init(testing.allocator, &.{"BAD\r\n\r\n"});
+    defer ft.deinit();
+    var wbuf: [256]u8 = undefined;
+    _ = p.run(&ft, &wbuf);
+    try testing.expect(std.mem.startsWith(u8, ft.written.items, "HTTP/1.1 400 "));
+    try testing.expectEqual(@as(usize, 0), p.dispatched + p.finished + ReportProbe.hook_calls);
 }
