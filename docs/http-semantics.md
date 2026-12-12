@@ -1,0 +1,123 @@
+# HTTP/1.1 response semantics and connection handling
+
+How zax frames responses and manages connections (RFC 9110 / RFC 9112). Both
+backends (`App.serve` / `App.serveTls` and `App.serveEvented`) follow every
+rule below and send the same status line, the same framing headers
+(`content-length`, `transfer-encoding`, `connection`) and the same body
+bytes. No setting turns a rule off; [http-parsing.md](http-parsing.md) covers
+how requests are parsed.
+
+## Response framing (R1)
+
+`zax.response.plan(resp, method, version_minor, persistent)` returns a
+`Plan` (`mode: BodyMode`, `content_length`, `write_body`, `run_producer`,
+`content_type`, `keep_alive`). It is the only place either backend decides
+framing; the first matching rule wins:
+
+| Rule | Applies to | On the wire |
+|---|---|---|
+| 1 | Status 1xx, 204 or 304 (any method) | No `content-length`, no `transfer-encoding`, no `content-type`, no body; every other header (`etag`, `vary`, `cache-control`, `location`, ...) is kept. The producer of a stream never runs. |
+| 2 | `HEAD`, buffered response | `content-length: <body length>` and `content-type`, no body. |
+| 2 | `HEAD`, streamed response | `content-type`, no `content-length`, no `transfer-encoding`, no body; the producer never runs. |
+| 3 | Streamed (`stream`, `sse`, `streamPull`, `ssePull`), persistent HTTP/1.1 request | `transfer-encoding: chunked`, `connection: keep-alive`. |
+| 4 | Streamed, otherwise (HTTP/1.0, even with `Connection: keep-alive`; or a non-persistent request) | Close-delimited: `connection: close`, no `transfer-encoding`, the body ends when the server closes. |
+| 5 | Buffered | `content-length: <body length>` and the body. |
+
+Rules 1 and 2 keep the request's persistence, so a HEAD request can be
+followed by another request on the same connection.
+`zax.response.writesBody(status, method)` is false exactly for rules 1-2.
+
+On the evented backend a push stream (`stream`/`sse`) is not streamed: its
+output is rendered into the write buffer after the head (rule 4,
+close-delimited) and the connection closes; a 500 is sent instead when it does
+not fit. Use `streamPull`/`ssePull` there for true streaming.
+
+## HEAD (R2)
+
+A `HEAD` request to a path with no HEAD route but a GET route runs the GET
+handler, with the same middleware; the response is then framed by rule 2. An
+explicit HEAD route takes priority. A 405 `allow` header lists `HEAD`
+whenever it lists `GET` (`allow: GET, HEAD`). GET handlers must therefore be
+safe to run for HEAD (RFC 9110 §9.2.1).
+
+## Date (R3)
+
+Every response either backend writes (buffered, streamed, routed errors and
+terminal errors) carries exactly one `date` header in IMF-fixdate form
+(RFC 9110 §5.6.7), e.g. `date: Sat, 12 Dec 2026 06:54:20 GMT`. When the
+response's own headers already contain `date` (any case), only that one is
+sent. The value is formatted at most once per second (`zax.response.DateCache`,
+one per evented worker, one per threaded connection). The interim
+`100 Continue` and the WebSocket `101` carry no `date`.
+
+## Expect (R4, R5)
+
+`zax.request.expectAction(req, framing, body_complete)` returns:
+
+| Request | Action | On the wire |
+|---|---|---|
+| HTTP/1.0, or no `Expect` | `.none` | Normal handling. |
+| `Expect: 100-continue` (case-insensitive, OWS trimmed), body expected and not yet fully received | `.send_continue` | `HTTP/1.1 100 Continue\r\n\r\n` exactly once, before the server waits for body bytes; then the body is read and the request answered normally. |
+| `Expect: 100-continue`, no body or the body is already buffered | `.none` | Normal handling (no 100). |
+| Any other `Expect` value, or more than one `Expect` field (HTTP/1.1) | `.reject_417` | `417 Expectation Failed` with `connection: close`; the body is not read and the handler does not run. |
+
+The size check comes first: a `Content-Length` over the body limit gets 413
+with no `100 Continue` before it. A client that sends the body without
+waiting still works.
+
+## Lingering close (R6)
+
+When the server closes a connection after writing a response while client
+input may still be unread, it does not close at once (closing with unread
+input sends a TCP reset, which can destroy the response before the client
+reads it). It:
+
+1. shuts down only its sending side (over TLS, `close_notify` first);
+2. reads and discards input until EOF, 2000 ms after the shutdown, or 65536
+   discarded bytes, whichever comes first;
+3. closes.
+
+This happens always after a terminal error response
+(400/408/413/414/417/431/501/505) or a `close_connection` response (the
+header-injection 500), and after any other server-initiated close (HTTP/1.0 or
+`Connection: close` requests, `max_keep_alive_requests`, the end of a
+close-delimited stream) only when bytes past the answered request are already
+buffered. Every other close (nothing buffered, the idle timeout, any close
+after the peer's EOF) is immediate. The limits are fixed. The evented backend
+never blocks a worker to linger. Clients should close (or half-close) once they
+have read a `connection: close` response; a client that keeps the connection
+open sees EOF after at most 2 s.
+
+## Half-close (R7)
+
+When a client shuts down its sending side right after sending requests
+(`shutdown(SHUT_WR)`), the evented backend still reads everything the kernel
+holds and answers each complete request in order; the last one gets
+`connection: close`, and the connection closes once the responses are
+written. With no complete request buffered it closes silently. WebSocket
+connections and parked pull streams still close at once when the peer goes
+away. (The threaded backend reads blocking: it answers the buffered requests
+and closes when its next read sees the EOF, so there the last response may
+still say `keep-alive`.)
+
+## Idle timeout (R8)
+
+On both backends a connection on which no byte of a new request has arrived,
+including a brand-new connection, closes silently (nothing is written) when
+`idle_timeout_ms` expires. Once a request's first byte arrives,
+`read_timeout_ms` applies as one absolute deadline and expiry gets 408.
+
+## Vary from compress (R9)
+
+The `compress` middleware adds `accept-encoding` to `Vary` for every
+buffered response it could compress (compressible content type, body at least
+`min_length`, no `content-encoding`), whether or not this request accepted
+gzip, so a cache never serves one form to a client that needs the other. An
+existing `vary` is extended (`vary: origin, accept-encoding`) unless it
+already lists `accept-encoding` (any case) or is `*`; with several `vary`
+fields the first is edited.
+
+## Observers
+
+Observers see the status actually written; `AccessRecord.bytes` is 0 when no
+body bytes were written (rules 1-2).

@@ -891,5 +891,12 @@ Transfer-Encoding and chunked bodies are parsed strictly on both backends; any
 ambiguity is rejected (400/414/431/501/505) and the connection closed. The full
 rule list is in [docs/http-parsing.md](docs/http-parsing.md).
 
+**HTTP/1.1 response semantics.** HEAD (answered by GET routes), 204/304 and
+HTTP/1.0 streams are framed per RFC 9110/9112, every response carries a
+`date`, `Expect: 100-continue` is honoured (other expectations get 417),
+closes linger so a client's unread upload cannot reset the response, and the
+evented backend answers requests sent just before a client's FIN. See
+[docs/http-semantics.md](docs/http-semantics.md).
+
 A `SIGINT`/`SIGTERM` handler is not auto-installed (`Io.Threaded` uses signals
 for cancellation) — wire one to call `app.requestShutdown(io)`.
