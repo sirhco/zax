@@ -6367,3 +6367,326 @@ test "observe: R10 a push stream that overflows write_buf is recorded as the 500
     try testing.expectEqual(@as(u16, 200), ping_rec.status);
     try testing.expectEqual(semHead(ping).len + ping_rec.bytes, ping.len);
 }
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 protocol fixes (v0.24.0), end to end on both backends: one table,
+// one connection per row. Failures are printed and counted, and the server is
+// shut down before asserting so a failure cannot hang the suite. Ports 18460
+// (threaded) and 18461 (evented); 18462/18463 for the app with a tiny write
+// buffer and neither fallback nor middleware.
+// ---------------------------------------------------------------------------
+
+/// Serve `app` on `port` with the chosen backend while `run` drives it, then shut
+/// it down. Returns `run`'s failure count.
+fn runServed(app: *TestApp, port: u16, comptime evented: bool, run: *const fn (u16, []const u8) usize) !usize {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    if (!evented) {
+        var loop_fut = startTestApp(io, app, port);
+        const failures = run(port, "threaded");
+        app.requestShutdown(io);
+        loop_fut.await(io);
+        return failures;
+    }
+    const Serve = struct {
+        app: *TestApp,
+        io: Io,
+        port: u16,
+        err: ?anyerror = null,
+        fn serve(s: *@This()) void {
+            s.app.serveEvented(s.io, .{ .ip4 = .loopback(s.port) }, .{ .workers = 1 }) catch |e| {
+                s.err = e;
+            };
+        }
+    };
+    var s = Serve{ .app = app, .io = io, .port = port };
+    const thread = try std.Thread.spawn(.{}, Serve.serve, .{&s});
+    sevWaitListening(port, 50);
+    const failures = run(port, "evented");
+    app.requestShutdown(io);
+    thread.join();
+    try testing.expect(s.err == null);
+    return failures;
+}
+
+const ProtoReq = struct {
+    req: *const request.Request,
+    pub const zax_is_extractor = true;
+    pub const zax_is_body = false;
+    pub fn fromContext(ctx: anytype) error{}!@This() {
+        return .{ .req = ctx.req };
+    }
+};
+
+fn protoShow(r: ProtoReq, a: Alloc) !Response {
+    return Response.text(try std.fmt.allocPrint(a.value, "{s}|{s}|{s}", .{ r.req.path, r.req.query, r.req.target }));
+}
+fn protoHost(f: Forwarded) Response {
+    return Response.text(f.host);
+}
+fn protoOwnOptions() Response {
+    return Response.text("own options");
+}
+fn protoFallback() Response {
+    return .{ .status = .not_found, .body = "fallback" };
+}
+/// Sets every header the server owns; only the content-type may survive.
+fn protoFramed() Response {
+    return .{ .body = "a,b\n", .headers = &.{
+        .{ .name = "Content-Length", .value = "99" },
+        .{ .name = "Transfer-Encoding", .value = "chunked" },
+        .{ .name = "Content-Type", .value = "text/csv" },
+    } };
+}
+
+/// Steered by request headers: `x-short: 204|405` answers without the rest of
+/// the chain, `x-fail` fails, `x-rewrite` changes the status on the way out.
+fn protoMiddleware(ctx: *const TestApp.Context, next: *TestApp.Next) anyerror!Response {
+    if (ctx.req.header("x-short")) |v|
+        return Response.fromStatus(if (std.mem.eql(u8, v, "405")) .method_not_allowed else .no_content);
+    if (ctx.req.header("x-fail") != null) return error.Forbidden;
+    var r = try next.run();
+    if (ctx.req.header("x-rewrite") != null) r.status = .ok;
+    return r;
+}
+
+var proto_errors = std.atomic.Value(usize).init(0);
+
+/// Counts its calls; `/ws-own` brings its own Upgrade, `/ws-400` another status.
+fn protoOnError(_: anyerror, info: err_mod.ErrorInfo, ctx: *const TestApp.Context) Response {
+    _ = proto_errors.fetchAdd(1, .monotonic);
+    const r = Response{ .status = info.status, .body = info.reason };
+    if (std.mem.eql(u8, ctx.req.path, "/ws-own")) return r.withHeader(ctx.arena, "Upgrade", "websocket, x/1") catch r;
+    if (std.mem.eql(u8, ctx.req.path, "/ws-400")) return .{ .status = .bad_request };
+    return r;
+}
+
+fn protoRoutes(app: *TestApp, obs: *SemObs) !void {
+    try app.use(protoMiddleware);
+    try app.use(cors_mod.cors(TestApp.Context, .{ .origins = .any }));
+    app.onError(&protoOnError);
+    try app.fallback(protoFallback);
+    try app.get("/", protoShow);
+    try app.get("/show", protoShow);
+    try app.get("/ping", pingHandler);
+    try app.post("/echo", echoBody);
+    try app.get("/host", protoHost);
+    try app.get("/framed", protoFramed);
+    try app.get("/own", pingHandler);
+    try app.route(.OPTIONS, "/own", protoOwnOptions);
+    for ([_][]const u8{ "/ws", "/ws-own", "/ws-400", "/ws-rewrite" }) |p| try app.get(p, wsEchoHandler);
+    // Would match `OPTIONS *` if that reached the router.
+    try app.get("/:id", pingHandler);
+    try app.observe(.{ .context = obs, .func = SemObs.func });
+}
+
+const ProtoCount = struct { name: []const u8, n: usize };
+
+const ProtoRow = struct {
+    name: []const u8,
+    raw: []const u8,
+    status: []const u8,
+    /// Header lines the first response must have, exactly.
+    has: []const []const u8 = &.{},
+    /// How many lines of a header the first response must have.
+    count: []const ProtoCount = &.{},
+    /// Everything after the first response's head.
+    body: ?[]const u8 = null,
+    /// Responses on the connection.
+    responses: usize = 1,
+    /// A terminal error: the client half-closes after reading it.
+    fin: bool = false,
+    /// Sent once the first response's head has arrived.
+    then: []const u8 = "",
+    /// Calls to `on_error`.
+    errors: usize = 0,
+};
+
+const proto_tail = " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+const proto_ws_headers = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+/// A masked, empty WebSocket close frame: ends the session, so the row sees EOF.
+const proto_ws_close = "\x88\x80\x00\x00\x00\x00";
+const proto_allow_get = "allow: GET, HEAD, OPTIONS";
+const proto_no_allow: []const ProtoCount = &.{.{ .name = "allow", .n = 0 }};
+const proto_auto_options: []const ProtoCount = &.{ .{ .name = "allow", .n = 1 }, .{ .name = "content-length", .n = 0 }, .{ .name = "content-type", .n = 0 } };
+
+const proto_rows = [_]ProtoRow{
+    // R1: absolute-form targets are routed by the URL's path and query.
+    .{ .name = "abs_get", .raw = "GET http://h/ping" ++ proto_tail, .status = "200", .body = "pong" },
+    .{ .name = "abs_query", .raw = "GET http://h/show?b=1" ++ proto_tail, .status = "200", .body = "/show|b=1|http://h/show?b=1" },
+    .{ .name = "abs_empty_path", .raw = "GET HTTPS://h" ++ proto_tail, .status = "200", .body = "/||HTTPS://h" },
+    .{ .name = "abs_empty_path_query", .raw = "GET http://h?x" ++ proto_tail, .status = "200", .body = "/|x|http://h?x" },
+    .{ .name = "abs_unknown_path", .raw = "GET http://h/no/such" ++ proto_tail, .status = "404", .body = "fallback" },
+    .{ .name = "abs_options_server", .raw = "OPTIONS http://h" ++ proto_tail, .status = "204", .count = proto_no_allow },
+    .{ .name = "abs_options_path", .raw = "OPTIONS http://h/" ++ proto_tail, .status = "204", .has = &.{proto_allow_get} },
+    // R2: other schemes and bad authorities.
+    .{ .name = "abs_ftp", .raw = "GET ftp://h/ping" ++ proto_tail, .status = "400", .has = &.{"connection: close"}, .fin = true },
+    .{ .name = "abs_no_authority", .raw = "GET http:///ping" ++ proto_tail, .status = "400", .has = &.{"connection: close"}, .fin = true },
+    .{ .name = "abs_userinfo", .raw = "GET http://u@h/ping" ++ proto_tail, .status = "400", .has = &.{"connection: close"}, .fin = true },
+    .{ .name = "abs_bad_port", .raw = "GET http://h:99999999/ping" ++ proto_tail, .status = "400", .has = &.{"connection: close"}, .fin = true },
+    .{ .name = "abs_fragment", .raw = "GET http://h#f" ++ proto_tail, .status = "400", .has = &.{"connection: close"}, .fin = true },
+    // R3: the URL's authority is the host.
+    .{ .name = "abs_host_replaced", .raw = "GET http://Real.example:81/host" ++ proto_tail, .status = "200", .body = "Real.example:81" },
+    .{ .name = "abs_host_added_10", .raw = "GET http://h10/host HTTP/1.0\r\n\r\n", .status = "200", .body = "h10" },
+    .{ .name = "abs_host_missing_11", .raw = "GET http://h/host HTTP/1.1\r\nConnection: close\r\n\r\n", .status = "400", .fin = true },
+    .{ .name = "origin_host_kept", .raw = "GET /host" ++ proto_tail, .status = "200", .body = "x" },
+    // R4: Connection, Upgrade over several lines.
+    .{ .name = "conn_ka_then_close", .raw = "GET /ping HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n", .status = "200", .has = &.{"connection: close"}, .body = "pong" },
+    .{ .name = "conn_close_then_ka", .raw = "GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\nConnection: keep-alive\r\n\r\n", .status = "200", .has = &.{"connection: close"}, .body = "pong" },
+    .{ .name = "conn_10_ka_second_line", .raw = "GET /ping HTTP/1.0\r\nConnection: x-hop\r\nConnection: keep-alive\r\n\r\nGET /ping HTTP/1.0\r\n\r\n", .status = "200", .has = &.{"connection: keep-alive"}, .responses = 2 },
+    .{ .name = "ws_tokens_on_second_lines", .raw = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: h2c\r\nConnection: keep-alive\r\n" ++ proto_ws_headers ++ "\r\n", .then = proto_ws_close, .status = "101", .has = &.{"Upgrade: websocket"} },
+    // R6: the key and the version may appear only once.
+    .{ .name = "ws_two_keys", .raw = "GET /ws HTTP/1.1\r\nHost: x\r\n" ++ proto_ws_headers ++ "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nConnection: close\r\n\r\n", .status = "426", .errors = 1 },
+    .{ .name = "ws_two_versions", .raw = "GET /ws HTTP/1.1\r\nHost: x\r\n" ++ proto_ws_headers ++ "Sec-WebSocket-Version: 13\r\nConnection: close\r\n\r\n", .status = "426", .errors = 1 },
+    // R7: automatic OPTIONS.
+    .{ .name = "options_path", .raw = "OPTIONS /ping" ++ proto_tail, .status = "204", .has = &.{proto_allow_get}, .count = proto_auto_options, .body = "" },
+    .{ .name = "options_post_only", .raw = "OPTIONS /echo" ++ proto_tail, .status = "204", .has = &.{"allow: POST, OPTIONS"}, .count = proto_auto_options, .body = "" },
+    .{ .name = "options_star", .raw = "OPTIONS *" ++ proto_tail, .status = "204", .count = proto_no_allow, .body = "" },
+    .{ .name = "options_unknown_fallback", .raw = "OPTIONS /no/such" ++ proto_tail, .status = "404", .count = proto_no_allow, .body = "fallback" },
+    .{ .name = "options_user_route", .raw = "OPTIONS /own" ++ proto_tail, .status = "200", .count = proto_no_allow, .body = "own options" },
+    .{ .name = "options_cors_preflight", .raw = "OPTIONS /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\nOrigin: https://a.com\r\nAccess-Control-Request-Method: GET\r\n\r\n", .status = "204", .has = &.{"access-control-allow-origin: *"}, .count = &.{ .{ .name = "allow", .n = 0 }, .{ .name = "access-control-allow-methods", .n = 1 } } },
+    .{ .name = "options_cors_decorated", .raw = "OPTIONS /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\nOrigin: https://a.com\r\n\r\n", .status = "204", .has = &.{ proto_allow_get, "access-control-allow-origin: *" } },
+    .{ .name = "options_mw_short_204", .raw = "OPTIONS /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\nX-Short: 204\r\n\r\n", .status = "204", .count = proto_no_allow },
+    .{ .name = "options_mw_short_405", .raw = "OPTIONS /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\nX-Short: 405\r\n\r\n", .status = "405", .count = proto_no_allow },
+    .{ .name = "options_star_mw_short", .raw = "OPTIONS * HTTP/1.1\r\nHost: x\r\nConnection: close\r\nX-Short: 405\r\n\r\n", .status = "405", .count = proto_no_allow },
+    .{ .name = "options_mw_error", .raw = "OPTIONS /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\nX-Fail: 1\r\n\r\n", .status = "403", .count = proto_no_allow, .errors = 1 },
+    .{ .name = "options_star_mw_error", .raw = "OPTIONS * HTTP/1.1\r\nHost: x\r\nConnection: close\r\nX-Fail: 1\r\n\r\n", .status = "403", .errors = 1 },
+    .{ .name = "405_allow_lists_options", .raw = "DELETE /ping" ++ proto_tail, .status = "405", .has = &.{proto_allow_get}, .errors = 1 },
+    // R8: the server owns the framing headers; one content-type.
+    .{ .name = "framing_headers_once", .raw = "GET /framed" ++ proto_tail, .status = "200", .has = &.{ "content-length: 4", "content-type: text/csv" }, .count = &.{ .{ .name = "content-length", .n = 1 }, .{ .name = "transfer-encoding", .n = 0 }, .{ .name = "content-type", .n = 1 } }, .body = "a,b\n" },
+    // R9: a 426 says what to upgrade to.
+    .{ .name = "ws_plain_get_426", .raw = "GET /ws" ++ proto_tail, .status = "426", .has = &.{ "upgrade: websocket", "connection: Upgrade", "connection: close" }, .count = &.{ .{ .name = "upgrade", .n = 1 }, .{ .name = "connection", .n = 2 } }, .errors = 1 },
+    .{ .name = "ws_426_own_upgrade", .raw = "GET /ws-own" ++ proto_tail, .status = "426", .has = &.{"Upgrade: websocket, x/1"}, .count = &.{ .{ .name = "upgrade", .n = 1 }, .{ .name = "connection", .n = 1 } }, .errors = 1 },
+    .{ .name = "ws_rendered_as_400", .raw = "GET /ws-400" ++ proto_tail, .status = "400", .count = &.{ .{ .name = "upgrade", .n = 0 }, .{ .name = "connection", .n = 1 } }, .errors = 1 },
+    .{ .name = "ws_status_rewritten", .raw = "GET /ws-rewrite HTTP/1.1\r\nHost: x\r\nX-Rewrite: 1\r\n" ++ proto_ws_headers ++ "\r\n", .then = proto_ws_close, .status = "101" },
+    // R11: malformed transfer-coding names and chunk-size lines.
+    .{ .name = "te_name_not_token", .raw = "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: g@zip, chunked\r\n\r\n0\r\n\r\n", .status = "400", .fin = true },
+    .{ .name = "chunk_ext_trailing_space", .raw = "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5;a \r\nhello\r\n0\r\n\r\n", .status = "400", .fin = true },
+    .{ .name = "chunk_ext_space_before_semicolon", .raw = "POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5;a ;b\r\nhello\r\n0\r\n\r\n", .status = "200", .body = "hello" },
+};
+
+/// Why `got` does not satisfy `row`, or null when it does.
+fn protoMismatch(row: ProtoRow, got: []const u8, errors: usize) ?[]const u8 {
+    const head = semHead(got);
+    if (got.len < 13 or !std.mem.startsWith(u8, got, "HTTP/1.1 ") or !std.mem.eql(u8, got[9..12], row.status)) return "status";
+    if (std.mem.count(u8, got, "HTTP/1.1 ") != row.responses) return "responses";
+    for (row.has) |line| {
+        var it = std.mem.splitSequence(u8, head, "\r\n");
+        while (it.next()) |l| {
+            if (std.mem.eql(u8, l, line)) break;
+        } else return line;
+    }
+    for (row.count) |c| if (semCount(head, c.name) != c.n) return c.name;
+    if (row.body) |b| if (!std.mem.eql(u8, got[head.len..], b)) return "body";
+    if (errors != row.errors) return "on_error calls";
+    return null;
+}
+
+/// Connect, send `row.raw`, send `row.then` or a FIN after the first response when
+/// the row asks for it, and read to EOF.
+fn protoExchange(port: u16, row: ProtoRow, buf: []u8) []u8 {
+    if (row.fin) return semExchangeFin(port, row.raw, buf);
+    if (row.then.len == 0) return semExchange(port, row.raw, buf);
+    const fd = sevSocket() catch return buf[0..0];
+    defer sevCloseFd(fd);
+    if (!sevConnect(fd, port)) return buf[0..0];
+    semNoSigpipe(fd);
+    sevWrite(fd, row.raw) catch {};
+    const first = sevRecvFull(fd, buf);
+    _ = semSendNoSig(fd, row.then);
+    return buf[0 .. first.len + sevRecvAll(fd, buf[first.len..]).len];
+}
+
+fn runProtoTable(rows: []const ProtoRow, port: u16, backend: []const u8) usize {
+    var failures: usize = 0;
+    for (rows) |row| {
+        var buf: [4096]u8 = undefined;
+        const before = proto_errors.load(.monotonic);
+        const got = protoExchange(port, row, &buf);
+        if (protoMismatch(row, got, proto_errors.load(.monotonic) - before)) |why| {
+            failures += 1;
+            std.debug.print("http-protocol e2e [{s}] {s}: wrong {s}: got {f}\n", .{ backend, row.name, why, std.ascii.hexEscape(got, .lower) });
+        }
+    }
+    return failures;
+}
+
+fn runProtoRows(port: u16, backend: []const u8) usize {
+    return runProtoTable(&proto_rows, port, backend);
+}
+
+/// Send `head` (which expects 100-continue), wait for the interim response, send
+/// `parts` one write each, and read to EOF: exactly one 100, then a 200 with
+/// `want` as its body.
+fn continueOnce(port: u16, head: []const u8, parts: []const []const u8, want: []const u8) bool {
+    sem_last_len = 0;
+    const fd = sevSocket() catch return false;
+    defer sevCloseFd(fd);
+    if (!sevConnect(fd, port)) return false;
+    semRecvTimeoutMs(fd, 5000);
+    sevWrite(fd, head) catch return false;
+    const interim = "HTTP/1.1 100 Continue\r\n\r\n";
+    var buf: [4096]u8 = undefined;
+    const n1 = semRecvAtLeast(fd, &buf, interim.len).len;
+    for (parts) |p| sevWrite(fd, p) catch {};
+    const rest = sevRecvAll(fd, buf[n1..]);
+    semRemember(buf[0 .. n1 + rest.len]);
+    return std.mem.eql(u8, buf[0..n1], interim) and std.mem.startsWith(u8, rest, "HTTP/1.1 200 ") and
+        std.mem.count(u8, rest, "HTTP/1.1 ") == 1 and std.mem.eql(u8, rest[semHead(rest).len..], want);
+}
+
+fn runProtoSmall(port: u16, backend: []const u8) usize {
+    const rows = [_]ProtoRow{
+        .{ .name = "options_unknown_404", .raw = "OPTIONS /no/such" ++ proto_tail, .status = "404", .count = proto_no_allow },
+        .{ .name = "options_star_plain", .raw = "OPTIONS *" ++ proto_tail, .status = "204", .count = proto_no_allow },
+        .{ .name = "small_buffer_get", .raw = "GET /ping" ++ proto_tail, .status = "200", .body = "pong" },
+    };
+    var failures = runProtoTable(&rows, port, backend);
+    if (!continueOnce(port, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n", &.{"hello"}, "hello")) {
+        failures += 1;
+        std.debug.print("http-protocol e2e [{s}] small_buffer_expect: got {f}\n", .{ backend, std.ascii.hexEscape(sem_last[0..sem_last_len], .lower) });
+    }
+    return failures;
+}
+
+fn protoTest(port: u16, comptime evented: bool) !void {
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, .{ .read_buffer_size = 4096 });
+    defer app.deinit();
+    var obs = SemObs{};
+    try protoRoutes(&app, &obs);
+    const failures = try runServed(&app, port, evented, runProtoRows);
+    // R9: an upgrade is recorded as the 101 that was sent.
+    const ws_status = if (obs.find(.GET, "/ws-rewrite")) |rec| rec.status else 0;
+    if (ws_status != 101) std.debug.print("http-protocol e2e [port {d}] observer GET /ws-rewrite: status {d}\n", .{ port, ws_status });
+    try testing.expectEqual(@as(usize, 0), failures);
+    try testing.expectEqual(@as(u16, 101), ws_status);
+}
+
+fn protoSmallTest(port: u16, comptime evented: bool) !void {
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, .{ .write_buffer_size = 16 });
+    defer app.deinit();
+    try app.get("/ping", pingHandler);
+    try app.post("/echo", echoBody);
+    try testing.expectEqual(@as(usize, 0), try runServed(&app, port, evented, runProtoSmall));
+}
+
+test "http protocol: e2e table (threaded)" {
+    try protoTest(18460, false);
+}
+
+test "http protocol: e2e table (evented)" {
+    if (!evented_supported) return error.SkipZigTest;
+    try protoTest(18461, true);
+}
+
+test "http protocol: a tiny write_buffer_size still serves (threaded)" {
+    try protoSmallTest(18462, false);
+}
+
+test "http protocol: a tiny write_buffer_size still serves (evented)" {
+    if (!evented_supported) return error.SkipZigTest;
+    try protoSmallTest(18463, true);
+}
