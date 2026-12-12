@@ -6,6 +6,7 @@
 const std = @import("std");
 const Writer = std.Io.Writer;
 const Header = @import("request.zig").Header;
+const syntax = @import("syntax.zig");
 const SetCookie = @import("set_cookie.zig").SetCookie;
 const sse_mod = @import("sse.zig");
 const ws = @import("../ws.zig");
@@ -207,6 +208,10 @@ pub const Response = struct {
     /// hands the socket to `upgrade.cb` instead of writing this as a normal
     /// response. Ignored by the generic serializer.
     upgrade: ?ws.Upgrade = null,
+    /// When true, the server closes the connection after this response even
+    /// if the request was persistent. (`keep_alive` cannot carry this: both
+    /// backends overwrite it from the request.) Set on `invalidHeaders()`.
+    close_connection: bool = false,
 
     pub fn text(body: []const u8) Response {
         return .{ .body = body };
@@ -218,6 +223,28 @@ pub const Response = struct {
 
     pub fn fromStatus(s: Status) Response {
         return .{ .status = s, .body = "" };
+    }
+
+    /// R15: true only when every extra header name is a token and every
+    /// header value, `content_type` and `location` satisfies the field-value
+    /// rule (no CR, LF, NUL or other CTLs). These are written verbatim, so a
+    /// CR/LF from user input (e.g. a redirect target) would otherwise split
+    /// the response. Both backends check the final response before writing.
+    pub fn headersValid(self: Response) bool {
+        if (!syntax.isFieldValue(self.content_type)) return false;
+        if (self.location) |loc| {
+            if (!syntax.isFieldValue(loc)) return false;
+        }
+        for (self.headers) |h| {
+            if (!syntax.isToken(h.name) or !syntax.isFieldValue(h.value)) return false;
+        }
+        return true;
+    }
+
+    /// The replacement for a response that fails `headersValid`: 500 with an
+    /// empty body and no producer, after which the connection closes.
+    pub fn invalidHeaders() Response {
+        return .{ .status = .internal_server_error, .body = "", .close_connection = true };
     }
 
     /// Build a bare response with an arbitrary numeric status (for codes outside the
@@ -462,6 +489,34 @@ test "serializes a 200 text response" {
         "connection: close\r\n\r\n" ++
         "hello";
     try testing.expectEqualStrings(expected, out);
+}
+
+test "headersValid: R15 table (names are tokens; values have no CR/LF/CTL)" {
+    const ok = [_]Response{
+        .{},
+        Response.text("hi"),
+        Response.redirect(.found, "/a?b=c%0D%0A"), // percent-encoded is fine
+        .{ .headers = &.{ .{ .name = "x-a", .value = "v 1\tv2" }, .{ .name = "set-cookie", .value = "a=b; Path=/" } } },
+        .{ .headers = &.{.{ .name = "x-utf8", .value = "caf\xc3\xa9" }} },
+        .{ .headers = &.{.{ .name = "x-empty", .value = "" }} },
+    };
+    for (ok) |r| try testing.expect(r.headersValid());
+    const bad = [_]Response{
+        .{ .headers = &.{.{ .name = "x-a", .value = "v\r\nX-Injected: 1" }} },
+        .{ .headers = &.{.{ .name = "x-a", .value = "v\nX-Injected: 1" }} },
+        .{ .headers = &.{.{ .name = "x-a", .value = "v\rX" }} },
+        .{ .headers = &.{.{ .name = "x-a", .value = "v\x00" }} },
+        .{ .headers = &.{.{ .name = "x-a", .value = "v\x7f" }} },
+        .{ .headers = &.{.{ .name = "x a", .value = "v" }} },
+        .{ .headers = &.{.{ .name = "", .value = "v" }} },
+        .{ .headers = &.{.{ .name = "x-a\r\nX-Injected", .value = "1" }} },
+        Response.redirect(.found, "/a\r\nSet-Cookie: evil=1"),
+        .{ .content_type = "text/html\r\nX-Injected: 1" },
+    };
+    for (bad) |r| try testing.expect(!r.headersValid());
+    const r500 = Response.invalidHeaders();
+    try testing.expect(r500.status == .internal_server_error and r500.close_connection and r500.body.len == 0);
+    try testing.expect(r500.headersValid());
 }
 
 test "status-only response has empty body and right reason" {

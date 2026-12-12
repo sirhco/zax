@@ -602,12 +602,14 @@ pub const Conn = struct {
                             self.head_scan = 0; // request boundary
 
                             // Keep-alive decision (mirrors server.zig handleConn).
-                            const persistent = self.keep_alive and
+                            var persistent = self.keep_alive and
                                 p.request.isPersistent() and
                                 (self.served + 1) < self.max_keep_alive_requests;
 
                             // Dispatch → Response.
                             var resp = d.dispatch(&p.request, self.arena);
+                            // A response may demand a close (e.g. the R15 500).
+                            persistent = persistent and !resp.close_connection;
 
                             // WebSocket upgrade: serialize the 101 and signal the worker.
                             if (resp.upgrade) |up| {
@@ -1293,6 +1295,32 @@ test "conn: step — one request → 200 → done_close (keep_alive off)" {
     try testing.expect(std.mem.startsWith(u8, written, "HTTP/1.1 200 "));
     try testing.expect(std.mem.indexOf(u8, written, "/hello") != null);
     try testing.expectEqual(@as(usize, 1), c.served);
+}
+
+fn closeConnectionDispatch(_: *anyopaque, _: *const request.Request, _: *std.heap.ArenaAllocator) Response {
+    return Response.invalidHeaders();
+}
+
+test "conn: step — a close_connection response on a persistent request → done_close" {
+    // Two pipelined keep-alive requests: the first response demands a close,
+    // so the second must never be served.
+    const raw = "GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n";
+    var ft = FakeTransport.init(testing.allocator, &.{raw});
+    defer ft.deinit();
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var c = Conn.init(&rbuf, &wbuf, &arena);
+    c.keep_alive = true;
+    c.max_keep_alive_requests = 10;
+
+    const d = Dispatcher{ .ctx = undefined, .dispatchFn = closeConnectionDispatch };
+    try testing.expectEqual(StepResult.done_close, c.step(ft.transport(), d));
+    const written = ft.written.items;
+    try testing.expect(std.mem.startsWith(u8, written, "HTTP/1.1 500 "));
+    try testing.expect(std.mem.indexOf(u8, written, "connection: close\r\n") != null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, "HTTP/1.1 "));
 }
 
 test "conn: step — two pipelined keep-alive requests → two responses in order" {

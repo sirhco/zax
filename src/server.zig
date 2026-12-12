@@ -529,6 +529,10 @@ pub fn App(comptime AppState: type) type {
                     if (b.app.opts.request_id) {
                         resp = resp.withHeader(arena.allocator(), "x-request-id", rid) catch resp;
                     }
+                    // R15: replace a response whose headers could split it with a
+                    // 500 that closes (Conn.step honours close_connection), before
+                    // observers so they record the 500.
+                    if (!resp.headersValid()) resp = Response.invalidHeaders();
                     if (b.app.observers.items.len > 0) {
                         const dur: u64 = @intCast(@max(@as(i96, 0), conn_mod.monotonicNow() - t0));
                         const rec = observe_mod.AccessRecord{
@@ -741,7 +745,7 @@ pub fn App(comptime AppState: type) type {
 
                 const t_body: i96 = if (comptime build_options.trace_latency) nowNs(io) else 0;
 
-                const persistent = self.opts.keep_alive and
+                var persistent = self.opts.keep_alive and
                     parsed.request.isPersistent() and
                     (served + 1) < self.opts.max_keep_alive_requests;
 
@@ -825,6 +829,11 @@ pub fn App(comptime AppState: type) type {
                 if (self.opts.request_id) {
                     resp = resp.withHeader(arena.allocator(), "x-request-id", rid) catch resp;
                 }
+                // R15: never write a head that could split the response (CR/LF
+                // in a header). Checked on the final response, before writing
+                // and before observers; the 500 has no streamer and closes.
+                if (!resp.headersValid()) resp = Response.invalidHeaders();
+                persistent = persistent and !resp.close_connection;
                 const streamed = resp.streamer != null or resp.pull_streamer != null;
                 const chunked = streamed and persistent;
                 resp.keep_alive = persistent and !streamed; // unchanged for buffered; streamed head driven by writeHead(chunked)
@@ -5145,4 +5154,107 @@ test "strict parsing: e2e table (evented)" {
     srv_thread.join();
     try testing.expect(serve_ctx.err == null);
     try testing.expectEqual(@as(usize, 0), failures);
+}
+
+// ---------------------------------------------------------------------------
+// R15: response-header injection. A handler that puts CR/LF into a header
+// value or a redirect target must not split the response: both backends send
+// 500 + connection: close instead, observers record 500, and none of the
+// injected bytes reach the wire. Ports 18402-18403.
+// ---------------------------------------------------------------------------
+
+fn injectHeaderHandler() Response {
+    return .{ .body = "x", .headers = &.{.{ .name = "x-a", .value = "v\r\nX-Injected: 1" }} };
+}
+fn injectLocationHandler() Response {
+    return Response.seeOther("/a\r\nSet-Cookie: evil=1");
+}
+
+fn injectionRoutes(app: *TestApp, cap: *ObsCapture) !void {
+    try app.get("/inj-header", injectHeaderHandler);
+    try app.get("/inj-location", injectLocationHandler);
+    try app.observe(.{ .context = cap, .func = obsCapture });
+}
+
+/// Persistent (keep-alive) requests: the 500 must still close the connection,
+/// so EOF arrives at once instead of at the idle timeout. Returns failures.
+fn runInjectionRows(port: u16, backend: []const u8, cap: *const ObsCapture) usize {
+    var failures: usize = 0;
+    for ([_][]const u8{ "/inj-header", "/inj-location" }) |path| {
+        const fd = sevSocket() catch return failures + 1;
+        defer sevCloseFd(fd);
+        if (!sevConnect(fd, port)) return failures + 1;
+        var req_buf: [128]u8 = undefined;
+        const req = std.fmt.bufPrint(&req_buf, "GET {s} HTTP/1.1\r\nHost: x\r\n\r\n", .{path}) catch unreachable;
+        const t0 = conn_mod.monotonicNow();
+        sevWrite(fd, req) catch {};
+        var buf: [4096]u8 = undefined;
+        const got = sevRecvAll(fd, &buf);
+        const ms = @divTrunc(conn_mod.monotonicNow() - t0, std.time.ns_per_ms);
+        const ok = std.mem.startsWith(u8, got, "HTTP/1.1 500 ") and
+            std.mem.indexOf(u8, got, "\r\nconnection: close\r\n") != null and
+            std.mem.indexOf(u8, got, "X-Injected") == null and
+            std.mem.indexOf(u8, got, "evil=1") == null and
+            std.mem.count(u8, got, "HTTP/1.1 ") == 1 and
+            cap.status == 500 and ms < 2000;
+        if (!ok) {
+            failures += 1;
+            std.debug.print("injection [{s}] {s}: observer status {d}, {d} ms, got: {f}\n", .{ backend, path, cap.status, ms, std.ascii.hexEscape(got, .lower) });
+        }
+    }
+    return failures;
+}
+
+test "response header injection: 500 + close, nothing injected (threaded)" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var db = Db{ .msg = "" };
+    var app = try TestApp.init(testing.allocator, &db, .{});
+    defer app.deinit();
+    var cap = ObsCapture{};
+    try injectionRoutes(&app, &cap);
+
+    const port: u16 = 18402;
+    var loop_fut = startTestApp(io, &app, port);
+    const failures = runInjectionRows(port, "threaded", &cap);
+    app.requestShutdown(io);
+    loop_fut.await(io);
+    try testing.expectEqual(@as(usize, 0), failures);
+    try testing.expectEqual(@as(usize, 2), cap.count);
+}
+
+test "response header injection: 500 + close, nothing injected (evented)" {
+    if (!evented_supported) return error.SkipZigTest;
+
+    var db = Db{ .msg = "" };
+    var app = try TestApp.init(testing.allocator, &db, .{});
+    defer app.deinit();
+    var cap = ObsCapture{};
+    try injectionRoutes(&app, &cap);
+
+    const port: u16 = 18403;
+    const ServeCtx = struct { app: *TestApp, io: Io, port: u16, err: ?anyerror = null };
+    var srv_threaded = Io.Threaded.init(testing.allocator, .{});
+    defer srv_threaded.deinit();
+    var serve_ctx = ServeCtx{ .app = &app, .io = srv_threaded.io(), .port = port };
+    const srv_thread = try std.Thread.spawn(.{}, struct {
+        fn run(ctx: *ServeCtx) void {
+            ctx.app.serveEvented(ctx.io, .{ .ip4 = .loopback(ctx.port) }, .{ .workers = 1 }) catch |e| {
+                ctx.err = e;
+            };
+        }
+    }.run, .{&serve_ctx});
+    sevWaitListening(port, 50);
+
+    const failures = runInjectionRows(port, "evented", &cap);
+
+    var shutdown_threaded = Io.Threaded.init(testing.allocator, .{});
+    defer shutdown_threaded.deinit();
+    app.requestShutdown(shutdown_threaded.io());
+    srv_thread.join();
+    try testing.expect(serve_ctx.err == null);
+    try testing.expectEqual(@as(usize, 0), failures);
+    try testing.expectEqual(@as(usize, 2), cap.count);
 }
