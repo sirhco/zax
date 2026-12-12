@@ -70,11 +70,19 @@ pub fn Router(comptime Handler: type) type {
             if (m.value.entries.get(method)) |handler| {
                 return .{ .found = .{ .handler = handler, .params = m.params } };
             }
+            // R2: HEAD with no HEAD route runs the GET route (RFC 9110 §9.3.2).
+            if (method == .HEAD) {
+                if (m.value.entries.get(.GET)) |handler| {
+                    return .{ .found = .{ .handler = handler, .params = m.params } };
+                }
+            }
             // Path exists but not for this method: report 405 + allowed set.
             var allowed: MethodSet = .empty;
             inline for (std.meta.tags(Method)) |tag| {
                 if (m.value.entries.get(tag) != null) allowed.insert(tag);
             }
+            // R2: a GET route also answers HEAD, so Allow lists it.
+            if (allowed.contains(.GET)) allowed.insert(.HEAD);
             return .{ .method_not_allowed = allowed };
         }
     };
@@ -139,6 +147,44 @@ test "re-register overwrites handler" {
     var pb: [4]Param = undefined;
     switch (try r.match(.GET, "/x", &pb)) {
         .found => |f| try testing.expectEqual(@as(usize, 2), f.handler()),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+fn h3() usize {
+    return 3;
+}
+
+test "HEAD falls back to GET; explicit HEAD wins; 405 Allow lists HEAD with GET" {
+    var r = try Router(TestHandler).init(testing.allocator);
+    defer r.deinit();
+    try r.get("/g", h1);
+    try r.get("/both", h1);
+    try r.register(.HEAD, "/both", h3);
+    try r.post("/p", h2);
+    var pb: [4]Param = undefined;
+    switch (try r.match(.HEAD, "/g", &pb)) {
+        .found => |f| try testing.expectEqual(@as(usize, 1), f.handler()),
+        else => return error.TestUnexpectedResult,
+    }
+    switch (try r.match(.HEAD, "/both", &pb)) {
+        .found => |f| try testing.expectEqual(@as(usize, 3), f.handler()),
+        else => return error.TestUnexpectedResult,
+    }
+    // POST-only path: HEAD is not routed to anything, and Allow has no HEAD.
+    switch (try r.match(.HEAD, "/p", &pb)) {
+        .method_not_allowed => |allowed| {
+            try testing.expect(allowed.contains(.POST));
+            try testing.expect(!allowed.contains(.HEAD));
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    switch (try r.match(.DELETE, "/g", &pb)) {
+        .method_not_allowed => |allowed| {
+            try testing.expect(allowed.contains(.GET));
+            try testing.expect(allowed.contains(.HEAD));
+            try testing.expectEqual(@as(usize, 2), allowed.count());
+        },
         else => return error.TestUnexpectedResult,
     }
 }

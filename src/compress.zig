@@ -32,15 +32,18 @@ pub fn compress(comptime Ctx: type, comptime config: Compress) middleware.Chain(
             var r = try next.run();
             if (r.streamer != null or r.pull_streamer != null) return r;
             if (r.body.len < config.min_length) return r;
-            if (!acceptsGzip(ctx.req.header("accept-encoding"))) return r;
             if (hasHeader(r, "content-encoding")) return r;
             if (!isCompressible(r.content_type)) return r;
+            // R9: an eligible response varies by Accept-Encoding whether or not
+            // this request gets it compressed (a cache must not reuse either
+            // form for the other).
+            r = try mergeVary(ctx.arena, r, "accept-encoding");
+            if (!acceptsGzip(ctx.req.header("accept-encoding"))) return r;
 
             const gz = gzip(ctx.arena, r.body, comptime config.options()) catch return r;
             if (gz.len >= r.body.len) return r; // no gain
             r.body = gz;
             r = try r.withHeader(ctx.arena, "content-encoding", "gzip");
-            r = try r.withHeader(ctx.arena, "vary", "accept-encoding");
             return r;
         }
     };
@@ -94,6 +97,32 @@ fn isCompressible(content_type: []const u8) bool {
     };
     for (exact) |e| if (std.ascii.eqlIgnoreCase(mt, e)) return true;
     return false;
+}
+
+/// Add `token` to the response's `Vary`: a new `vary: <token>` header when
+/// there is none; otherwise the first `vary` entry's value gets `, <token>`
+/// appended unless it already lists `token` (case-insensitive) or is `*`.
+/// The header slice is copied into `arena` before an edit (it may be shared).
+fn mergeVary(arena: std.mem.Allocator, r: Response, token: []const u8) std.mem.Allocator.Error!Response {
+    const idx = for (r.headers, 0..) |h, i| {
+        if (std.ascii.eqlIgnoreCase(h.name, "vary")) break i;
+    } else return r.withHeader(arena, "vary", token);
+    const value = r.headers[idx].value;
+    if (std.mem.eql(u8, std.mem.trim(u8, value, " \t"), "*")) return r;
+    var it = std.mem.splitScalar(u8, value, ',');
+    while (it.next()) |t| {
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, t, " \t"), token)) return r;
+    }
+    const trimmed = std.mem.trim(u8, value, " \t");
+    const merged = if (trimmed.len == 0)
+        token
+    else
+        try std.fmt.allocPrint(arena, "{s}, {s}", .{ trimmed, token });
+    const list = try arena.dupe(Header, r.headers);
+    list[idx].value = merged;
+    var out = r;
+    out.headers = list;
+    return out;
 }
 
 fn hasHeader(r: Response, name: []const u8) bool {
@@ -235,4 +264,69 @@ test "compress: level best and fastest both round-trip" {
         try testing.expectEqualStrings("gzip", hdr(r, "content-encoding").?);
         try testing.expectEqualStrings(body, try gunzip(a, r.body));
     }
+}
+
+test "compress: R9 eligible uncompressed response still gets vary: accept-encoding" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const body = repeat("x", 2000);
+    const no_gzip = fakeReq(&.{.{ .name = "Accept-Encoding", .value = "br" }});
+    const r = try runCompress(arena.allocator(), .{}, &no_gzip, Response.text(body));
+    try testing.expectEqual(@as(?[]const u8, null), hdr(r, "content-encoding"));
+    try testing.expectEqualStrings("accept-encoding", hdr(r, "vary").?);
+    const none = fakeReq(&.{});
+    const r2 = try runCompress(arena.allocator(), .{}, &none, Response.text(body));
+    try testing.expectEqualStrings("accept-encoding", hdr(r2, "vary").?);
+}
+
+test "compress: R9 existing vary is merged, not duplicated" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = repeat("x", 2000);
+    const req = fakeReq(&.{.{ .name = "Accept-Encoding", .value = "gzip" }});
+    const pre = try Response.text(body).withHeader(a, "vary", "origin");
+    const r = try runCompress(a, .{}, &req, pre);
+    try testing.expectEqualStrings("gzip", hdr(r, "content-encoding").?);
+    var n_vary: usize = 0;
+    for (r.headers) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "vary")) n_vary += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), n_vary);
+    try testing.expectEqualStrings("origin, accept-encoding", hdr(r, "vary").?);
+    // The handler's header slice is not mutated in place.
+    try testing.expectEqualStrings("origin", pre.headers[0].value);
+}
+
+test "compress: R9 small body gets no added vary" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const req = fakeReq(&.{.{ .name = "Accept-Encoding", .value = "gzip" }});
+    const r = try runCompress(arena.allocator(), .{}, &req, Response.text("small"));
+    try testing.expectEqual(@as(?[]const u8, null), hdr(r, "vary"));
+}
+
+test "mergeVary: table" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Row = struct { vary: ?[]const u8, want: []const u8 };
+    const rows = [_]Row{
+        .{ .vary = null, .want = "accept-encoding" },
+        .{ .vary = "origin", .want = "origin, accept-encoding" },
+        .{ .vary = "Origin, Accept-Encoding", .want = "Origin, Accept-Encoding" },
+        .{ .vary = "*", .want = "*" },
+        .{ .vary = "", .want = "accept-encoding" },
+    };
+    for (rows) |row| {
+        var r = Response.text("x");
+        if (row.vary) |v| r = try r.withHeader(a, "vary", v);
+        const out = try mergeVary(a, r, "accept-encoding");
+        try testing.expectEqualStrings(row.want, hdr(out, "vary").?);
+    }
+    // Two vary entries: the first is edited, the second left alone.
+    const two = try (try Response.text("x").withHeader(a, "vary", "origin")).withHeader(a, "Vary", "cookie");
+    const out = try mergeVary(a, two, "accept-encoding");
+    try testing.expectEqualStrings("origin, accept-encoding", out.headers[0].value);
+    try testing.expectEqualStrings("cookie", out.headers[1].value);
 }

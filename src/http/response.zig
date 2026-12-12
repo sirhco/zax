@@ -6,6 +6,7 @@
 const std = @import("std");
 const Writer = std.Io.Writer;
 const Header = @import("request.zig").Header;
+const Method = @import("request.zig").Method;
 const syntax = @import("syntax.zig");
 const SetCookie = @import("set_cookie.zig").SetCookie;
 const sse_mod = @import("sse.zig");
@@ -439,6 +440,152 @@ pub const Response = struct {
     /// uses connection-close framing (existing behavior).
     pub fn writeHead(self: Response, w: *Writer, chunked: bool) Writer.Error!void {
         try self.writeHeadersFramed(w, null, chunked);
+    }
+
+    /// Write the head as `p` (from `plan`) dictates: status line,
+    /// `content-length` / `transfer-encoding` from the plan, `content-type`
+    /// when `p.content_type`, extra headers, `location`, `date: <date>`
+    /// (skipped when `date` is empty or the response already has a `date`
+    /// header) and `connection` from `p.keep_alive`. No body bytes.
+    pub fn writeHeadPlanned(self: Response, w: *Writer, p: Plan, date: []const u8) Writer.Error!void {
+        try w.print("HTTP/1.1 {d} {s}\r\n", .{ self.status.code(), self.status.reason() });
+        if (p.content_length) |n| try w.print("content-length: {d}\r\n", .{n});
+        if (p.mode == .chunked) try w.writeAll("transfer-encoding: chunked\r\n");
+        if (p.content_type) try w.print("content-type: {s}\r\n", .{self.content_type});
+        var has_date = false;
+        for (self.headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "date")) has_date = true;
+            try w.print("{s}: {s}\r\n", .{ h.name, h.value });
+        }
+        if (self.location) |loc| try w.print("location: {s}\r\n", .{loc});
+        if (!has_date and date.len != 0) try w.print("date: {s}\r\n", .{date});
+        try w.writeAll(if (p.keep_alive) "connection: keep-alive\r\n" else "connection: close\r\n");
+        try w.writeAll("\r\n");
+    }
+};
+
+/// How the body of a response is delimited on the wire (R1).
+pub const BodyMode = enum {
+    /// No body bytes follow the head (1xx/204/304, or any HEAD response).
+    none,
+    /// `content-length` framing.
+    length,
+    /// `transfer-encoding: chunked` (streamed, persistent HTTP/1.1).
+    chunked,
+    /// The body ends when the server closes the connection (streamed,
+    /// non-persistent or HTTP/1.0).
+    close_delimited,
+};
+
+/// The single framing decision for one response (R1), computed by `plan`
+/// and followed by both backends.
+pub const Plan = struct {
+    mode: BodyMode,
+    /// Non-null: a `content-length: <n>` header is written.
+    content_length: ?usize,
+    /// Buffered body bytes are written after the head.
+    write_body: bool,
+    /// The streamer / pull_streamer is run.
+    run_producer: bool,
+    /// A `content-type` header is written.
+    content_type: bool,
+    /// `connection: keep-alive` (else `close`); the connection stays open.
+    keep_alive: bool,
+};
+
+/// False when a response to `method` with `status` carries no body bytes on
+/// the wire: 1xx, 204, 304 (RFC 9110 §6.4.1) and every HEAD response.
+pub fn writesBody(status: Status, method: Method) bool {
+    if (noContentStatus(status)) return false;
+    return method != .HEAD;
+}
+
+fn noContentStatus(status: Status) bool {
+    const c = status.code();
+    return (c >= 100 and c < 200) or c == 204 or c == 304;
+}
+
+/// R1: the only place either backend decides response framing. First match
+/// wins: 1xx/204/304 → no body, no length/type; HEAD → no body (buffered keeps
+/// `content-length`); streamed + persistent HTTP/1.1 → chunked; streamed
+/// otherwise → close-delimited; buffered → content-length.
+pub fn plan(resp: Response, method: Method, version_minor: u8, persistent: bool) Plan {
+    if (noContentStatus(resp.status)) return .{
+        .mode = .none,
+        .content_length = null,
+        .write_body = false,
+        .run_producer = false,
+        .content_type = false,
+        .keep_alive = persistent,
+    };
+    const streamed = resp.streamer != null or resp.pull_streamer != null;
+    if (method == .HEAD) return .{
+        .mode = .none,
+        .content_length = if (streamed) null else resp.body.len,
+        .write_body = false,
+        .run_producer = false,
+        .content_type = true,
+        .keep_alive = persistent,
+    };
+    if (streamed) {
+        if (persistent and version_minor == 1) return .{
+            .mode = .chunked,
+            .content_length = null,
+            .write_body = true,
+            .run_producer = true,
+            .content_type = true,
+            .keep_alive = true,
+        };
+        return .{
+            .mode = .close_delimited,
+            .content_length = null,
+            .write_body = true,
+            .run_producer = true,
+            .content_type = true,
+            .keep_alive = false,
+        };
+    }
+    return .{
+        .mode = .length,
+        .content_length = resp.body.len,
+        .write_body = true,
+        .run_producer = false,
+        .content_type = true,
+        .keep_alive = persistent,
+    };
+}
+
+/// R3: caches the IMF-fixdate (RFC 9110 §5.6.7) for the current second, so a
+/// `date` value is formatted at most once per second per owner.
+pub const DateCache = struct {
+    sec: i64 = -1,
+    buf: [29]u8 = undefined,
+
+    const day_names = [7][]const u8{ "Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed" };
+    const month_names = [12][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+
+    /// The IMF-fixdate for `unix_sec` (seconds since the Unix epoch; negative
+    /// values clamp to 0), e.g. `Sat, 12 Dec 2026 06:54:20 GMT`.
+    pub fn get(self: *DateCache, unix_sec: i64) []const u8 {
+        const s: i64 = @max(unix_sec, 0);
+        if (s != self.sec) {
+            const es = std.time.epoch.EpochSeconds{ .secs = @intCast(s) };
+            const eday = es.getEpochDay();
+            const yd = eday.calculateYearDay();
+            const md = yd.calculateMonthDay();
+            const ds = es.getDaySeconds();
+            _ = std.fmt.bufPrint(&self.buf, "{s}, {d:0>2} {s} {d:0>4} {d:0>2}:{d:0>2}:{d:0>2} GMT", .{
+                day_names[@intCast(eday.day % 7)],
+                md.day_index + 1,
+                month_names[md.month.numeric() - 1],
+                yd.year,
+                ds.getHoursIntoDay(),
+                ds.getMinutesIntoHour(),
+                ds.getSecondsIntoMinute(),
+            }) catch unreachable; // always exactly 29 bytes for years 1970..9999
+            self.sec = s;
+        }
+        return &self.buf;
     }
 };
 
@@ -886,4 +1033,125 @@ test "expireCookie emits empty value with Max-Age=0" {
     const r = try Response.text("bye").expireCookie(arena.allocator(), "sid", "/");
     const out = serialize(&buf, r);
     try testing.expect(std.mem.indexOf(u8, out, "set-cookie: sid=; Max-Age=0; Path=/\r\n") != null);
+}
+
+test "plan: R1 table" {
+    const Ctx = struct {
+        fn next(_: *@This(), _: []u8) PullResult {
+            return .done;
+        }
+        fn push(_: *const @This(), _: *Writer) anyerror!void {}
+    };
+    var ctx = Ctx{};
+    const pulled = Response.streamPull(Ctx, &ctx, Ctx.next, "text/plain");
+    const pushed = Response.stream(Ctx, &ctx, Ctx.push, "text/plain");
+    const body5 = Response.text("hello");
+    var r204 = Response.fromStatus(.no_content);
+    r204.body = "ignored";
+    var r304 = try Response.fromStatus(.not_modified).withHeader(testing.allocator, "etag", "\"x\"");
+    defer testing.allocator.free(r304.headers);
+    r304.body = "";
+    const Row = struct { resp: Response, method: Method, minor: u8, persistent: bool, want: Plan };
+    const rows = [_]Row{
+        // rule 1: 1xx / 204 / 304, regardless of method, stream or persistence
+        .{ .resp = r204, .method = .GET, .minor = 1, .persistent = true, .want = .{ .mode = .none, .content_length = null, .write_body = false, .run_producer = false, .content_type = false, .keep_alive = true } },
+        .{ .resp = r304, .method = .GET, .minor = 1, .persistent = false, .want = .{ .mode = .none, .content_length = null, .write_body = false, .run_producer = false, .content_type = false, .keep_alive = false } },
+        .{ .resp = Response.fromStatus(.@"continue"), .method = .POST, .minor = 1, .persistent = true, .want = .{ .mode = .none, .content_length = null, .write_body = false, .run_producer = false, .content_type = false, .keep_alive = true } },
+        .{ .resp = blk: {
+            var p = pulled;
+            p.status = .no_content;
+            break :blk p;
+        }, .method = .GET, .minor = 1, .persistent = true, .want = .{ .mode = .none, .content_length = null, .write_body = false, .run_producer = false, .content_type = false, .keep_alive = true } },
+        .{ .resp = r204, .method = .HEAD, .minor = 1, .persistent = true, .want = .{ .mode = .none, .content_length = null, .write_body = false, .run_producer = false, .content_type = false, .keep_alive = true } },
+        // rule 2: HEAD buffered keeps content-length; HEAD streamed has none
+        .{ .resp = body5, .method = .HEAD, .minor = 1, .persistent = true, .want = .{ .mode = .none, .content_length = 5, .write_body = false, .run_producer = false, .content_type = true, .keep_alive = true } },
+        .{ .resp = pulled, .method = .HEAD, .minor = 1, .persistent = true, .want = .{ .mode = .none, .content_length = null, .write_body = false, .run_producer = false, .content_type = true, .keep_alive = true } },
+        .{ .resp = pushed, .method = .HEAD, .minor = 0, .persistent = false, .want = .{ .mode = .none, .content_length = null, .write_body = false, .run_producer = false, .content_type = true, .keep_alive = false } },
+        // rule 3: streamed + persistent + HTTP/1.1 → chunked
+        .{ .resp = pulled, .method = .GET, .minor = 1, .persistent = true, .want = .{ .mode = .chunked, .content_length = null, .write_body = true, .run_producer = true, .content_type = true, .keep_alive = true } },
+        .{ .resp = pushed, .method = .GET, .minor = 1, .persistent = true, .want = .{ .mode = .chunked, .content_length = null, .write_body = true, .run_producer = true, .content_type = true, .keep_alive = true } },
+        // rule 4: streamed otherwise → close-delimited (incl. HTTP/1.0 keep-alive)
+        .{ .resp = pulled, .method = .GET, .minor = 0, .persistent = true, .want = .{ .mode = .close_delimited, .content_length = null, .write_body = true, .run_producer = true, .content_type = true, .keep_alive = false } },
+        .{ .resp = pushed, .method = .GET, .minor = 1, .persistent = false, .want = .{ .mode = .close_delimited, .content_length = null, .write_body = true, .run_producer = true, .content_type = true, .keep_alive = false } },
+        // rule 5: buffered → content-length
+        .{ .resp = body5, .method = .GET, .minor = 1, .persistent = true, .want = .{ .mode = .length, .content_length = 5, .write_body = true, .run_producer = false, .content_type = true, .keep_alive = true } },
+        .{ .resp = body5, .method = .POST, .minor = 0, .persistent = false, .want = .{ .mode = .length, .content_length = 5, .write_body = true, .run_producer = false, .content_type = true, .keep_alive = false } },
+        .{ .resp = Response.fromStatus(.not_found), .method = .GET, .minor = 1, .persistent = true, .want = .{ .mode = .length, .content_length = 0, .write_body = true, .run_producer = false, .content_type = true, .keep_alive = true } },
+    };
+    for (rows) |row| {
+        try testing.expectEqual(row.want, plan(row.resp, row.method, row.minor, row.persistent));
+    }
+}
+
+test "writesBody: false for 1xx/204/304 and HEAD" {
+    try testing.expect(writesBody(.ok, .GET));
+    try testing.expect(writesBody(.not_found, .POST));
+    try testing.expect(!writesBody(.ok, .HEAD));
+    try testing.expect(!writesBody(.no_content, .GET));
+    try testing.expect(!writesBody(.not_modified, .GET));
+    try testing.expect(!writesBody(.@"continue", .GET));
+    try testing.expect(!writesBody(.switching_protocols, .GET));
+}
+
+test "DateCache: IMF-fixdate table" {
+    var dc = DateCache{};
+    try testing.expectEqualStrings("Thu, 01 Jan 1970 00:00:00 GMT", dc.get(0));
+    try testing.expectEqualStrings("Fri, 11 Dec 2026 06:44:20 GMT", dc.get(1796971460));
+    try testing.expectEqualStrings("Tue, 29 Feb 2028 12:00:00 GMT", dc.get(1835438400));
+    // Cached: the same second returns the same bytes without reformatting.
+    const a = dc.get(1835438400);
+    try testing.expectEqual(@as(i64, 1835438400), dc.sec);
+    try testing.expectEqualStrings("Tue, 29 Feb 2028 12:00:00 GMT", a);
+    try testing.expectEqualStrings("Thu, 01 Jan 1970 00:00:00 GMT", dc.get(-5)); // clamps
+}
+
+fn planned(buf: []u8, r: Response, p: Plan, date: []const u8) []const u8 {
+    var w = Writer.fixed(buf);
+    r.writeHeadPlanned(&w, p, date) catch unreachable;
+    return w.buffered();
+}
+
+test "writeHeadPlanned: 304 keeps etag/vary, drops length/type, adds date" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try (try Response.fromStatus(.not_modified).withHeader(a, "etag", "\"v1\"")).withHeader(a, "vary", "origin");
+    var buf: [512]u8 = undefined;
+    const out = planned(&buf, r, plan(r, .GET, 1, true), "Thu, 01 Jan 1970 00:00:00 GMT");
+    try testing.expectEqualStrings("HTTP/1.1 304 Not Modified\r\n" ++
+        "etag: \"v1\"\r\n" ++
+        "vary: origin\r\n" ++
+        "date: Thu, 01 Jan 1970 00:00:00 GMT\r\n" ++
+        "connection: keep-alive\r\n\r\n", out);
+}
+
+test "writeHeadPlanned: HEAD buffered, chunked stream, close-delimited, handler date" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: [512]u8 = undefined;
+    const body = Response.text("hello");
+    try testing.expectEqualStrings("HTTP/1.1 200 OK\r\n" ++
+        "content-length: 5\r\n" ++
+        "content-type: text/plain; charset=utf-8\r\n" ++
+        "date: D\r\n" ++
+        "connection: close\r\n\r\n", planned(&buf, body, plan(body, .HEAD, 1, false), "D"));
+    const chunked_plan = Plan{ .mode = .chunked, .content_length = null, .write_body = true, .run_producer = true, .content_type = true, .keep_alive = true };
+    const out = planned(&buf, Response{ .content_type = "text/plain" }, chunked_plan, "D");
+    try testing.expectEqualStrings("HTTP/1.1 200 OK\r\n" ++
+        "transfer-encoding: chunked\r\n" ++
+        "content-type: text/plain\r\n" ++
+        "date: D\r\n" ++
+        "connection: keep-alive\r\n\r\n", out);
+    const cd_plan = Plan{ .mode = .close_delimited, .content_length = null, .write_body = true, .run_producer = true, .content_type = true, .keep_alive = false };
+    const out2 = planned(&buf, Response{ .content_type = "text/plain" }, cd_plan, "");
+    try testing.expect(std.mem.indexOf(u8, out2, "transfer-encoding") == null);
+    try testing.expect(std.mem.indexOf(u8, out2, "content-length") == null);
+    try testing.expect(std.mem.indexOf(u8, out2, "date:") == null); // empty date → none
+    try testing.expect(std.mem.endsWith(u8, out2, "connection: close\r\n\r\n"));
+    // A handler-set Date (any case) is the only one sent.
+    const own = try body.withHeader(a, "Date", "Mon, 01 Jan 2024 00:00:00 GMT");
+    const out3 = planned(&buf, own, plan(own, .GET, 1, true), "Thu, 01 Jan 1970 00:00:00 GMT");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out3, "ate: "));
+    try testing.expect(std.mem.indexOf(u8, out3, "Date: Mon, 01 Jan 2024 00:00:00 GMT\r\n") != null);
 }

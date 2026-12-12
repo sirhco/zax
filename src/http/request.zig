@@ -216,6 +216,40 @@ pub const Request = struct {
     }
 };
 
+/// What the server must do about a request's `Expect` field (R4).
+pub const ExpectAction = enum {
+    /// Nothing: no Expect, HTTP/1.0, or 100-continue with no body to wait for.
+    none,
+    /// Write `HTTP/1.1 100 Continue` once before waiting for body bytes.
+    send_continue,
+    /// Answer 417 Expectation Failed and close, without reading the body.
+    reject_417,
+};
+
+/// R4 (RFC 9110 §10.1.1). `body_complete` is the caller's knowledge that the
+/// whole body is already buffered (`buffered >= n` for `.length = n`; the
+/// first chunked decode returning `.done` for `.chunked`). HTTP/1.0 requests
+/// and requests without `Expect` get `.none`; `100-continue` (ASCII
+/// case-insensitive, OWS trimmed) gets `.send_continue` only while a body is
+/// expected and not yet buffered; any other value, or more than one Expect
+/// field, gets `.reject_417`.
+pub fn expectAction(req: *const Request, framing: Framing, body_complete: bool) ExpectAction {
+    if (req.version_minor == 0) return .none;
+    var count: usize = 0;
+    var value: []const u8 = "";
+    for (req.headers) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "expect")) {
+            if (count == 0) value = h.value;
+            count += 1;
+        }
+    }
+    if (count == 0) return .none;
+    if (count > 1) return .reject_417;
+    if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, value, " \t"), "100-continue")) return .reject_417;
+    if (framing == .none or body_complete) return .none;
+    return .send_continue;
+}
+
 /// Case-insensitive membership test over a comma-separated header value.
 fn hasToken(value: []const u8, token: []const u8) bool {
     var it = std.mem.splitScalar(u8, value, ',');
@@ -348,4 +382,28 @@ test "hasFramingConflict detects smuggling framing" {
     try std.testing.expect(!mk.req(&.{.{ .name = "Transfer-Encoding", .value = "gzip, chunked" }}).hasFramingConflict());
     // no framing headers → ok
     try std.testing.expect(!mk.req(&.{.{ .name = "Host", .value = "x" }}).hasFramingConflict());
+}
+
+test "expectAction: R4 table" {
+    const Row = struct { minor: u8, headers: []const Header, framing: Framing, complete: bool, want: ExpectAction };
+    const e100: []const Header = &.{.{ .name = "Expect", .value = "100-continue" }};
+    const rows = [_]Row{
+        .{ .minor = 1, .headers = &.{}, .framing = .{ .length = 5 }, .complete = false, .want = .none },
+        .{ .minor = 1, .headers = e100, .framing = .{ .length = 5 }, .complete = false, .want = .send_continue },
+        .{ .minor = 1, .headers = e100, .framing = .chunked, .complete = false, .want = .send_continue },
+        .{ .minor = 1, .headers = e100, .framing = .{ .length = 5 }, .complete = true, .want = .none },
+        .{ .minor = 1, .headers = e100, .framing = .chunked, .complete = true, .want = .none },
+        .{ .minor = 1, .headers = e100, .framing = .none, .complete = false, .want = .none },
+        .{ .minor = 1, .headers = &.{.{ .name = "expect", .value = " 100-CONTINUE\t" }}, .framing = .{ .length = 1 }, .complete = false, .want = .send_continue },
+        .{ .minor = 1, .headers = &.{.{ .name = "Expect", .value = "foo" }}, .framing = .{ .length = 1 }, .complete = false, .want = .reject_417 },
+        .{ .minor = 1, .headers = &.{.{ .name = "Expect", .value = "foo" }}, .framing = .none, .complete = true, .want = .reject_417 },
+        .{ .minor = 1, .headers = &.{.{ .name = "Expect", .value = "100-continue, foo" }}, .framing = .{ .length = 1 }, .complete = false, .want = .reject_417 },
+        .{ .minor = 1, .headers = &.{ .{ .name = "Expect", .value = "100-continue" }, .{ .name = "expect", .value = "100-continue" } }, .framing = .{ .length = 1 }, .complete = false, .want = .reject_417 },
+        .{ .minor = 0, .headers = e100, .framing = .{ .length = 5 }, .complete = false, .want = .none },
+        .{ .minor = 0, .headers = &.{.{ .name = "Expect", .value = "foo" }}, .framing = .none, .complete = false, .want = .none },
+    };
+    for (rows) |row| {
+        const r = reqWith(row.minor, row.headers);
+        try testing.expectEqual(row.want, expectAction(&r, row.framing, row.complete));
+    }
 }
