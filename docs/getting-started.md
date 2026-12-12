@@ -245,7 +245,8 @@ traversal-safe `files.dir("static", requested)`.
 
 Harden the server via options: `max_body_size` (413 over-limit), `read_timeout_ms`
 (408 on slow requests), `idle_timeout_ms` (close connections, new or keep-alive, that send no
-request; `0` = never):
+request; `0` = never, though under `serveTls` the TLS handshake is still bounded by
+`read_timeout_ms`):
 
 ```zig
 var app = try Api.init(init.gpa, &store, .{

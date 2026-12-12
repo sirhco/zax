@@ -351,7 +351,7 @@ pub const Worker = struct {
                         }
                         // R7: a request sent just before the FIN is still in the
                         // kernel buffer — read and answer it, then close
-                        // (a lingering slot just reads the EOF and closes).
+                        // (a lingering slot discards the rest up to the EOF and closes).
                         slot.conn.peer_eof = true;
                         const t = sockTransport(fd);
                         self.handleStepResult(slot_idx, fd, slot.conn.step(t, self.dispatcher), &slot.conn);

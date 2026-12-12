@@ -87,8 +87,10 @@ This happens always after a terminal error response
 header-injection 500), and after any other server-initiated close (HTTP/1.0 or
 `Connection: close` requests, `max_keep_alive_requests`, the end of a
 close-delimited stream) only when bytes past the answered request are already
-buffered. Every other close (nothing buffered, the idle timeout, any close
-after the peer's EOF) is immediate. The limits are fixed. The evented backend
+buffered. Every other close (nothing buffered, the idle timeout) is immediate.
+A client that has already shut down its sending side gets the same treatment:
+the server discards what is still unread up to the EOF, then closes, with no
+wait once the EOF has arrived. The limits are fixed. The evented backend
 never blocks a worker to linger. Clients should close (or half-close) once they
 have read a `connection: close` response; a client that keeps the connection
 open sees EOF right after the response, and the server fully closes the

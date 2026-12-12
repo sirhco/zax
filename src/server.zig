@@ -5921,13 +5921,18 @@ fn semRecvAllErr(fd: i32, buf: []u8) struct { data: []u8, reset: bool } {
     return .{ .data = buf[0..total], .reset = false };
 }
 
+/// macOS/BSD: a write to a closed peer fails instead of raising SIGPIPE
+/// (Linux: `semSendNoSig` passes MSG_NOSIGNAL).
+fn semNoSigpipe(fd: i32) void {
+    if (builtin.os.tag == .linux) return;
+    const one: c_int = 1;
+    _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+}
+
 fn runLingerCase(port: u16, backend: []const u8) bool {
     const fd = sevSocket() catch return false;
     defer sevCloseFd(fd);
-    if (builtin.os.tag != .linux) {
-        const one: c_int = 1;
-        _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
-    }
+    semNoSigpipe(fd);
     if (!sevConnect(fd, port)) return false;
     const t0 = conn_mod.monotonicNow();
     var upload_ok = semSendNoSig(fd, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 32768\r\n\r\n");
@@ -6023,32 +6028,42 @@ fn hcRoutes(app: *TestApp) !void {
     try app.get("/block", hcBlockHandler);
 }
 
-fn runHalfCloseCase(port: u16, backend: []const u8, raw: []const u8, n: usize, check_close: bool) bool {
+/// While a /block request holds the evented worker, queue `raw` and a FIN on a
+/// second connection; then release the worker and read that connection's reply
+/// to its end. `sent` is false when `raw` could not be sent in full.
+fn hcExchange(port: u16, raw: []const u8, buf: []u8) !struct { data: []u8, reset: bool, sent: bool } {
     hc_entered.store(false, .release);
     hc_release.store(false, .release);
-    const x = sevSocket() catch return false;
+    const x = try sevSocket();
     defer sevCloseFd(x);
-    if (!sevConnect(x, port)) return false;
-    sevWrite(x, "GET /block HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") catch return false;
+    if (!sevConnect(x, port)) return error.ConnectFailed;
+    try sevWrite(x, "GET /block HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
     var waited: usize = 0;
     while (!hc_entered.load(.acquire) and waited < 2000) : (waited += 1) sevSleep(1);
 
-    const y = sevSocket() catch return false;
+    const y = try sevSocket();
     defer sevCloseFd(y);
+    semNoSigpipe(y);
     const connected = sevConnect(y, port);
+    var sent = false;
     if (connected) {
-        sevWrite(y, raw) catch {};
+        sent = semSendNoSig(y, raw);
         sevShutdownSend(y);
     }
     hc_release.store(true, .release);
     var xb: [1024]u8 = undefined;
     _ = sevRecvAll(x, &xb);
-    if (!connected) return false;
+    if (!connected) return error.ConnectFailed;
 
+    const res = semRecvAllErr(y, buf);
+    return .{ .data = res.data, .reset = res.reset, .sent = sent };
+}
+
+fn runHalfCloseCase(port: u16, backend: []const u8, raw: []const u8, n: usize, check_close: bool) bool {
     var buf: [4096]u8 = undefined;
-    const res = semRecvAllErr(y, &buf);
+    const res = hcExchange(port, raw, &buf) catch return false;
     const got = res.data;
-    var ok = !res.reset and std.mem.count(u8, got, "HTTP/1.1 200 ") == n and std.mem.endsWith(u8, got, "pong");
+    var ok = res.sent and !res.reset and std.mem.count(u8, got, "HTTP/1.1 200 ") == n and std.mem.endsWith(u8, got, "pong");
     if (check_close) {
         const last = std.mem.lastIndexOf(u8, got, "HTTP/1.1 ") orelse 0;
         ok = ok and std.mem.count(u8, got, "connection: close\r\n") == 1 and
@@ -6107,6 +6122,112 @@ test "half-close: requests sent before FIN are answered, last with close (evente
     sevWaitListening(port, 50);
 
     const failures = runHalfClose(port, "evented", true);
+
+    var shutdown_threaded = Io.Threaded.init(testing.allocator, .{});
+    defer shutdown_threaded.deinit();
+    app.requestShutdown(shutdown_threaded.io());
+    srv_thread.join();
+    try testing.expect(serve_ctx.err == null);
+    try testing.expectEqual(@as(usize, 0), failures);
+}
+
+// R6 after the client's FIN: about 40 KB of input the server never uses is
+// still in the kernel when it closes. Closing without reading it would reset
+// the connection. Ports 18439 (threaded), 18440 (evented).
+
+const LingerFinCase = struct { name: []const u8, raw: []const u8, status_line: []const u8, body: []const u8 };
+
+const linger_fin_cases = [_]LingerFinCase{
+    .{
+        .name = "oversized body",
+        .raw = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 40000\r\n\r\n" ++ repeat("u", 40000),
+        .status_line = "HTTP/1.1 413 ",
+        .body = "",
+    },
+    .{
+        .name = "malformed request line",
+        .raw = "GET / HTTP/9.x\r\n\r\n" ++ repeat("u", 40000),
+        .status_line = "HTTP/1.1 400 ",
+        .body = "",
+    },
+    .{
+        .name = "connection: close plus extra bytes",
+        .raw = "GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" ++ repeat("u", 40000),
+        .status_line = "HTTP/1.1 200 ",
+        .body = "pong",
+    },
+};
+
+/// Each case must read its whole response and then EOF, with no reset and
+/// without waiting for the 2 s linger deadline.
+fn runLingerFin(port: u16, backend: []const u8) usize {
+    var failures: usize = 0;
+    for (linger_fin_cases) |case| {
+        var buf: [4096]u8 = undefined;
+        const t0 = conn_mod.monotonicNow();
+        const res = hcExchange(port, case.raw, &buf) catch |e| {
+            std.debug.print("linger after FIN [{s}] {s}: {}\n", .{ backend, case.name, e });
+            failures += 1;
+            continue;
+        };
+        const ms = @divTrunc(conn_mod.monotonicNow() - t0, std.time.ns_per_ms);
+        const head = semHead(res.data);
+        const ok = res.sent and !res.reset and ms < 1500 and
+            std.mem.startsWith(u8, res.data, case.status_line) and
+            std.mem.endsWith(u8, head, "\r\n\r\n") and
+            semHas(head, "\r\nconnection: close\r\n") and
+            std.mem.eql(u8, res.data[head.len..], case.body);
+        if (!ok) {
+            std.debug.print("linger after FIN [{s}] {s}: reset={} sent={} {d} ms, got {f}\n", .{ backend, case.name, res.reset, res.sent, ms, std.ascii.hexEscape(res.data, .lower) });
+            failures += 1;
+        }
+    }
+    return failures;
+}
+
+test "lingering close: unread input before a FIN does not reset the response (threaded)" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, linger_opts);
+    defer app.deinit();
+    try hcRoutes(&app);
+    try app.post("/echo", echoBody);
+
+    const port: u16 = 18439;
+    var loop_fut = startTestApp(io, &app, port);
+    const failures = runLingerFin(port, "threaded");
+    app.requestShutdown(io);
+    loop_fut.await(io);
+    try testing.expectEqual(@as(usize, 0), failures);
+}
+
+test "lingering close: unread input before a FIN does not reset the response (evented)" {
+    if (!evented_supported) return error.SkipZigTest;
+
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, linger_opts);
+    defer app.deinit();
+    try hcRoutes(&app);
+    try app.post("/echo", echoBody);
+
+    const port: u16 = 18440;
+    const ServeCtx = struct { app: *TestApp, io: Io, port: u16, err: ?anyerror = null };
+    var srv_threaded = Io.Threaded.init(testing.allocator, .{});
+    defer srv_threaded.deinit();
+    var serve_ctx = ServeCtx{ .app = &app, .io = srv_threaded.io(), .port = port };
+    const srv_thread = try std.Thread.spawn(.{}, struct {
+        fn run(ctx: *ServeCtx) void {
+            ctx.app.serveEvented(ctx.io, .{ .ip4 = .loopback(ctx.port) }, .{ .workers = 1 }) catch |e| {
+                ctx.err = e;
+            };
+        }
+    }.run, .{&serve_ctx});
+    sevWaitListening(port, 50);
+
+    const failures = runLingerFin(port, "evented");
 
     var shutdown_threaded = Io.Threaded.init(testing.allocator, .{});
     defer shutdown_threaded.deinit();

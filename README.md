@@ -776,7 +776,8 @@ Configurable via `ServerOptions`:
 Request bodies are buffered in the read buffer, so they are bounded by
 `read_buffer_size`; oversized header blocks return `431`. Set a timeout to `0` to
 disable it; with `idle_timeout_ms = 0` a silent connection, new ones included, is
-never timed out on either backend (`read_timeout_ms` starts at the first byte).
+never timed out on either backend (`read_timeout_ms` starts at the first byte),
+except that under `serveTls` the TLS handshake is still bounded by `read_timeout_ms`.
 
 ## Performance
 

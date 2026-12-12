@@ -638,10 +638,10 @@ pub const Conn = struct {
 
     /// R6: whether the close that follows the current write must linger:
     /// always after a terminal error or `close_connection` response, else only
-    /// when input past the consumed request is already buffered.
+    /// when input past the consumed request is already buffered. The peer's
+    /// EOF changes nothing: input sent before it may still be unread in the
+    /// kernel, and closing then sends a reset.
     fn shouldLinger(self: *const Conn) bool {
-        // R6: a close after the peer's EOF closes at once.
-        if (self.peer_eof) return false;
         return self.linger_after_write or self.r_end > self.r_start;
     }
 
@@ -1112,6 +1112,8 @@ pub const Conn = struct {
                             self.stream_chunked = false;
                             self.pending_body = &.{};
                             self.body_phase = false;
+                            // Drop the write deadline: the next request gets its own.
+                            self.deadline_ns = no_deadline;
                             _ = self.arena.reset(.retain_capacity);
                             self.compact();
                             self.state = .reading_head;
@@ -1134,7 +1136,8 @@ pub const Conn = struct {
 
                 .lingering => {
                     // R6: discard input until EOF, error, the byte cap, or the
-                    // deadline (onDeadline). Never blocks: would_block re-arms.
+                    // deadline (onDeadline). Never blocks: would_block re-arms,
+                    // or closes after the peer's EOF (R7: nothing is left).
                     while (true) {
                         switch (t.read(self.read_buf)) {
                             .ok => |n| {
@@ -1142,7 +1145,10 @@ pub const Conn = struct {
                                 self.linger_bytes += n;
                                 if (self.linger_bytes >= linger_max_bytes) break;
                             },
-                            .would_block => return .want_read,
+                            .would_block => {
+                                if (!self.peer_eof) return .want_read;
+                                break;
+                            },
                             .closed => break,
                         }
                     }
@@ -1200,7 +1206,12 @@ pub const Conn = struct {
     /// - `writing`: the peer has stalled mid-write (zero/tiny receive window,
     ///   not reading); we cannot send a 408 (the peer isn't reading), so silent
     ///   close — returns `.done_close`.
+    /// - `writing_continue`: the peer has stalled on the interim 100 — silent
+    ///   close, like `writing`.
+    /// - `streaming`: not a timeout but the re-poll timer of a parked pull
+    ///   stream; resumes the write pump — returns `.want_write`.
     /// - `keep_alive_idle`: silent close — no bytes, returns `.done_close`.
+    /// - `lingering`: the linger window is over — returns `.done_close`.
     /// - Any other state: returns `.done_close` (shouldn't happen normally).
     pub fn onDeadline(self: *Conn) StepResult {
         self.deadline_ns = no_deadline;
@@ -3218,7 +3229,7 @@ test "stream idle cap: busy-spin path (repoll_ms==0) + cap fires → done_close"
 test "conn: large buffered body — head + body pumped in place, no 500" {
     // write_buf is 128 bytes (enough for the head ~97B, not for head+body).
     // The response body is 1000 bytes — serializeResponse overflows → new path.
-    // serializeHeadWithLen writes the head into write_buf, pending_body is
+    // serializeHeadPlanned writes the head into write_buf, pending_body is
     // drained via pumpWrite across writable events.
     // We block the write once mid-body to force multiple steps.
     //
@@ -3381,7 +3392,7 @@ test "conn: small buffered response — fast path unchanged, pending_body stays 
 
 test "conn: oversized HEAD — falls back to 500 and closes" {
     // write_buf is only 4 bytes — even the HTTP/1.1 status line won't fit.
-    // serializeHeadWithLen must fail → fall back to 500 + close.
+    // serializeHeadPlanned must fail → fall back to 500 + close.
     // (The 500 itself is synthesized with keep_alive=false; if it also overflows,
     //  the conn closes without writing. Either way, no hang and no partial response.)
 
@@ -3534,6 +3545,59 @@ test "conn: R6 linger waits on would_block, then closes at the deadline" {
     try testing.expectEqual(State.closing, c.state);
 }
 
+test "conn: R6 after peer EOF a terminal error still discards what is unread, then closes" {
+    const head = "POST /data HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n";
+    const part = repeat("x", 50);
+    // With would_block instead of the EOF, the conn must close too: no hup
+    // would follow to end a read wait.
+    for ([_]struct { block_after: usize, discarded: usize }{
+        .{ .block_after = std.math.maxInt(usize), .discarded = 100 },
+        .{ .block_after = 2, .discarded = 50 },
+    }) |case| {
+        var ft = FakeTransport.init(testing.allocator, &.{ head, part, part });
+        defer ft.deinit();
+        ft.block_after = case.block_after;
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var c = Conn.init(&rbuf, &wbuf, &arena);
+        c.max_body_size = 10;
+        c.peer_eof = true;
+        try testing.expectEqual(StepResult.done_close, c.step(ft.transport(), makeEchoDispatcher()));
+        try testing.expect(std.mem.startsWith(u8, ft.written.items, "HTTP/1.1 413 "));
+        try testing.expectEqual(@as(usize, 1), ft.shutdown_sends);
+        try testing.expectEqual(case.discarded, c.linger_bytes);
+        try testing.expectEqual(State.closing, c.state);
+    }
+}
+
+test "conn: a partial pipelined request gets its own read deadline, not the previous write's" {
+    var ft = FakeTransport.init(testing.allocator, &.{"GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HT"});
+    defer ft.deinit();
+    ft.block_after = 1; // the rest of /b has not arrived
+    ft.write_block_after_bytes = 10;
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var c = Conn.init(&rbuf, &wbuf, &arena);
+    c.read_timeout_ms = 5000;
+    const t = ft.transport();
+    const d = makeEchoDispatcher();
+    try testing.expectEqual(StepResult.want_write, c.step(t, d)); // partial write
+    try testing.expect(c.deadline_ns != no_deadline);
+    c.deadline_ns -= 4900 * 1_000_000; // the write has been slow for 4.9 s
+    try testing.expectEqual(StepResult.want_write, c.step(t, d)); // still blocked
+
+    const before = monotonicNow();
+    try testing.expectEqual(StepResult.want_read, c.step(t, d)); // /a done, /b incomplete
+    try testing.expectEqual(State.reading_head, c.state);
+    try testing.expect(std.mem.endsWith(u8, ft.written.items, "/a"));
+    try testing.expect(c.deadline_ns >= before + 5000 * 1_000_000);
+    try testing.expect(c.deadline_ns <= monotonicNow() + 5000 * 1_000_000);
+}
+
 test "conn: R6 a plain close with nothing buffered does not linger" {
     var ft = FakeTransport.init(testing.allocator, &.{"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"});
     defer ft.deinit();
@@ -3567,7 +3631,7 @@ test "conn: R7 after peer EOF, two pipelined requests are answered; only the las
     const second = std.mem.lastIndexOf(u8, out, "HTTP/1.1 200 ").?;
     try testing.expect(std.mem.indexOf(u8, out[0..second], "connection: keep-alive\r\n") != null);
     try testing.expect(std.mem.indexOf(u8, out[second..], "connection: close\r\n") != null);
-    try testing.expectEqual(@as(usize, 0), ft.shutdown_sends); // no linger after peer EOF
+    try testing.expectEqual(@as(usize, 0), ft.shutdown_sends); // nothing unread, no linger
 }
 
 test "conn: R7 after peer EOF, one complete request and an incomplete tail: one response, close" {
