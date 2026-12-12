@@ -289,7 +289,8 @@ pub const Conn = struct {
     /// that returned EOF). What the kernel still holds is read and complete
     /// requests are answered (the last with `connection: close`, as far as
     /// the look-ahead in `step` can tell); after that the connection closes —
-    /// `step` never returns `.want_read` or `.want_stream_repoll` again.
+    /// `step` never returns `.want_read` or `.want_stream_repoll` again, and no
+    /// 100 Continue is sent: a body not already in the kernel will never come.
     peer_eof: bool = false,
 
     /// Absolute monotonic deadline in nanoseconds for the current state.
@@ -387,7 +388,7 @@ pub const Conn = struct {
                     switch (request.expectAction(&p.request, p.framing, res == .done)) {
                         .none => {},
                         .reject_417 => return .{ .failed = error.ExpectationFailed },
-                        .send_continue => if (!self.sent_continue) {
+                        .send_continue => if (!self.sent_continue and !self.peer_eof) {
                             self.loadContinue();
                             return .send_continue;
                         },
@@ -455,7 +456,7 @@ pub const Conn = struct {
         switch (request.expectAction(&p.request, p.framing, self.r_end >= body_end)) {
             .none => {},
             .reject_417 => return .{ .failed = error.ExpectationFailed },
-            .send_continue => if (!self.sent_continue) {
+            .send_continue => if (!self.sent_continue and !self.peer_eof) {
                 self.loadContinue();
                 return .send_continue;
             },
@@ -3816,6 +3817,53 @@ test "conn: R5 100 Continue is written once, then the body is read and answered"
     const out = ft.written.items;
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "100 Continue"));
     try testing.expect(std.mem.indexOf(u8, out, "HTTP/1.1 200 ") != null);
+}
+
+test "conn: after peer EOF no 100 Continue is sent; a body in the kernel is still answered" {
+    const Row = struct { reads: []const []const u8, body: ?[]const u8 };
+    const cl = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n";
+    const te = "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n";
+    const rows = [_]Row{
+        .{ .reads = &.{cl}, .body = null },
+        .{ .reads = &.{te}, .body = null },
+        .{ .reads = &.{ cl, "hel" }, .body = null },
+        .{ .reads = &.{ cl, "hel", "lo" }, .body = "/echo" },
+        .{ .reads = &.{ te, "5\r\nhel", "lo\r\n0\r\n\r\n" }, .body = "/echo" },
+    };
+    for (rows) |row| {
+        // The drained kernel reports EOF, or would_block once first.
+        for ([_]bool{ false, true }) |blocks| {
+            var ft = FakeTransport.init(testing.allocator, row.reads);
+            defer ft.deinit();
+            if (blocks) ft.block_after = row.reads.len;
+            var rbuf: [4096]u8 = undefined;
+            var wbuf: [4096]u8 = undefined;
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            var c = Conn.init(&rbuf, &wbuf, &arena);
+            c.peer_eof = true; // the worker saw a hup
+            try testing.expectEqual(StepResult.done_close, c.step(ft.transport(), makeEchoDispatcher()));
+            const out = ft.written.items;
+            if (row.body) |body| {
+                try testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 200 "));
+                try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "HTTP/1.1 "));
+                try testing.expect(std.mem.endsWith(u8, out, body));
+            } else try testing.expectEqualStrings("", out);
+        }
+    }
+}
+
+test "conn: after peer EOF an unsupported expectation still gets 417" {
+    var ft = FakeTransport.init(testing.allocator, &.{"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: foo\r\n\r\n"});
+    defer ft.deinit();
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var c = Conn.init(&rbuf, &wbuf, &arena);
+    c.peer_eof = true;
+    try testing.expectEqual(StepResult.done_close, c.step(ft.transport(), makeEchoDispatcher()));
+    try testing.expect(std.mem.startsWith(u8, ft.written.items, "HTTP/1.1 417 "));
 }
 
 // ---------------------------------------------------------------------------

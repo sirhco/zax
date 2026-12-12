@@ -133,8 +133,14 @@ var global_trace: Trace = .{};
 /// stack capture buffer).
 pub const max_params = 16;
 
+/// Smallest write buffer either backend allocates; a smaller
+/// `Options.write_buffer_size` is raised to it.
+pub const min_write_buffer_size: usize = 512;
+
 pub const Options = struct {
     read_buffer_size: usize = 16 * 1024,
+    /// Response buffer per connection. At least 512 bytes
+    /// (`min_write_buffer_size`) are used, whatever is set here.
     write_buffer_size: usize = 8 * 1024,
     /// Allow persistent (keep-alive) connections.
     keep_alive: bool = true,
@@ -587,7 +593,7 @@ pub fn App(comptime AppState: type) type {
             const worker_opts = WorkerOpts{
                 .max_connections = opts.max_connections,
                 .read_buffer_size = self.opts.read_buffer_size,
-                .write_buffer_size = self.opts.write_buffer_size,
+                .write_buffer_size = @max(self.opts.write_buffer_size, min_write_buffer_size),
                 .keep_alive = self.opts.keep_alive,
                 .max_keep_alive_requests = self.opts.max_keep_alive_requests,
                 .max_body_size = self.opts.max_body_size,
@@ -703,7 +709,7 @@ pub fn App(comptime AppState: type) type {
 
             const read_buf = self.gpa.alloc(u8, self.opts.read_buffer_size) catch return;
             defer self.gpa.free(read_buf);
-            const write_buf = self.gpa.alloc(u8, self.opts.write_buffer_size) catch return;
+            const write_buf = self.gpa.alloc(u8, @max(self.opts.write_buffer_size, min_write_buffer_size)) catch return;
             defer self.gpa.free(write_buf);
 
             var arena = std.heap.ArenaAllocator.init(self.gpa);
@@ -838,7 +844,8 @@ pub fn App(comptime AppState: type) type {
                         const rec = observe_mod.AccessRecord{
                             .method = parsed.request.method,
                             .path = parsed.request.path,
-                            .status = resp.status.code(),
+                            // What was sent; middleware may have changed resp.status.
+                            .status = response.Status.switching_protocols.code(),
                             .duration_ns = dur,
                             .bytes = 0,
                             .request_id = rid,
@@ -944,11 +951,26 @@ pub fn App(comptime AppState: type) type {
         /// Classify an error and render it, using the app's on_error hook if set.
         fn renderError(self: *Self, e: anyerror, ctx: *const Ctx) Response {
             const info = err_mod.classify(e);
-            if (self.on_error) |h| return h(e, info, ctx);
-            return .{ .status = info.status, .body = info.reason };
+            const resp: Response = if (self.on_error) |h| h(e, info, ctx) else .{ .status = info.status, .body = info.reason };
+            if (e == error.NotWebSocketUpgrade and resp.status == .upgrade_required) return offerWebSocket(resp, ctx.arena);
+            return resp;
+        }
+
+        /// The answer to an OPTIONS request no route handles, as the terminal of
+        /// the global middleware chain: 204 with `ctx.auto_allow`, if set.
+        fn autoOptions(ctx: *const Ctx) anyerror!Response {
+            const resp = Response.fromStatus(.no_content);
+            const allow = ctx.auto_allow orelse return resp;
+            return resp.withHeader(ctx.arena, "allow", allow) catch resp;
         }
 
         fn dispatch(self: *Self, io: Io, req: *const request.Request, arena: *std.heap.ArenaAllocator, request_id: []const u8, secure: bool) Response {
+            // `OPTIONS *` is about the server, not a path (RFC 9110 §9.3.7).
+            if (req.method == .OPTIONS and std.mem.eql(u8, req.path, "*")) {
+                const ctx = self.makeCtx(io, req, &.{}, arena, request_id, secure);
+                return Chn.run(self.mws.items, &autoOptions, &ctx) catch |e| self.renderError(e, &ctx);
+            }
+
             var params_buf: [max_params]Param = undefined;
             const outcome = self.router.match(req.method, req.path, &params_buf) catch {
                 const ctx = self.makeCtx(io, req, &.{}, arena, request_id, secure);
@@ -963,27 +985,16 @@ pub fn App(comptime AppState: type) type {
                     return self.renderError(err_mod.Error.NotFound, &ctx);
                 },
                 .method_not_allowed => |allowed| {
-                    const ctx = self.makeCtx(io, req, &.{}, arena, request_id, secure);
+                    var ctx = self.makeCtx(io, req, &.{}, arena, request_id, secure);
+                    const allow: ?[]const u8 = allowHeader(ctx.arena, allowed) catch null;
                     if (req.method == .OPTIONS) {
-                        // Auto-preflight: run the global chain so a CORS middleware can
-                        // answer the preflight (it short-circuits to 204 before the
-                        // terminal). If nothing handles it, fall through to the normal 405.
-                        const term = struct {
-                            fn call(_: *const Ctx) anyerror!Response {
-                                return Response.fromStatus(.method_not_allowed);
-                            }
-                        }.call;
-                        const resp = Chn.run(self.mws.items, &term, &ctx) catch |e| return self.renderError(e, &ctx);
-                        if (resp.status == .method_not_allowed) {
-                            var r = self.renderError(err_mod.Error.MethodNotAllowed, &ctx);
-                            r = r.withHeader(ctx.arena, "allow", allowHeader(ctx.arena, allowed)) catch r;
-                            return r;
-                        }
-                        return resp;
+                        // The global chain runs, so a CORS middleware can answer a
+                        // preflight before the terminal does.
+                        ctx.auto_allow = allow;
+                        return Chn.run(self.mws.items, &autoOptions, &ctx) catch |e| self.renderError(e, &ctx);
                     }
-                    var resp = self.renderError(err_mod.Error.MethodNotAllowed, &ctx);
-                    resp = resp.withHeader(ctx.arena, "allow", allowHeader(ctx.arena, allowed)) catch resp;
-                    return resp;
+                    const resp = self.renderError(err_mod.Error.MethodNotAllowed, &ctx);
+                    return resp.withHeader(ctx.arena, "allow", allow orelse return resp) catch resp;
                 },
                 .found => |f| {
                     const ctx = self.makeCtx(io, req, f.params, arena, request_id, secure);
@@ -1096,14 +1107,23 @@ fn validRid(s: []const u8) bool {
     return true;
 }
 
+/// Add the headers a 426 must carry (RFC 9110 §15.5.22, §7.8): `upgrade`, and
+/// `connection: Upgrade` beside the server's own `connection` line. Unchanged when
+/// the response names its own `upgrade` or allocation fails.
+fn offerWebSocket(resp: Response, arena: std.mem.Allocator) Response {
+    for (resp.headers) |h| if (std.ascii.eqlIgnoreCase(h.name, "upgrade")) return resp;
+    const r = resp.withHeader(arena, "upgrade", "websocket") catch return resp;
+    return r.withHeader(arena, "connection", "Upgrade") catch resp;
+}
+
 /// Build a comma-separated `Allow` header value from a method set, into `arena`.
-fn allowHeader(arena: std.mem.Allocator, allowed: router.MethodSet) []const u8 {
+fn allowHeader(arena: std.mem.Allocator, allowed: router.MethodSet) error{OutOfMemory}![]const u8 {
     var list: std.ArrayListUnmanaged(u8) = .empty;
     var it = allowed.iterator();
     var first = true;
     while (it.next()) |m| {
-        if (!first) list.appendSlice(arena, ", ") catch return list.items;
-        list.appendSlice(arena, @tagName(m)) catch return list.items;
+        if (!first) try list.appendSlice(arena, ", ");
+        try list.appendSlice(arena, @tagName(m));
         first = false;
     }
     return list.items;
@@ -3864,7 +3884,7 @@ test "e2e: cors preflight 204 and actual request gets allow-origin" {
     loop_fut.await(io);
 }
 
-test "e2e: OPTIONS on GET-only route without CORS still returns 405 with allow header" {
+test "e2e: OPTIONS on GET-only route without CORS returns 204 with allow header" {
     // .async_limit = .unlimited: a real thread per concurrent task regardless of
     // host cores. The default (cpu_count-1) runs excess io.async tasks inline on
     // the caller, deadlocking high-concurrency tests on low-core CI runners.
@@ -3875,7 +3895,7 @@ test "e2e: OPTIONS on GET-only route without CORS still returns 405 with allow h
     var db = Db{ .msg = "" };
     var app = try TestApp.init(testing.allocator, &db, .{});
     defer app.deinit();
-    // No CORS middleware — OPTIONS method-mismatch must still yield 405 + allow.
+    // No CORS middleware — the server answers OPTIONS itself: 204 + allow.
     try app.get("/x", pingHandler);
 
     const port: u16 = 18223;
@@ -3883,9 +3903,8 @@ test "e2e: OPTIONS on GET-only route without CORS still returns 405 with allow h
 
     var rb: [1024]u8 = undefined;
     const r = doRequest(io, port, "OPTIONS /x HTTP/1.1\r\nHost: x\r\n\r\n", &rb);
-    try testing.expect(std.mem.indexOf(u8, r, "HTTP/1.1 405") != null);
-    try testing.expect(std.mem.indexOf(u8, r, "allow: ") != null);
-    try testing.expect(std.mem.indexOf(u8, r, "GET") != null);
+    try testing.expect(std.mem.indexOf(u8, r, "HTTP/1.1 204") != null);
+    try testing.expect(std.mem.indexOf(u8, r, "allow: GET, HEAD, OPTIONS\r\n") != null);
 
     app.requestShutdown(io);
     loop_fut.await(io);
@@ -5157,8 +5176,8 @@ const strict_e2e_rows = [_]StrictRow{
     .{ .name = "target_bad_scheme", .raw = "GET 1http://x/ping HTTP/1.1\r\nHost: x\r\n\r\n", .status = "400" },
     .{ .name = "connect_no_port", .raw = "CONNECT example.com HTTP/1.1\r\nHost: x\r\n\r\n", .status = "400" },
     .{ .name = "connect_origin_form", .raw = "CONNECT /ping HTTP/1.1\r\nHost: x\r\n\r\n", .status = "400" },
-    // Accepted target forms reach the router.
-    .{ .name = "options_star", .raw = "OPTIONS * HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", .status = "404" },
+    // Accepted target forms: `*` is answered by the server, the others are routed.
+    .{ .name = "options_star", .raw = "OPTIONS * HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", .status = "204" },
     .{ .name = "absolute_form", .raw = "GET http://x/ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", .status = "200" },
     .{ .name = "connect_authority", .raw = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nConnection: close\r\n\r\n", .status = "404" },
     // Audit 17 + R1: methods.
