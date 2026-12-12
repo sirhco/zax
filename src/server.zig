@@ -4944,3 +4944,197 @@ test "tls: serveTls bind failure clears the loaded pair (later serve stays plain
     try testing.expect(app.tls_pair == null);
     try testing.expect(app.server == null);
 }
+
+// ---------------------------------------------------------------------------
+// Strict HTTP/1.1 parsing: raw-TCP e2e table, run against BOTH backends.
+// Rows cover audit items 1-10, 17, 18, 22-24, 29 (h11audit/AUDIT.md) and the
+// R3/R5/R6/R7 rules, plus the R2/R4/R8/R9/R11 acceptance rows. Every row must
+// get exactly one response with the expected status and connection: close,
+// then EOF. Smuggling rows append a second request; it must never be served.
+// Ports 18400-18401.
+// ---------------------------------------------------------------------------
+
+const StrictRow = struct {
+    name: []const u8,
+    raw: []const u8,
+    /// Expected status code, e.g. "400".
+    status: []const u8,
+    /// R8: the error must arrive well before any timeout (< 200 ms).
+    fast: bool = false,
+};
+
+/// Appended to smuggling rows: if the server ever treats the bytes after a
+/// rejected head as a new request, a second response appears.
+const smuggled = "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n";
+const strict_chunked_post = "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+const strict_e2e_rows = [_]StrictRow{
+    // Audit 1/2 + R10: Content-Length must be one 1*DIGIT value.
+    .{ .name = "cl_nondigit", .raw = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: abc\r\n\r\n" ++ smuggled, .status = "400" },
+    .{ .name = "cl_neg", .raw = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: -1\r\n\r\n" ++ smuggled, .status = "400" },
+    .{ .name = "cl_huge", .raw = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 99999999999999999999999\r\n\r\n" ++ smuggled, .status = "400" },
+    .{ .name = "cl_list", .raw = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5, 5\r\n\r\nhello" ++ smuggled, .status = "400" },
+    .{ .name = "cl_plus", .raw = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: +5\r\n\r\nhello" ++ smuggled, .status = "400" },
+    .{ .name = "cl_underscore", .raw = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 1_0\r\n\r\n0123456789" ++ smuggled, .status = "400" },
+    // Audit 3/4/29 + R11: Transfer-Encoding list rules.
+    .{ .name = "te_gzip_only", .raw = "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n" ++ smuggled, .status = "400" },
+    .{ .name = "te_xchunked", .raw = "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: xchunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n" ++ smuggled, .status = "400" },
+    .{ .name = "te_chunked_gzip", .raw = "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, gzip\r\n\r\n5\r\nhello\r\n0\r\n\r\n" ++ smuggled, .status = "400" },
+    .{ .name = "te_gzip_chunked", .raw = "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n" ++ smuggled, .status = "501" },
+    .{ .name = "te_chunked_10", .raw = "POST /echo HTTP/1.0\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n" ++ smuggled, .status = "400" },
+    // Audit 5/6 + R6: header names.
+    .{ .name = "ws_before_colon_cl", .raw = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length : 5\r\n\r\nhello" ++ smuggled, .status = "400" },
+    .{ .name = "empty_name", .raw = "GET /ping HTTP/1.1\r\nHost: x\r\n: v\r\n\r\n", .status = "400" },
+    .{ .name = "bad_name_chars", .raw = "GET /ping HTTP/1.1\r\nHost: x\r\nX(A)@: v\r\n\r\n", .status = "400" },
+    .{ .name = "obs_fold", .raw = "GET /ping HTTP/1.1\r\nHost: x\r\nX-A: one\r\n two\r\n\r\n", .status = "400" },
+    .{ .name = "obs_fold_colon", .raw = "POST /echo HTTP/1.1\r\nHost: x\r\nX-A: one\r\n Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n" ++ smuggled, .status = "400" },
+    // Audit 7 + R7/R8: field values and line endings.
+    .{ .name = "ctl_in_value", .raw = "GET /ping HTTP/1.1\r\nHost: x\r\nX-A: a\x00b\x7fc\r\n\r\n", .status = "400" },
+    .{ .name = "bare_lf_in_value", .raw = "GET /ping HTTP/1.1\r\nHost: x\r\nX-A: a\nTransfer-Encoding: chunked\r\n\r\n", .status = "400" },
+    .{ .name = "bare_cr_in_value", .raw = "GET /ping HTTP/1.1\r\nHost: x\r\nX-A: a\rb\r\n\r\n", .status = "400" },
+    // Audit 23 + R8: an LF-only request is refused at once, not at the read timeout.
+    .{ .name = "lf_only_request", .raw = "GET /ping HTTP/1.1\nHost: x\n\n", .status = "400", .fast = true },
+    // Audit 8 + R13: strict chunk-size / chunk-ext.
+    .{ .name = "chunk_size_plus", .raw = strict_chunked_post ++ "+5\r\nhello\r\n0\r\n\r\n" ++ smuggled, .status = "400" },
+    .{ .name = "chunk_size_underscore", .raw = strict_chunked_post ++ "0_5\r\nhello\r\n0\r\n\r\n" ++ smuggled, .status = "400" },
+    .{ .name = "chunk_ext_bare_lf", .raw = strict_chunked_post ++ "5;a\nb\r\nhello\r\n0\r\n\r\n" ++ smuggled, .status = "400" },
+    .{ .name = "chunk_ext_ok", .raw = "POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5 ;a=b\r\nhello\r\n0\r\n\r\n", .status = "200" },
+    // Audit 9 + R9: Host.
+    .{ .name = "no_host_11", .raw = "GET /ping HTTP/1.1\r\n\r\n", .status = "400" },
+    .{ .name = "two_hosts", .raw = "GET /ping HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", .status = "400" },
+    .{ .name = "host_bad", .raw = "GET /ping HTTP/1.1\r\nHost: a b\r\n\r\n", .status = "400" },
+    .{ .name = "host_ipv6_port", .raw = "GET /ping HTTP/1.1\r\nHost: [::1]:8080\r\nConnection: close\r\n\r\n", .status = "200" },
+    .{ .name = "http10_no_host", .raw = "GET /ping HTTP/1.0\r\n\r\n", .status = "200" },
+    // Audit 10 + R3: request-target bytes and forms.
+    .{ .name = "target_ctl", .raw = "GET /pi\x01ng HTTP/1.1\r\nHost: x\r\n\r\n", .status = "400" },
+    .{ .name = "target_noslash", .raw = "GET ping HTTP/1.1\r\nHost: x\r\n\r\n", .status = "400" },
+    .{ .name = "target_star_get", .raw = "GET * HTTP/1.1\r\nHost: x\r\n\r\n", .status = "400" },
+    .{ .name = "target_bad_scheme", .raw = "GET 1http://x/ping HTTP/1.1\r\nHost: x\r\n\r\n", .status = "400" },
+    .{ .name = "connect_no_port", .raw = "CONNECT example.com HTTP/1.1\r\nHost: x\r\n\r\n", .status = "400" },
+    .{ .name = "connect_origin_form", .raw = "CONNECT /ping HTTP/1.1\r\nHost: x\r\n\r\n", .status = "400" },
+    // Accepted target forms reach the router (routing them is roadmap 3b: 404 today).
+    .{ .name = "options_star", .raw = "OPTIONS * HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", .status = "404" },
+    .{ .name = "absolute_form", .raw = "GET http://x/ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", .status = "404" },
+    .{ .name = "connect_authority", .raw = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nConnection: close\r\n\r\n", .status = "404" },
+    // Audit 17 + R1: methods.
+    .{ .name = "custom_method", .raw = "PURGE /ping HTTP/1.1\r\nHost: x\r\n\r\n", .status = "501" },
+    .{ .name = "bad_method_token", .raw = "G@T /ping HTTP/1.1\r\nHost: x\r\n\r\n", .status = "400" },
+    .{ .name = "double_space_rl", .raw = "GET  /ping HTTP/1.1\r\nHost: x\r\n\r\n", .status = "400" },
+    // Audit 18 + R2: versions.
+    .{ .name = "version_2_0", .raw = "GET /ping HTTP/2.0\r\nHost: x\r\n\r\n", .status = "505" },
+    .{ .name = "version_1_2", .raw = "GET /ping HTTP/1.2\r\nHost: x\r\nConnection: close\r\n\r\n", .status = "200" },
+    .{ .name = "version_lower", .raw = "GET /ping http/1.1\r\nHost: x\r\n\r\n", .status = "400" },
+    // Audit 22 + R4: a request line longer than the read buffer (4 KiB here).
+    .{ .name = "long_uri", .raw = "GET /ping?" ++ repeat("a", 5000) ++ " HTTP/1.1\r\nHost: x\r\n\r\n", .status = "414" },
+    // Audit 24 + R5: leading empty lines are skipped.
+    .{ .name = "leading_crlf", .raw = "\r\n\r\nGET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", .status = "200" },
+};
+
+const strict_opts: Options = .{ .read_buffer_size = 4096 };
+
+fn strictRoutes(app: *TestApp) !void {
+    try app.get("/ping", pingHandler);
+    try app.post("/echo", echoBody);
+}
+
+/// Read until the peer closes (EOF, reset or the 30 s test receive timeout).
+fn sevRecvAll(fd: i32, buf: []u8) []u8 {
+    var total: usize = 0;
+    while (total < buf.len) {
+        const n: isize = if (builtin.os.tag == .linux)
+            @bitCast(std.os.linux.read(@intCast(fd), buf[total..].ptr, buf.len - total))
+        else
+            std.c.read(fd, buf[total..].ptr, buf.len - total);
+        if (n <= 0) break;
+        total += @intCast(n);
+    }
+    return buf[0..total];
+}
+
+/// Send every row on its own connection to the given port; print each
+/// mismatch and return how many rows failed (callers shut the server down
+/// before asserting, so a failure cannot hang the suite).
+fn runStrictRows(port: u16, backend: []const u8) usize {
+    var failures: usize = 0;
+    for (strict_e2e_rows) |row| {
+        const fd = sevSocket() catch {
+            failures += 1;
+            continue;
+        };
+        defer sevCloseFd(fd);
+        if (!sevConnect(fd, port)) {
+            failures += 1;
+            continue;
+        }
+        const t0 = conn_mod.monotonicNow();
+        // The server may answer and close before reading everything (414).
+        sevWrite(fd, row.raw) catch {};
+        var buf: [16 * 1024]u8 = undefined;
+        const got = sevRecvAll(fd, &buf);
+        const ms = @divTrunc(conn_mod.monotonicNow() - t0, std.time.ns_per_ms);
+
+        const status_ok = got.len > 13 and std.mem.startsWith(u8, got, "HTTP/1.1 ") and
+            std.mem.eql(u8, got[9..12], row.status) and got[12] == ' ';
+        const close_ok = std.mem.indexOf(u8, got, "\r\nconnection: close\r\n") != null;
+        const single_ok = std.mem.count(u8, got, "HTTP/1.1 ") == 1;
+        const fast_ok = !row.fast or ms < 200;
+        if (!(status_ok and close_ok and single_ok and fast_ok)) {
+            failures += 1;
+            const line_end = std.mem.indexOf(u8, got, "\r\n") orelse got.len;
+            std.debug.print("strict e2e [{s}] {s}: want {s}, got \"{s}\" (close={}, responses={d}, {d} ms)\n", .{
+                backend, row.name, row.status, got[0..line_end], close_ok, std.mem.count(u8, got, "HTTP/1.1 "), ms,
+            });
+        }
+    }
+    return failures;
+}
+
+test "strict parsing: e2e table (threaded)" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, strict_opts);
+    defer app.deinit();
+    try strictRoutes(&app);
+
+    const port: u16 = 18400;
+    var loop_fut = startTestApp(io, &app, port);
+    const failures = runStrictRows(port, "threaded");
+    app.requestShutdown(io);
+    loop_fut.await(io);
+    try testing.expectEqual(@as(usize, 0), failures);
+}
+
+test "strict parsing: e2e table (evented)" {
+    if (!evented_supported) return error.SkipZigTest;
+
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, strict_opts);
+    defer app.deinit();
+    try strictRoutes(&app);
+
+    const port: u16 = 18401;
+    const ServeCtx = struct { app: *TestApp, io: Io, port: u16, err: ?anyerror = null };
+    var srv_threaded = Io.Threaded.init(testing.allocator, .{});
+    defer srv_threaded.deinit();
+    var serve_ctx = ServeCtx{ .app = &app, .io = srv_threaded.io(), .port = port };
+    const srv_thread = try std.Thread.spawn(.{}, struct {
+        fn run(ctx: *ServeCtx) void {
+            ctx.app.serveEvented(ctx.io, .{ .ip4 = .loopback(ctx.port) }, .{ .workers = 2 }) catch |e| {
+                ctx.err = e;
+            };
+        }
+    }.run, .{&serve_ctx});
+    sevWaitListening(port, 50);
+
+    const failures = runStrictRows(port, "evented");
+
+    var shutdown_threaded = Io.Threaded.init(testing.allocator, .{});
+    defer shutdown_threaded.deinit();
+    app.requestShutdown(shutdown_threaded.io());
+    srv_thread.join();
+    try testing.expect(serve_ctx.err == null);
+    try testing.expectEqual(@as(usize, 0), failures);
+}
