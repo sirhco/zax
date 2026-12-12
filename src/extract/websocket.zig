@@ -7,17 +7,16 @@ const std = @import("std");
 const ws = @import("../ws.zig");
 const Response = @import("../http/response.zig").Response;
 const classify = @import("../error.zig").classify;
-const Method = @import("../http/request.zig").Method;
+const request = @import("../http/request.zig");
+const Request = request.Request;
+const Header = request.Header;
 
-/// True if `list` (a comma-separated HTTP header list) contains `token`,
-/// case-insensitively, after trimming surrounding whitespace from each element.
-fn hasToken(list: []const u8, token: []const u8) bool {
-    var it = std.mem.splitScalar(u8, list, ',');
-    while (it.next()) |raw| {
-        const t = std.mem.trim(u8, raw, " \t");
-        if (std.ascii.eqlIgnoreCase(t, token)) return true;
-    }
-    return false;
+/// The value of a header that must appear on exactly one line; null when it is
+/// absent or repeated.
+fn singleValue(req: *const Request, name: []const u8) ?[]const u8 {
+    var it = req.headerValues(name);
+    const value = it.next() orelse return null;
+    return if (it.next() == null) value else null;
 }
 
 /// RFC 6455 upgrade handshake extractor. `fromContext` validates the request;
@@ -32,19 +31,18 @@ pub const WebSocket = struct {
     pub const zax_is_body = false;
 
     /// Requires GET (RFC 6455 §4.2.1): HEAD requests fall back to GET routes, so the router alone does not ensure it.
+    /// `Upgrade` and `Connection` are lists and may span several lines; the key and
+    /// version must each appear once (§11.3.1, §11.3.5).
     pub fn fromContext(ctx: anytype) error{NotWebSocketUpgrade}!@This() {
         if (ctx.req.method != .GET) return error.NotWebSocketUpgrade;
 
-        const up = ctx.req.header("upgrade") orelse return error.NotWebSocketUpgrade;
-        if (!hasToken(up, "websocket")) return error.NotWebSocketUpgrade;
+        if (!ctx.req.headerHasToken("upgrade", "websocket")) return error.NotWebSocketUpgrade;
+        if (!ctx.req.headerHasToken("connection", "upgrade")) return error.NotWebSocketUpgrade;
 
-        const conn = ctx.req.header("connection") orelse return error.NotWebSocketUpgrade;
-        if (!hasToken(conn, "upgrade")) return error.NotWebSocketUpgrade;
-
-        const ver = ctx.req.header("sec-websocket-version") orelse return error.NotWebSocketUpgrade;
+        const ver = singleValue(ctx.req, "sec-websocket-version") orelse return error.NotWebSocketUpgrade;
         if (!std.mem.eql(u8, ver, "13")) return error.NotWebSocketUpgrade;
 
-        const key = ctx.req.header("sec-websocket-key") orelse return error.NotWebSocketUpgrade;
+        const key = singleValue(ctx.req, "sec-websocket-key") orelse return error.NotWebSocketUpgrade;
         return .{ .key = key, .state_ptr = @ptrCast(@constCast(ctx.state)) };
     }
 
@@ -59,69 +57,62 @@ pub const WebSocket = struct {
 
 const testing = std.testing;
 
-// Minimal fake request exposing the case-insensitive `header` lookup the
-// extractor uses, so fromContext can be tested without a full server.
-const FakeReq = struct {
-    method: Method = .GET,
-    pairs: []const [2][]const u8,
-    fn header(self: *const FakeReq, name: []const u8) ?[]const u8 {
-        for (self.pairs) |p| if (std.ascii.eqlIgnoreCase(p[0], name)) return p[1];
-        return null;
-    }
-};
+fn reqWith(method: request.Method, headers: []const Header) Request {
+    return .{ .method = method, .target = "/ws", .path = "/ws", .query = "", .version_minor = 1, .headers = headers, .body = "" };
+}
 
-fn ctxWith(req: *const FakeReq) struct { req: *const FakeReq, state: *u8 } {
+fn ctxWith(req: *const Request) struct { req: *const Request, state: *u8 } {
     return .{ .req = req, .state = &dummy_state };
 }
 var dummy_state: u8 = 0;
 
-const valid_pairs = [_][2][]const u8{
-    .{ "Upgrade", "websocket" },
-    .{ "Connection", "Upgrade" },
-    .{ "Sec-WebSocket-Version", "13" },
-    .{ "Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==" },
+const valid_headers = [_]Header{
+    .{ .name = "Upgrade", .value = "websocket" },
+    .{ .name = "Connection", .value = "Upgrade" },
+    .{ .name = "Sec-WebSocket-Version", .value = "13" },
+    .{ .name = "Sec-WebSocket-Key", .value = "dGhlIHNhbXBsZSBub25jZQ==" },
 };
 
 test "WebSocket.fromContext accepts a valid handshake" {
-    const req = FakeReq{ .pairs = &valid_pairs };
+    const req = reqWith(.GET, &valid_headers);
     const w = try WebSocket.fromContext(ctxWith(&req));
     try testing.expectEqualStrings("dGhlIHNhbXBsZSBub25jZQ==", w.key);
 }
 
 test "WebSocket.fromContext requires GET: HEAD with a valid handshake is rejected" {
-    const head = FakeReq{ .method = .HEAD, .pairs = &valid_pairs };
+    const head = reqWith(.HEAD, &valid_headers);
     try testing.expectError(error.NotWebSocketUpgrade, WebSocket.fromContext(ctxWith(&head)));
-    const get = FakeReq{ .method = .GET, .pairs = &valid_pairs };
+    const get = reqWith(.GET, &valid_headers);
     _ = try WebSocket.fromContext(ctxWith(&get));
 }
 
 test "WebSocket.fromContext rejects each missing handshake header" {
     // Drop one header at a time; each omission must reject.
     inline for (.{ "Upgrade", "Connection", "Sec-WebSocket-Version", "Sec-WebSocket-Key" }) |drop| {
-        var pairs: [3][2][]const u8 = undefined;
+        var headers: [3]Header = undefined;
         var i: usize = 0;
-        inline for (valid_pairs) |p| {
-            if (!std.mem.eql(u8, p[0], drop)) {
-                pairs[i] = p;
+        inline for (valid_headers) |h| {
+            if (!std.mem.eql(u8, h.name, drop)) {
+                headers[i] = h;
                 i += 1;
             }
         }
-        const req = FakeReq{ .pairs = &pairs };
+        const req = reqWith(.GET, &headers);
         try testing.expectError(error.NotWebSocketUpgrade, WebSocket.fromContext(ctxWith(&req)));
     }
 }
 
 test "WebSocket.fromContext rejects a non-13 version" {
-    const pairs = [_][2][]const u8{
-        .{ "Upgrade", "websocket" },       .{ "Connection", "Upgrade" },
-        .{ "Sec-WebSocket-Version", "8" }, .{ "Sec-WebSocket-Key", "x" },
+    const headers = [_]Header{
+        .{ .name = "Upgrade", .value = "websocket" },       .{ .name = "Connection", .value = "Upgrade" },
+        .{ .name = "Sec-WebSocket-Version", .value = "8" }, .{ .name = "Sec-WebSocket-Key", .value = "x" },
     };
-    const req = FakeReq{ .pairs = &pairs };
+    const req = reqWith(.GET, &headers);
     try testing.expectError(error.NotWebSocketUpgrade, WebSocket.fromContext(ctxWith(&req)));
 }
 
 test "WebSocket.onUpgrade builds a 101 with the RFC accept value" {
-    const req = FakeReq{ .pairs = &valid_pairs };
+    const req = reqWith(.GET, &valid_headers);
     const w = try WebSocket.fromContext(ctxWith(&req));
     const H = struct {
         fn onMsg(conn: *ws.WsConn, f: ws.Frame) void {
@@ -143,28 +134,53 @@ test "classify maps NotWebSocketUpgrade to 426" {
 }
 
 test "WebSocket.fromContext rejects an Upgrade header without the websocket token" {
-    const pairs = [_][2][]const u8{
-        .{ "Upgrade", "not-websocket" },    .{ "Connection", "Upgrade" },
-        .{ "Sec-WebSocket-Version", "13" }, .{ "Sec-WebSocket-Key", "x" },
+    const headers = [_]Header{
+        .{ .name = "Upgrade", .value = "not-websocket" },    .{ .name = "Connection", .value = "Upgrade" },
+        .{ .name = "Sec-WebSocket-Version", .value = "13" }, .{ .name = "Sec-WebSocket-Key", .value = "x" },
     };
-    const req = FakeReq{ .pairs = &pairs };
+    const req = reqWith(.GET, &headers);
     try testing.expectError(error.NotWebSocketUpgrade, WebSocket.fromContext(ctxWith(&req)));
 }
 
 test "WebSocket.fromContext accepts a Connection list and rejects a non-token substring" {
     // Real browsers send e.g. "Connection: keep-alive, Upgrade" -> accepted.
-    const ok_pairs = [_][2][]const u8{
-        .{ "Upgrade", "websocket" },        .{ "Connection", "keep-alive, Upgrade" },
-        .{ "Sec-WebSocket-Version", "13" }, .{ "Sec-WebSocket-Key", "x" },
+    const ok_headers = [_]Header{
+        .{ .name = "Upgrade", .value = "websocket" },        .{ .name = "Connection", .value = "keep-alive, Upgrade" },
+        .{ .name = "Sec-WebSocket-Version", .value = "13" }, .{ .name = "Sec-WebSocket-Key", .value = "x" },
     };
-    const ok_req = FakeReq{ .pairs = &ok_pairs };
+    const ok_req = reqWith(.GET, &ok_headers);
     _ = try WebSocket.fromContext(ctxWith(&ok_req));
 
     // "upgrade-insecure-requests" contains "upgrade" as a substring but is not the token -> rejected.
-    const bad_pairs = [_][2][]const u8{
-        .{ "Upgrade", "websocket" },        .{ "Connection", "upgrade-insecure-requests" },
-        .{ "Sec-WebSocket-Version", "13" }, .{ "Sec-WebSocket-Key", "x" },
+    const bad_headers = [_]Header{
+        .{ .name = "Upgrade", .value = "websocket" },        .{ .name = "Connection", .value = "upgrade-insecure-requests" },
+        .{ .name = "Sec-WebSocket-Version", .value = "13" }, .{ .name = "Sec-WebSocket-Key", .value = "x" },
     };
-    const bad_req = FakeReq{ .pairs = &bad_pairs };
+    const bad_req = reqWith(.GET, &bad_headers);
     try testing.expectError(error.NotWebSocketUpgrade, WebSocket.fromContext(ctxWith(&bad_req)));
+}
+
+test "WebSocket.fromContext reads Upgrade and Connection across lines" {
+    const headers = [_]Header{
+        .{ .name = "Upgrade", .value = "h2c" },
+        .{ .name = "upgrade", .value = "websocket" },
+        .{ .name = "Connection", .value = "keep-alive" },
+        .{ .name = "connection", .value = "Upgrade" },
+        .{ .name = "Sec-WebSocket-Version", .value = "13" },
+        .{ .name = "Sec-WebSocket-Key", .value = "x" },
+    };
+    const req = reqWith(.GET, &headers);
+    const ws_req = try WebSocket.fromContext(ctxWith(&req));
+    try testing.expectEqualStrings("x", ws_req.key);
+}
+
+test "WebSocket.fromContext rejects a repeated key or version" {
+    for ([_]Header{
+        .{ .name = "sec-websocket-key", .value = "dGhlIHNhbXBsZSBub25jZQ==" },
+        .{ .name = "sec-websocket-version", .value = "13" },
+    }) |extra| {
+        const headers = valid_headers ++ [_]Header{extra};
+        const req = reqWith(.GET, &headers);
+        try testing.expectError(error.NotWebSocketUpgrade, WebSocket.fromContext(ctxWith(&req)));
+    }
 }

@@ -83,6 +83,8 @@ pub fn Router(comptime Handler: type) type {
             }
             // R2: a GET route also answers HEAD, so Allow lists it.
             if (allowed.contains(.GET)) allowed.insert(.HEAD);
+            // The server answers OPTIONS itself on every existing path.
+            allowed.insert(.OPTIONS);
             return .{ .method_not_allowed = allowed };
         }
     };
@@ -155,7 +157,7 @@ fn h3() usize {
     return 3;
 }
 
-test "HEAD falls back to GET; explicit HEAD wins; 405 Allow lists HEAD with GET" {
+test "HEAD falls back to GET; explicit HEAD wins; 405 Allow lists HEAD with GET, and OPTIONS" {
     var r = try Router(TestHandler).init(testing.allocator);
     defer r.deinit();
     try r.get("/g", h1);
@@ -176,6 +178,7 @@ test "HEAD falls back to GET; explicit HEAD wins; 405 Allow lists HEAD with GET"
         .method_not_allowed => |allowed| {
             try testing.expect(allowed.contains(.POST));
             try testing.expect(!allowed.contains(.HEAD));
+            try testing.expect(allowed.contains(.OPTIONS));
         },
         else => return error.TestUnexpectedResult,
     }
@@ -183,7 +186,8 @@ test "HEAD falls back to GET; explicit HEAD wins; 405 Allow lists HEAD with GET"
         .method_not_allowed => |allowed| {
             try testing.expect(allowed.contains(.GET));
             try testing.expect(allowed.contains(.HEAD));
-            try testing.expectEqual(@as(usize, 2), allowed.count());
+            try testing.expect(allowed.contains(.OPTIONS));
+            try testing.expectEqual(@as(usize, 3), allowed.count());
         },
         else => return error.TestUnexpectedResult,
     }

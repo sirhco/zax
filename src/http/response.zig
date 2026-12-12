@@ -190,6 +190,9 @@ pub const Response = struct {
     body: []const u8 = "",
     /// Extra response headers (beyond content-length/type/connection). Borrowed;
     /// typically arena-allocated via `withHeader`. Empty by default (zero-alloc).
+    /// The server never sends a `content-length` or `transfer-encoding` set here
+    /// (it frames the body itself), and a `content-type` here replaces the
+    /// `content_type` field.
     headers: []const Header = &.{},
     /// When set, emitted as a `Location:` response header (used by redirects).
     location: ?[]const u8 = null,
@@ -443,18 +446,32 @@ pub const Response = struct {
     }
 
     /// Write the head as `p` (from `plan`) dictates: status line,
-    /// `content-length` / `transfer-encoding` from the plan, `content-type`
-    /// when `p.content_type`, extra headers, `location`, `date: <date>`
+    /// `content-length` / `transfer-encoding` from the plan only (either one in
+    /// `headers` is dropped), one `content-type` when `p.content_type` (the first
+    /// in `headers`, else the field), extra headers, `location`, `date: <date>`
     /// (skipped when `date` is empty or the response already has a `date`
     /// header) and `connection` from `p.keep_alive`. No body bytes.
     pub fn writeHeadPlanned(self: Response, w: *Writer, p: Plan, date: []const u8) Writer.Error!void {
         try w.print("HTTP/1.1 {d} {s}\r\n", .{ self.status.code(), self.status.reason() });
         if (p.content_length) |n| try w.print("content-length: {d}\r\n", .{n});
         if (p.mode == .chunked) try w.writeAll("transfer-encoding: chunked\r\n");
-        if (p.content_type) try w.print("content-type: {s}\r\n", .{self.content_type});
+        if (p.content_type) {
+            const content_type = for (self.headers) |h| {
+                if (std.ascii.eqlIgnoreCase(h.name, "content-type")) break h.value;
+            } else self.content_type;
+            try w.print("content-type: {s}\r\n", .{content_type});
+        }
         var has_date = false;
         for (self.headers) |h| {
-            if (std.ascii.eqlIgnoreCase(h.name, "date")) has_date = true;
+            switch (h.name.len) {
+                4 => if (std.ascii.eqlIgnoreCase(h.name, "date")) {
+                    has_date = true;
+                },
+                12 => if (std.ascii.eqlIgnoreCase(h.name, "content-type")) continue,
+                14 => if (std.ascii.eqlIgnoreCase(h.name, "content-length")) continue,
+                17 => if (std.ascii.eqlIgnoreCase(h.name, "transfer-encoding")) continue,
+                else => {},
+            }
             try w.print("{s}: {s}\r\n", .{ h.name, h.value });
         }
         if (self.location) |loc| try w.print("location: {s}\r\n", .{loc});
@@ -564,10 +581,13 @@ pub const DateCache = struct {
     const day_names = [7][]const u8{ "Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed" };
     const month_names = [12][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
 
-    /// The IMF-fixdate for `unix_sec` (seconds since the Unix epoch; negative
-    /// values clamp to 0), e.g. `Sat, 12 Dec 2026 06:54:20 GMT`.
+    /// 9999-12-31T23:59:59Z, the last second with a four-digit year.
+    const max_sec: i64 = 253402300799;
+
+    /// The IMF-fixdate for `unix_sec` (seconds since the Unix epoch, clamped to
+    /// the years 1970 to 9999), e.g. `Sat, 12 Dec 2026 06:54:20 GMT`.
     pub fn get(self: *DateCache, unix_sec: i64) []const u8 {
-        const s: i64 = @max(unix_sec, 0);
+        const s: i64 = std.math.clamp(unix_sec, 0, max_sec);
         if (s != self.sec) {
             const es = std.time.epoch.EpochSeconds{ .secs = @intCast(s) };
             const eday = es.getEpochDay();
@@ -1103,6 +1123,9 @@ test "DateCache: IMF-fixdate table" {
     try testing.expectEqual(@as(i64, 1835438400), dc.sec);
     try testing.expectEqualStrings("Tue, 29 Feb 2028 12:00:00 GMT", a);
     try testing.expectEqualStrings("Thu, 01 Jan 1970 00:00:00 GMT", dc.get(-5)); // clamps
+    try testing.expectEqualStrings("Fri, 31 Dec 9999 23:59:59 GMT", dc.get(253402300799));
+    try testing.expectEqualStrings("Fri, 31 Dec 9999 23:59:59 GMT", dc.get(std.math.maxInt(i64)));
+    try testing.expectEqualStrings("Thu, 01 Jan 1970 00:00:00 GMT", dc.get(std.math.minInt(i64)));
 }
 
 fn planned(buf: []u8, r: Response, p: Plan, date: []const u8) []const u8 {
@@ -1154,4 +1177,37 @@ test "writeHeadPlanned: HEAD buffered, chunked stream, close-delimited, handler 
     const out3 = planned(&buf, own, plan(own, .GET, 1, true), "Thu, 01 Jan 1970 00:00:00 GMT");
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out3, "ate: "));
     try testing.expect(std.mem.indexOf(u8, out3, "Date: Mon, 01 Jan 2024 00:00:00 GMT\r\n") != null);
+}
+
+test "writeHeadPlanned: handler-set framing headers are dropped, content-type is sent once" {
+    const Ctx = struct {
+        fn next(_: *@This(), _: []u8) PullResult {
+            return .done;
+        }
+    };
+    var ctx = Ctx{};
+    const set = [_]Header{
+        .{ .name = "Content-Length", .value = "99" },
+        .{ .name = "X-A", .value = "1" },
+        .{ .name = "Content-Type", .value = "text/csv" },
+        .{ .name = "Transfer-Encoding", .value = "gzip" },
+        .{ .name = "content-type", .value = "text/second" },
+        .{ .name = "content-length", .value = "98" },
+    };
+    const Row = struct { status: Status = .ok, stream: bool = false, method: Method = .GET, want: []const u8 };
+    const rows = [_]Row{
+        .{ .want = "HTTP/1.1 200 OK\r\ncontent-length: 5\r\ncontent-type: text/csv\r\nX-A: 1\r\nconnection: keep-alive\r\n\r\n" },
+        .{ .method = .HEAD, .want = "HTTP/1.1 200 OK\r\ncontent-length: 5\r\ncontent-type: text/csv\r\nX-A: 1\r\nconnection: keep-alive\r\n\r\n" },
+        .{ .status = .no_content, .want = "HTTP/1.1 204 No Content\r\nX-A: 1\r\nconnection: keep-alive\r\n\r\n" },
+        .{ .status = .not_modified, .want = "HTTP/1.1 304 Not Modified\r\nX-A: 1\r\nconnection: keep-alive\r\n\r\n" },
+        .{ .stream = true, .want = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ncontent-type: text/csv\r\nX-A: 1\r\nconnection: keep-alive\r\n\r\n" },
+        .{ .stream = true, .method = .HEAD, .want = "HTTP/1.1 200 OK\r\ncontent-type: text/csv\r\nX-A: 1\r\nconnection: keep-alive\r\n\r\n" },
+    };
+    for (rows) |row| {
+        var r = if (row.stream) Response.streamPull(Ctx, &ctx, Ctx.next, "text/plain") else Response.text("hello");
+        r.status = row.status;
+        r.headers = &set;
+        var buf: [512]u8 = undefined;
+        try testing.expectEqualStrings(row.want, planned(&buf, r, plan(r, row.method, 1, true), ""));
+    }
 }

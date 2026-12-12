@@ -38,7 +38,7 @@ pub fn compress(comptime Ctx: type, comptime config: Compress) middleware.Chain(
             // this request gets it compressed (a cache must not reuse either
             // form for the other).
             r = try mergeVary(ctx.arena, r, "accept-encoding");
-            if (!acceptsGzip(ctx.req.header("accept-encoding"))) return r;
+            if (!acceptsGzip(try ctx.req.headerCombined(ctx.arena, "accept-encoding"))) return r;
 
             const gz = gzip(ctx.arena, r.body, comptime config.options()) catch return r;
             if (gz.len >= r.body.len) return r; // no gain
@@ -203,6 +203,19 @@ test "compress: no gzip in accept-encoding untouched" {
     const req = fakeReq(&.{.{ .name = "Accept-Encoding", .value = "br, deflate" }});
     const r = try runCompress(arena.allocator(), .{}, &req, Response.text(body));
     try testing.expectEqual(@as(?[]const u8, null), hdr(r, "content-encoding"));
+}
+
+test "compress: gzip on a second Accept-Encoding line is honoured" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = repeat("x", 2000);
+    const yes = fakeReq(&.{ .{ .name = "Accept-Encoding", .value = "br" }, .{ .name = "accept-encoding", .value = "gzip" } });
+    const r = try runCompress(a, .{}, &yes, Response.text(body));
+    try testing.expectEqualStrings("gzip", hdr(r, "content-encoding").?);
+    const no = fakeReq(&.{ .{ .name = "Accept-Encoding", .value = "br" }, .{ .name = "accept-encoding", .value = "gzip;q=0" } });
+    const r2 = try runCompress(a, .{}, &no, Response.text(body));
+    try testing.expectEqual(@as(?[]const u8, null), hdr(r2, "content-encoding"));
 }
 
 test "compress: gzip;q=0 disables" {

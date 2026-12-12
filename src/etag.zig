@@ -71,7 +71,7 @@ pub fn etag(comptime Ctx: type, comptime config: Etag) middleware.Chain(Ctx).Mid
                 r = try r.withHeader(ctx.arena, "etag", t);
                 break :blk t;
             };
-            if (ctx.req.header("if-none-match")) |inm| {
+            if (try ctx.req.headerCombined(ctx.arena, "if-none-match")) |inm| {
                 if (matches(inm, tag)) {
                     var nm = Response.fromStatus(.not_modified);
                     nm.keep_alive = r.keep_alive;
@@ -197,6 +197,19 @@ test "etag: INM match → 304 + same etag + empty body" {
     try testing.expectEqual(@as(u16, 304), @backingInt(r2.status));
     try testing.expectEqualStrings("", r2.body);
     try testing.expectEqualStrings(tag, hdr(r2, "etag").?);
+}
+
+test "etag: a match on a second If-None-Match line → 304" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tag = try formatTag(a, false, "hello");
+    const req = fakeReq(.GET, &.{ .{ .name = "If-None-Match", .value = "\"0\"" }, .{ .name = "if-none-match", .value = tag } });
+    const r = try runEtag(a, .{}, &req, Response.text("hello"));
+    try testing.expectEqual(@as(u16, 304), @backingInt(r.status));
+    const miss = fakeReq(.GET, &.{ .{ .name = "If-None-Match", .value = "\"0\"" }, .{ .name = "if-none-match", .value = "\"1\"" } });
+    const r2 = try runEtag(a, .{}, &miss, Response.text("hello"));
+    try testing.expectEqual(@as(u16, 200), @backingInt(r2.status));
 }
 
 test "etag: INM mismatch → 200" {

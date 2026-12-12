@@ -5709,13 +5709,13 @@ const sem_rows = [_]SemRow{
                 semDateOk(head) and std.mem.eql(u8, got[head.len..], "line0\nline1\nline2\n");
         }
     }.f },
-    // R2: a 405's Allow lists HEAD whenever it lists GET.
+    // R2: a 405's Allow lists HEAD whenever it lists GET, and always OPTIONS.
     .{ .name = "405_allow_head", .run = struct {
         fn f(port: u16) bool {
             var buf: [4096]u8 = undefined;
             const got = semExchange(port, "DELETE /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &buf);
             const head = semHead(got);
-            return std.mem.startsWith(u8, got, "HTTP/1.1 405 ") and semHas(head, "\r\nallow: GET, HEAD\r\n") and semDateOk(head);
+            return std.mem.startsWith(u8, got, "HTTP/1.1 405 ") and semHas(head, "\r\nallow: GET, HEAD, OPTIONS\r\n") and semDateOk(head);
         }
     }.f },
     // R3: one date on buffered, routed-error and terminal responses.
