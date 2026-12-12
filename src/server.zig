@@ -5330,3 +5330,417 @@ test "timeout: trickled head gets 408 at read_timeout_ms from its first byte (th
     try testing.expect(std.mem.indexOf(u8, got[0..n], "connection: close\r\n") != null);
     try testing.expect(ms < 1500);
 }
+
+// ---------------------------------------------------------------------------
+// Roadmap 3b: HTTP/1.1 response semantics, end to end on both backends.
+// Each row runs on its own connection; failures are printed and counted, and
+// the server is shut down before asserting so a failure cannot hang the
+// suite. Ports 18430 (threaded) and 18431 (evented).
+// ---------------------------------------------------------------------------
+
+fn semNoContent() Response {
+    // The body must never reach the wire on a 204 (R1 rule 1).
+    return .{ .status = .no_content, .body = "ignored" };
+}
+fn semNotModified() Response {
+    return .{ .status = .not_modified, .headers = &.{
+        .{ .name = "etag", .value = "\"v1\"" },
+        .{ .name = "vary", .value = "accept-encoding" },
+    } };
+}
+fn semOwnDate() Response {
+    return .{ .body = "d", .headers = &.{.{ .name = "Date", .value = "Mon, 01 Jan 2024 00:00:00 GMT" }} };
+}
+
+const sem_opts: Options = .{ .read_buffer_size = 4096, .max_body_size = 1024 };
+
+/// Observer records for the R10 assertions (written by the server's threads,
+/// read only after shutdown).
+const SemObs = struct {
+    const Rec = struct { method: request.Method, path: [32]u8, path_len: usize, status: u16, bytes: usize };
+    recs: [64]Rec = undefined,
+    n: std.atomic.Value(usize) = .init(0),
+
+    fn func(ctx: *anyopaque, rec: observe_mod.AccessRecord) void {
+        const o: *SemObs = @ptrCast(@alignCast(ctx));
+        const i = o.n.fetchAdd(1, .monotonic);
+        if (i >= o.recs.len) return;
+        const len = @min(rec.path.len, 32);
+        o.recs[i] = .{ .method = rec.method, .path = undefined, .path_len = len, .status = rec.status, .bytes = rec.bytes };
+        @memcpy(o.recs[i].path[0..len], rec.path[0..len]);
+    }
+
+    fn find(o: *const SemObs, method: request.Method, path: []const u8) ?Rec {
+        const n = @min(o.n.load(.acquire), o.recs.len);
+        for (o.recs[0..n]) |r| {
+            if (r.method == method and std.mem.eql(u8, r.path[0..r.path_len], path)) return r;
+        }
+        return null;
+    }
+};
+
+fn semRoutes(app: *TestApp, obs: *SemObs) !void {
+    try app.get("/ping", pingHandler);
+    try app.post("/echo", echoBody);
+    try app.get("/nocontent", semNoContent);
+    try app.get("/etag", semNotModified);
+    try app.get("/pull", twoChunksPullHandler);
+    try app.get("/push", streamHandler);
+    try app.get("/date", semOwnDate);
+    try app.observe(.{ .context = obs, .func = SemObs.func });
+}
+
+/// The head of the first response in `got` (through the blank line), or all
+/// of `got` when it has none.
+fn semHead(got: []const u8) []const u8 {
+    const he = std.mem.indexOf(u8, got, "\r\n\r\n") orelse return got;
+    return got[0 .. he + 4];
+}
+
+/// How many header lines in `head` are named `name` (case-insensitive).
+fn semCount(head: []const u8, name: []const u8) usize {
+    var n: usize = 0;
+    var it = std.mem.splitSequence(u8, head, "\r\n");
+    _ = it.next(); // status line
+    while (it.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (std.ascii.eqlIgnoreCase(line[0..colon], name)) n += 1;
+    }
+    return n;
+}
+
+fn semHas(head: []const u8, line: []const u8) bool {
+    return std.mem.indexOf(u8, head, line) != null;
+}
+
+/// R3: `^date: (Mon|...|Sun), \d{2} (Jan|...|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT\r$`.
+fn semImfDate(v: []const u8) bool {
+    if (v.len != 29) return false;
+    const days = [_][]const u8{ "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" };
+    const months = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    var day_ok = false;
+    for (days) |d| day_ok = day_ok or std.mem.eql(u8, v[0..3], d);
+    var mon_ok = false;
+    for (months) |m| mon_ok = mon_ok or std.mem.eql(u8, v[8..11], m);
+    const digits = [_]usize{ 5, 6, 12, 13, 14, 15, 17, 18, 20, 21, 23, 24 };
+    for (digits) |i| if (!std.ascii.isDigit(v[i])) return false;
+    return day_ok and mon_ok and std.mem.eql(u8, v[3..5], ", ") and v[7] == ' ' and v[11] == ' ' and
+        v[16] == ' ' and v[19] == ':' and v[22] == ':' and std.mem.eql(u8, v[25..29], " GMT");
+}
+
+/// Exactly one `date: <IMF-fixdate>` line in `head`.
+fn semDateOk(head: []const u8) bool {
+    if (semCount(head, "date") != 1) return false;
+    const at = std.mem.indexOf(u8, head, "\r\ndate: ") orelse return false;
+    const v = head[at + "\r\ndate: ".len ..];
+    const end = std.mem.indexOf(u8, v, "\r\n") orelse return false;
+    return semImfDate(v[0..end]);
+}
+
+/// The last exchange's bytes, for failure diagnostics (test thread only).
+var sem_last: [800]u8 = undefined;
+var sem_last_len: usize = 0;
+
+fn semRemember(got: []const u8) void {
+    sem_last_len = @min(got.len, sem_last.len);
+    @memcpy(sem_last[0..sem_last_len], got[0..sem_last_len]);
+}
+
+/// Connect, send `raw`, read to EOF.
+fn semExchange(port: u16, raw: []const u8, buf: []u8) []u8 {
+    sem_last_len = 0;
+    const fd = sevSocket() catch return buf[0..0];
+    defer sevCloseFd(fd);
+    if (!sevConnect(fd, port)) return buf[0..0];
+    sevWrite(fd, raw) catch {};
+    const got = sevRecvAll(fd, buf);
+    semRemember(got);
+    return got;
+}
+
+fn semRecvTimeoutMs(fd: i32, ms: u32) void {
+    const tv = std.posix.timeval{ .sec = @intCast(ms / 1000), .usec = @intCast((ms % 1000) * 1000) };
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+}
+
+/// Read until `want` bytes, EOF, an error or the socket's receive timeout.
+fn semRecvAtLeast(fd: i32, buf: []u8, want: usize) []u8 {
+    var total: usize = 0;
+    while (total < want and total < buf.len) {
+        const n: isize = if (builtin.os.tag == .linux)
+            @bitCast(std.os.linux.read(@intCast(fd), buf[total..].ptr, buf.len - total))
+        else
+            std.c.read(fd, buf[total..].ptr, buf.len - total);
+        if (n <= 0) break;
+        total += @intCast(n);
+    }
+    return buf[0..total];
+}
+
+const SemRow = struct {
+    name: []const u8,
+    run: *const fn (port: u16) bool,
+};
+
+const sem_rows = [_]SemRow{
+    // R1 rule 1: 204 carries no content-length/content-type and no body.
+    .{ .name = "204_no_body", .run = struct {
+        fn f(port: u16) bool {
+            var buf: [4096]u8 = undefined;
+            const got = semExchange(port, "GET /nocontent HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &buf);
+            const head = semHead(got);
+            return std.mem.startsWith(u8, got, "HTTP/1.1 204 ") and semCount(head, "content-length") == 0 and
+                semCount(head, "content-type") == 0 and semCount(head, "transfer-encoding") == 0 and
+                semDateOk(head) and got.len == head.len;
+        }
+    }.f },
+    // R1 rule 1: 304 keeps etag/vary, drops content-length/content-type.
+    .{ .name = "304_etag", .run = struct {
+        fn f(port: u16) bool {
+            var buf: [4096]u8 = undefined;
+            const got = semExchange(port, "GET /etag HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &buf);
+            const head = semHead(got);
+            return std.mem.startsWith(u8, got, "HTTP/1.1 304 ") and semHas(head, "\r\netag: \"v1\"\r\n") and
+                semHas(head, "\r\nvary: accept-encoding\r\n") and semCount(head, "content-length") == 0 and
+                semCount(head, "content-type") == 0 and semCount(head, "transfer-encoding") == 0 and
+                semDateOk(head) and got.len == head.len;
+        }
+    }.f },
+    // R1 rule 2 + R2: HEAD runs the GET route, keeps content-length, sends no
+    // body, and the connection serves a second request.
+    .{ .name = "head_buffered_then_get", .run = struct {
+        fn f(port: u16) bool {
+            var buf: [4096]u8 = undefined;
+            const got = semExchange(port, "HEAD /ping HTTP/1.1\r\nHost: x\r\n\r\nGET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &buf);
+            const head = semHead(got);
+            const rest = got[head.len..];
+            return std.mem.startsWith(u8, got, "HTTP/1.1 200 ") and semHas(head, "\r\ncontent-length: 4\r\n") and
+                semCount(head, "content-type") == 1 and semHas(head, "\r\nconnection: keep-alive\r\n") and
+                semDateOk(head) and std.mem.startsWith(u8, rest, "HTTP/1.1 200 ") and
+                std.mem.endsWith(u8, rest, "\r\n\r\npong") and std.mem.count(u8, got, "HTTP/1.1 ") == 2;
+        }
+    }.f },
+    // R1 rule 2: HEAD on a pull stream: no length, no chunking, no body; the
+    // producer does not run and the connection stays usable.
+    .{ .name = "head_pull_then_get", .run = struct {
+        fn f(port: u16) bool {
+            var buf: [4096]u8 = undefined;
+            const got = semExchange(port, "HEAD /pull HTTP/1.1\r\nHost: x\r\n\r\nGET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &buf);
+            const head = semHead(got);
+            const rest = got[head.len..];
+            return std.mem.startsWith(u8, got, "HTTP/1.1 200 ") and semCount(head, "content-length") == 0 and
+                semCount(head, "transfer-encoding") == 0 and semCount(head, "content-type") == 1 and
+                semHas(head, "\r\nconnection: keep-alive\r\n") and semDateOk(head) and
+                std.mem.startsWith(u8, rest, "HTTP/1.1 200 ") and std.mem.endsWith(u8, rest, "\r\n\r\npong") and
+                std.mem.count(u8, got, "HTTP/1.1 ") == 2;
+        }
+    }.f },
+    // R1 rule 2 on a push stream (the evented push path must honour it too).
+    .{ .name = "head_push_then_get", .run = struct {
+        fn f(port: u16) bool {
+            var buf: [4096]u8 = undefined;
+            const got = semExchange(port, "HEAD /push HTTP/1.1\r\nHost: x\r\n\r\nGET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &buf);
+            const head = semHead(got);
+            const rest = got[head.len..];
+            return std.mem.startsWith(u8, got, "HTTP/1.1 200 ") and semCount(head, "content-length") == 0 and
+                semCount(head, "transfer-encoding") == 0 and semHas(head, "\r\nconnection: keep-alive\r\n") and
+                semDateOk(head) and std.mem.startsWith(u8, rest, "HTTP/1.1 200 ") and
+                std.mem.endsWith(u8, rest, "\r\n\r\npong") and std.mem.count(u8, got, "HTTP/1.1 ") == 2;
+        }
+    }.f },
+    // R1 rule 4: an HTTP/1.0 keep-alive stream is close-delimited, never chunked.
+    .{ .name = "http10_keepalive_pull_stream", .run = struct {
+        fn f(port: u16) bool {
+            var buf: [4096]u8 = undefined;
+            const got = semExchange(port, "GET /pull HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", &buf);
+            const head = semHead(got);
+            return std.mem.startsWith(u8, got, "HTTP/1.1 200 ") and semCount(head, "transfer-encoding") == 0 and
+                semCount(head, "content-length") == 0 and semHas(head, "\r\nconnection: close\r\n") and
+                semDateOk(head) and std.mem.eql(u8, got[head.len..], "onetwo");
+        }
+    }.f },
+    .{ .name = "http10_keepalive_push_stream", .run = struct {
+        fn f(port: u16) bool {
+            var buf: [4096]u8 = undefined;
+            const got = semExchange(port, "GET /push HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", &buf);
+            const head = semHead(got);
+            return std.mem.startsWith(u8, got, "HTTP/1.1 200 ") and semCount(head, "transfer-encoding") == 0 and
+                semCount(head, "content-length") == 0 and semHas(head, "\r\nconnection: close\r\n") and
+                semDateOk(head) and std.mem.eql(u8, got[head.len..], "line0\nline1\nline2\n");
+        }
+    }.f },
+    // R2: a 405's Allow lists HEAD whenever it lists GET.
+    .{ .name = "405_allow_head", .run = struct {
+        fn f(port: u16) bool {
+            var buf: [4096]u8 = undefined;
+            const got = semExchange(port, "DELETE /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &buf);
+            const head = semHead(got);
+            return std.mem.startsWith(u8, got, "HTTP/1.1 405 ") and semHas(head, "\r\nallow: GET, HEAD\r\n") and semDateOk(head);
+        }
+    }.f },
+    // R3: one date on buffered, routed-error and terminal responses.
+    .{ .name = "date_200", .run = struct {
+        fn f(port: u16) bool {
+            var buf: [4096]u8 = undefined;
+            const got = semExchange(port, "GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &buf);
+            return std.mem.startsWith(u8, got, "HTTP/1.1 200 ") and semDateOk(semHead(got)) and std.mem.endsWith(u8, got, "pong");
+        }
+    }.f },
+    .{ .name = "date_404", .run = struct {
+        fn f(port: u16) bool {
+            var buf: [4096]u8 = undefined;
+            const got = semExchange(port, "GET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &buf);
+            return std.mem.startsWith(u8, got, "HTTP/1.1 404 ") and semDateOk(semHead(got));
+        }
+    }.f },
+    .{ .name = "date_terminal_400", .run = struct {
+        fn f(port: u16) bool {
+            var buf: [4096]u8 = undefined;
+            const got = semExchange(port, "GET /ping HTTP/1.1\r\n\r\n", &buf);
+            return std.mem.startsWith(u8, got, "HTTP/1.1 400 ") and semDateOk(semHead(got));
+        }
+    }.f },
+    .{ .name = "date_streamed", .run = struct {
+        fn f(port: u16) bool {
+            var buf: [4096]u8 = undefined;
+            const got = semExchange(port, "GET /pull HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &buf);
+            return std.mem.startsWith(u8, got, "HTTP/1.1 200 ") and semDateOk(semHead(got));
+        }
+    }.f },
+    // R3: a handler-set Date is the only one sent.
+    .{ .name = "date_handler_set_once", .run = struct {
+        fn f(port: u16) bool {
+            var buf: [4096]u8 = undefined;
+            const got = semExchange(port, "GET /date HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &buf);
+            const head = semHead(got);
+            return std.mem.startsWith(u8, got, "HTTP/1.1 200 ") and semCount(head, "date") == 1 and
+                semHas(head, "\r\nDate: Mon, 01 Jan 2024 00:00:00 GMT\r\n");
+        }
+    }.f },
+    // R5: the client waits for the 100 before sending the body.
+    .{ .name = "expect_100_continue", .run = struct {
+        fn f(port: u16) bool {
+            const fd = sevSocket() catch return false;
+            defer sevCloseFd(fd);
+            if (!sevConnect(fd, port)) return false;
+            semRecvTimeoutMs(fd, 1000);
+            sevWrite(fd, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n") catch return false;
+            const interim = "HTTP/1.1 100 Continue\r\n\r\n";
+            var buf: [4096]u8 = undefined;
+            const first = semRecvAtLeast(fd, &buf, interim.len);
+            const n1 = first.len;
+            sevWrite(fd, "hello") catch {};
+            const rest = sevRecvAll(fd, buf[n1..]);
+            const got = buf[0 .. n1 + rest.len];
+            semRemember(got);
+            const ok = std.mem.eql(u8, first, interim) and std.mem.startsWith(u8, rest, "HTTP/1.1 200 ") and
+                std.mem.endsWith(u8, rest, "hello") and std.mem.count(u8, got, "100 Continue") == 1 and
+                semDateOk(semHead(rest));
+            if (!ok) std.debug.print("  expect_100: first={f}\n", .{std.ascii.hexEscape(first, .lower)});
+            return ok;
+        }
+    }.f },
+    // R5: an oversized Content-Length gets 413 with no 100 first.
+    .{ .name = "expect_oversized_413", .run = struct {
+        fn f(port: u16) bool {
+            var buf: [4096]u8 = undefined;
+            const got = semExchange(port, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\nExpect: 100-continue\r\n\r\n", &buf);
+            return std.mem.startsWith(u8, got, "HTTP/1.1 413 ") and std.mem.indexOf(u8, got, "100 Continue") == null and
+                semHas(semHead(got), "\r\nconnection: close\r\n") and std.mem.count(u8, got, "HTTP/1.1 ") == 1;
+        }
+    }.f },
+    // R4/R5: any other expectation gets 417 + close, without running the handler.
+    .{ .name = "expect_foo_417", .run = struct {
+        fn f(port: u16) bool {
+            var buf: [4096]u8 = undefined;
+            const got = semExchange(port, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: foo\r\n\r\nhello", &buf);
+            const head = semHead(got);
+            return std.mem.startsWith(u8, got, "HTTP/1.1 417 ") and semHas(head, "\r\nconnection: close\r\n") and
+                semDateOk(head) and std.mem.count(u8, got, "HTTP/1.1 ") == 1 and std.mem.indexOf(u8, got, "hello") == null;
+        }
+    }.f },
+};
+
+fn runSemRows(port: u16, backend: []const u8) usize {
+    var failures: usize = 0;
+    for (sem_rows) |row| {
+        sem_last_len = 0;
+        if (!row.run(port)) {
+            failures += 1;
+            std.debug.print("http-semantics e2e [{s}] {s}: got {f}\n", .{ backend, row.name, std.ascii.hexEscape(sem_last[0..sem_last_len], .lower) });
+        }
+    }
+    return failures;
+}
+
+/// R10: observers see the status written and 0 bytes when no body was written.
+fn semObsFailures(obs: *const SemObs, backend: []const u8) usize {
+    var failures: usize = 0;
+    const head = obs.find(.HEAD, "/ping");
+    if (head == null or head.?.status != 200 or head.?.bytes != 0) {
+        failures += 1;
+        std.debug.print("http-semantics e2e [{s}] observer HEAD /ping: status {d}, bytes {d}\n", .{ backend, if (head) |h| h.status else 0, if (head) |h| h.bytes else 0 });
+    }
+    const nc = obs.find(.GET, "/nocontent");
+    if (nc == null or nc.?.status != 204 or nc.?.bytes != 0) {
+        failures += 1;
+        std.debug.print("http-semantics e2e [{s}] observer GET /nocontent: status {d}, bytes {d}\n", .{ backend, if (nc) |h| h.status else 0, if (nc) |h| h.bytes else 0 });
+    }
+    return failures;
+}
+
+test "http semantics: e2e table (threaded)" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, sem_opts);
+    defer app.deinit();
+    var obs = SemObs{};
+    try semRoutes(&app, &obs);
+
+    const port: u16 = 18430;
+    var loop_fut = startTestApp(io, &app, port);
+    const failures = runSemRows(port, "threaded");
+    app.requestShutdown(io);
+    loop_fut.await(io);
+    const obs_failures = semObsFailures(&obs, "threaded");
+    try testing.expectEqual(@as(usize, 0), failures);
+    try testing.expectEqual(@as(usize, 0), obs_failures);
+}
+
+test "http semantics: e2e table (evented)" {
+    if (!evented_supported) return error.SkipZigTest;
+
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, sem_opts);
+    defer app.deinit();
+    var obs = SemObs{};
+    try semRoutes(&app, &obs);
+
+    const port: u16 = 18431;
+    const ServeCtx = struct { app: *TestApp, io: Io, port: u16, err: ?anyerror = null };
+    var srv_threaded = Io.Threaded.init(testing.allocator, .{});
+    defer srv_threaded.deinit();
+    var serve_ctx = ServeCtx{ .app = &app, .io = srv_threaded.io(), .port = port };
+    const srv_thread = try std.Thread.spawn(.{}, struct {
+        fn run(ctx: *ServeCtx) void {
+            ctx.app.serveEvented(ctx.io, .{ .ip4 = .loopback(ctx.port) }, .{ .workers = 2 }) catch |e| {
+                ctx.err = e;
+            };
+        }
+    }.run, .{&serve_ctx});
+    sevWaitListening(port, 50);
+
+    const failures = runSemRows(port, "evented");
+
+    var shutdown_threaded = Io.Threaded.init(testing.allocator, .{});
+    defer shutdown_threaded.deinit();
+    app.requestShutdown(shutdown_threaded.io());
+    srv_thread.join();
+    const obs_failures = semObsFailures(&obs, "evented");
+    try testing.expect(serve_ctx.err == null);
+    try testing.expectEqual(@as(usize, 0), failures);
+    try testing.expectEqual(@as(usize, 0), obs_failures);
+}
