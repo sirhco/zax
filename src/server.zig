@@ -724,6 +724,9 @@ pub fn App(comptime AppState: type) type {
             const read_to = msTimeout(self.opts.read_timeout_ms);
             const idle_to = msTimeout(self.opts.idle_timeout_ms);
 
+            // R3: one formatted Date per second per connection.
+            var date_cache: response.DateCache = .{};
+
             var served: usize = 0;
             while (true) {
                 _ = arena.reset(.retain_capacity);
@@ -737,14 +740,14 @@ pub fn App(comptime AppState: type) type {
                 var req_deadline: ?Io.Timeout = null;
                 var hs: [request.max_headers]Header = undefined;
                 var parsed = readHead(&cr, &hs, &req_deadline, read_to, idle_to) catch |e| {
-                    terminalResponse(io, w, e);
+                    terminalResponse(io, w, e, dateNow(io, &date_cache));
                     break;
                 };
 
                 const t_head: i96 = if (comptime build_options.trace_latency) nowNs(io) else 0;
 
-                readBody(&cr, &parsed, self.opts.max_body_size, req_deadline.?) catch |e| {
-                    terminalResponse(io, w, e);
+                readBody(&cr, w, &parsed, self.opts.max_body_size, req_deadline.?) catch |e| {
+                    terminalResponse(io, w, e, dateNow(io, &date_cache));
                     break;
                 };
                 const consumed = parsed.head_len + parsed.body_consumed;
@@ -840,10 +843,12 @@ pub fn App(comptime AppState: type) type {
                 // and before observers; the 500 has no streamer and closes.
                 if (!resp.headersValid()) resp = Response.invalidHeaders();
                 persistent = persistent and !resp.close_connection;
-                const streamed = resp.streamer != null or resp.pull_streamer != null;
-                const chunked = streamed and persistent;
-                resp.keep_alive = persistent and !streamed; // unchanged for buffered; streamed head driven by writeHead(chunked)
-                if (!writeResponse(w, resp, chunked, io, self.opts.stream_repoll_ms, self.opts.stream_idle_timeout_ms)) break;
+                // R1: the single framing decision; it also settles persistence
+                // (a close-delimited stream ends the connection).
+                const p = response.plan(resp, parsed.request.method, parsed.request.version_minor, persistent);
+                persistent = p.keep_alive;
+                resp.keep_alive = p.keep_alive;
+                if (!writeResponse(w, resp, p, dateNow(io, &date_cache), io, self.opts.stream_repoll_ms, self.opts.stream_idle_timeout_ms)) break;
 
                 if (comptime build_options.trace_latency) {
                     const t_write = nowNs(io);
@@ -861,12 +866,12 @@ pub fn App(comptime AppState: type) type {
                         .path = parsed.request.path,
                         .status = resp.status.code(),
                         .duration_ns = dur,
-                        .bytes = resp.body.len,
+                        // R10: 0 when no body bytes were written (1xx/204/304, HEAD).
+                        .bytes = if (response.writesBody(resp.status, parsed.request.method)) resp.body.len else 0,
                         .request_id = rid,
                     };
                     for (self.observers.items) |obs| obs.func(obs.context, rec);
                 }
-                if (streamed and !chunked) break; // close only after a connection-close stream
 
                 cr.consume(consumed);
                 served += 1;
@@ -953,11 +958,21 @@ pub fn App(comptime AppState: type) type {
     };
 }
 
-/// Write and flush a response; returns false on a write error (caller closes).
-fn writeResponse(w: *Io.Writer, resp: Response, chunked: bool, io: Io, repoll_ms: u32, idle_ms: u32) bool {
+/// Write and flush a response as `p` (from `response.plan`) dictates: the head
+/// via `writeHeadPlanned` (with `date`), then the buffered body when
+/// `p.write_body`, or the producer's output (chunk-framed when `p.mode ==
+/// .chunked`) when `p.run_producer`. Returns false on a write error (caller
+/// closes).
+fn writeResponse(w: *Io.Writer, resp: Response, p: response.Plan, date: []const u8, io: Io, repoll_ms: u32, idle_ms: u32) bool {
+    resp.writeHeadPlanned(w, p, date) catch return false;
+    const chunked = p.mode == .chunked;
+    if (!p.run_producer) {
+        if (p.write_body) w.writeAll(resp.body) catch return false;
+        w.flush() catch return false;
+        return true;
+    }
     // Pull-streamed response: loop next(buf) writing chunks to the blocking writer.
     if (resp.pull_streamer) |ps| {
-        resp.writeHead(w, chunked) catch return false;
         var chunk_buf: [4096]u8 = undefined;
         var last_produce: i96 = nowNs(io); // idle window starts at stream start
         while (true) {
@@ -990,7 +1005,6 @@ fn writeResponse(w: *Io.Writer, resp: Response, chunked: bool, io: Io, repoll_ms
     }
     // Push-streamed response: func writes directly to the connection writer.
     if (resp.streamer) |s| {
-        resp.writeHead(w, chunked) catch return false;
         if (chunked) {
             var cw_buf: [4096]u8 = undefined;
             var cw = chunked_mod.ChunkedWriter.init(w, &cw_buf);
@@ -999,12 +1013,15 @@ fn writeResponse(w: *Io.Writer, resp: Response, chunked: bool, io: Io, repoll_ms
         } else {
             s.func(s.context, w) catch return false;
         }
-        w.flush() catch return false;
-        return true;
     }
-    resp.write(w) catch return false;
     w.flush() catch return false;
     return true;
+}
+
+/// R3: the current IMF-fixdate from the realtime clock, formatted at most
+/// once per second into `dc`.
+fn dateNow(io: Io, dc: *response.DateCache) []const u8 {
+    return dc.get(Io.Timestamp.now(io, .real).toSeconds());
 }
 
 /// Whether `s` is a safe request-id to echo verbatim: non-empty, ≤128 chars, and
@@ -1134,6 +1151,7 @@ const RequestError = parser.ParseError || error{
     BodyTooLarge, // -> 413
     Timeout, // -> 408
     MalformedBody, // -> 400 (chunked body framing)
+    ExpectationFailed, // -> 417 (R4: an Expect other than 100-continue)
     Closed, // -> close, no response
 };
 
@@ -1163,16 +1181,25 @@ fn readHead(cr: *ConnReader, hs: *[request.max_headers]Header, deadline: *?Io.Ti
 
 /// Read and attach the request body, framed only by `parsed.framing` (the
 /// parser's single decision). Sets `parsed.body_consumed` so the stream can
-/// advance past the encoded bytes (head_len + body_consumed).
-fn readBody(cr: *ConnReader, parsed: *parser.Parsed, max_body: usize, deadline: Io.Timeout) RequestError!void {
+/// advance past the encoded bytes (head_len + body_consumed). After the size
+/// check, `Expect` is honoured (R4/R5): `100 Continue` is written to `w`
+/// once before waiting for body bytes; any other expectation fails with
+/// `ExpectationFailed` (417) without reading the body.
+fn readBody(cr: *ConnReader, w: *Io.Writer, parsed: *parser.Parsed, max_body: usize, deadline: Io.Timeout) RequestError!void {
     const clen = switch (parsed.framing) {
-        .none => return, // no CL, no TE: empty body
+        .none => {
+            // No body: only a non-100-continue expectation matters (417).
+            if (request.expectAction(&parsed.request, .none, true) == .reject_417) return error.ExpectationFailed;
+            return;
+        },
         .length => |n| n,
-        .chunked => return readChunkedBody(cr, parsed, max_body, deadline),
+        .chunked => return readChunkedBody(cr, w, parsed, max_body, deadline),
     };
     const buf_bound = cr.buf.len - parsed.head_len;
     const limit = if (max_body == 0) buf_bound else @min(max_body, buf_bound);
     if (clen > limit) return error.BodyTooLarge;
+    const complete = cr.buffered().len >= parsed.head_len + clen;
+    try honourExpect(w, request.expectAction(&parsed.request, parsed.framing, complete));
     while (cr.buffered().len < parsed.head_len + clen) {
         cr.fill(deadline) catch |e| switch (e) {
             error.Timeout => return error.Timeout,
@@ -1184,13 +1211,36 @@ fn readBody(cr: *ConnReader, parsed: *parser.Parsed, max_body: usize, deadline: 
     parsed.body_consumed = clen;
 }
 
+/// R5: act on an `ExpectAction` before any body byte is awaited.
+fn honourExpect(w: *Io.Writer, action: request.ExpectAction) RequestError!void {
+    switch (action) {
+        .none => {},
+        .send_continue => {
+            w.writeAll("HTTP/1.1 100 Continue\r\n\r\n") catch return error.Closed;
+            w.flush() catch return error.Closed;
+        },
+        .reject_417 => return error.ExpectationFailed,
+    }
+}
+
 /// Chunked body: decode in place as bytes arrive (`decodeInPlace` is
-/// repeat-safe on a growing buffer).
-fn readChunkedBody(cr: *ConnReader, parsed: *parser.Parsed, max_body: usize, deadline: Io.Timeout) RequestError!void {
+/// repeat-safe on a growing buffer). The first decode attempt tells
+/// `expectAction` whether the body is already complete.
+fn readChunkedBody(cr: *ConnReader, w: *Io.Writer, parsed: *parser.Parsed, max_body: usize, deadline: Io.Timeout) RequestError!void {
+    var first = true;
     while (true) {
         const enc = cr.buffered()[parsed.head_len..];
         // max_body bounds the decoded length (0 = unbounded).
-        switch (chunked_mod.decodeInPlace(@constCast(enc), max_body)) {
+        const res = chunked_mod.decodeInPlace(@constCast(enc), max_body);
+        switch (res) {
+            .malformed => return error.MalformedBody,
+            .too_large => return error.BodyTooLarge,
+            .done, .incomplete => if (first) {
+                first = false;
+                try honourExpect(w, request.expectAction(&parsed.request, parsed.framing, res == .done));
+            },
+        }
+        switch (res) {
             .done => |d| {
                 parsed.request.body = cr.buffered()[parsed.head_len .. parsed.head_len + d.body_len];
                 parsed.body_consumed = d.consumed;
@@ -1201,23 +1251,24 @@ fn readChunkedBody(cr: *ConnReader, parsed: *parser.Parsed, max_body: usize, dea
                 error.BufferFull => return error.BodyTooLarge,
                 error.Closed => return error.Closed,
             },
-            .malformed => return error.MalformedBody,
-            .too_large => return error.BodyTooLarge,
+            .malformed, .too_large => unreachable,
         }
     }
 }
 
 /// Send the terminal response for a RequestError (or nothing for Closed).
 /// Always `connection: close`; the caller then closes the connection.
-fn terminalResponse(io: Io, w: *Io.Writer, e: RequestError) void {
+fn terminalResponse(io: Io, w: *Io.Writer, e: RequestError, date: []const u8) void {
     const status: response.Status = switch (e) {
         error.Closed => return,
         error.BodyTooLarge => .payload_too_large,
         error.Timeout => .request_timeout,
         error.MalformedBody => .bad_request,
+        error.ExpectationFailed => .expectation_failed,
         inline else => |pe| parser.statusFor(pe),
     };
-    _ = writeResponse(w, Response.fromStatus(status), false, io, 0, 0);
+    const resp = Response.fromStatus(status);
+    _ = writeResponse(w, resp, response.plan(resp, .GET, 1, false), date, io, 0, 0);
 }
 
 // ----------------------------------------------------------------------------
