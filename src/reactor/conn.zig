@@ -76,14 +76,14 @@ pub const StepResult = enum {
 // Error types
 // ---------------------------------------------------------------------------
 
-/// Errors that can arise while reading/parsing a request.
-pub const RequestError = error{
-    /// More than `request.max_headers` header fields present.
-    HeaderFieldsTooLarge,
-    /// Body exceeds `max_body_size` or the read buffer.
+/// Errors that can arise while reading/parsing a request. A head that fails
+/// to parse keeps its `parser.ParseError`, so `parser.statusFor` alone picks
+/// the status (400/414/431/501/505), identically on both backends.
+pub const RequestError = parser.ParseError || error{
+    /// Body exceeds `max_body_size` or the read buffer. → 413
     BodyTooLarge,
-    /// Request line or headers are syntactically invalid.
-    Malformed,
+    /// Chunked body framing is malformed. → 400
+    MalformedBody,
 };
 
 // ---------------------------------------------------------------------------
@@ -151,6 +151,10 @@ pub const Conn = struct {
     /// Scratch storage for parsed headers; slices inside `Parsed.request.headers`
     /// point here — no heap allocation for the header array.
     header_scratch: [request.max_headers]Header = undefined,
+    /// `parser.parseHeadFrom` cursor, relative to `r_start`: how far the
+    /// current head has been checked for bare CR/LF. Reset to 0 at every
+    /// request boundary.
+    head_scan: usize = 0,
 
     /// Arena for any per-request heap allocation (body copies, extractor results).
     arena: *std.heap.ArenaAllocator,
@@ -270,12 +274,11 @@ pub const Conn = struct {
         // ----------------------------------------------------------------
         // Phase 1: if head already buffered, skip straight to body phase.
         // ----------------------------------------------------------------
-        if (parser.parseHead(self.buffered(), &self.header_scratch)) |p| {
+        if (parser.parseHeadFrom(self.buffered(), &self.header_scratch, &self.head_scan)) |p| {
             return self.readBody(t, p);
         } else |err| switch (err) {
             error.Incomplete => {}, // fall through to read
-            error.TooManyHeaders => return .{ .failed = error.HeaderFieldsTooLarge },
-            else => return .{ .failed = error.Malformed },
+            else => |e| return .{ .failed = e },
         }
 
         // ----------------------------------------------------------------
@@ -283,8 +286,8 @@ pub const Conn = struct {
         // ----------------------------------------------------------------
         const space = self.read_buf[self.r_end..];
         if (space.len == 0) {
-            // Buffer full but head still incomplete → headers too large.
-            return .{ .failed = error.HeaderFieldsTooLarge };
+            // Buffer full but head still incomplete → 414 or 431 (R4).
+            return .{ .failed = parser.headOverflowError(self.buffered()) };
         }
         switch (t.read(space)) {
             .ok => |n| {
@@ -298,24 +301,23 @@ pub const Conn = struct {
         // ----------------------------------------------------------------
         // Phase 3: try to parse with freshly received bytes.
         // ----------------------------------------------------------------
-        if (parser.parseHead(self.buffered(), &self.header_scratch)) |p| {
+        if (parser.parseHeadFrom(self.buffered(), &self.header_scratch, &self.head_scan)) |p| {
             return self.readBody(t, p);
         } else |err| switch (err) {
             error.Incomplete => return .need_more,
-            error.TooManyHeaders => return .{ .failed = error.HeaderFieldsTooLarge },
-            else => return .{ .failed = error.Malformed },
+            else => |e| return .{ .failed = e },
         }
     }
 
     // ----------------------------------------------------------------
     // Phase 2: validate + read body (Content-Length or chunked).
     // ----------------------------------------------------------------
+    /// Framed only by `p.framing` (the parser's single decision).
     fn readBody(self: *Conn, t: Transport, p: parser.Parsed) ParseOutcome {
-        if (p.request.hasFramingConflict()) return .{ .failed = error.Malformed };
         const head_abs = self.r_start + p.head_len;
 
         // --- Chunked transfer-encoding path ---
-        if (p.request.isChunked()) {
+        if (p.framing == .chunked) {
             self.state = .reading_body;
             const max = self.max_body_size;
 
@@ -345,18 +347,21 @@ pub const Conn = struct {
                             .closed => return .closed,
                         }
                     },
-                    .malformed => return .{ .failed = error.Malformed },
+                    .malformed => return .{ .failed = error.MalformedBody },
                     .too_large => return .{ .failed = error.BodyTooLarge },
                 }
             }
         }
 
-        // --- No Content-Length → body is empty; done. ---
-        const clen = p.request.contentLength() orelse {
-            var result = p;
-            result.request.body = "";
-            result.body_consumed = 0;
-            return .{ .parsed = result };
+        // --- No Content-Length (framing .none) → body is empty; done. ---
+        const clen = switch (p.framing) {
+            .length => |n| n,
+            .none, .chunked => {
+                var result = p;
+                result.request.body = "";
+                result.body_consumed = 0;
+                return .{ .parsed = result };
+            },
         };
 
         // Compute effective body limit.
@@ -570,9 +575,9 @@ pub const Conn = struct {
                         .failed => |e| {
                             // Map parse error → HTTP status.
                             const status: response_mod.Status = switch (e) {
-                                error.Malformed => .bad_request, // 400
                                 error.BodyTooLarge => .payload_too_large, // 413
-                                error.HeaderFieldsTooLarge => .request_header_fields_too_large, // 431
+                                error.MalformedBody => .bad_request, // 400
+                                inline else => |pe| parser.statusFor(pe),
                             };
                             var err_resp = Response.fromStatus(status);
                             err_resp.keep_alive = false;
@@ -594,6 +599,7 @@ pub const Conn = struct {
                             // (decoded length) so chunked framing is consumed.
                             const consumed = p.head_len + p.body_consumed;
                             self.r_start += consumed;
+                            self.head_scan = 0; // request boundary
 
                             // Keep-alive decision (mirrors server.zig handleConn).
                             const persistent = self.keep_alive and
@@ -1077,7 +1083,7 @@ test "conn: malformed chunked body returns 400" {
         if (out != .need_more) break;
     }
     try testing.expect(out == .failed);
-    try testing.expectEqual(error.Malformed, out.failed);
+    try testing.expectEqual(error.MalformedBody, out.failed);
 }
 
 test "conn: body over max_body_size returns BodyTooLarge" {

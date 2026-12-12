@@ -1112,61 +1112,45 @@ const ConnReader = struct {
     }
 };
 
-const RequestError = error{
-    HeaderFieldsTooLarge, // -> 431
+/// Why a request ended before dispatch. A head that fails to parse keeps its
+/// `parser.ParseError`, so `parser.statusFor` alone picks the status
+/// (400/414/431/501/505), identically on both backends.
+const RequestError = parser.ParseError || error{
     BodyTooLarge, // -> 413
     Timeout, // -> 408
-    Malformed, // -> 400
-    MalformedBody, // -> 400
+    MalformedBody, // -> 400 (chunked body framing)
     Closed, // -> close, no response
 };
 
 /// Fill until a full head is parsed. The first receive (no bytes yet for this
 /// request) uses the idle deadline; subsequent receives use the read deadline.
 fn readHead(cr: *ConnReader, hs: *[request.max_headers]Header, read_to: Io.Timeout, idle_to: Io.Timeout) RequestError!parser.Parsed {
+    // Incremental line-ending scan cursor. readHead runs once per request,
+    // after compact(), so the buffer start cannot move under it.
+    var scan: usize = 0;
     while (true) {
-        if (parser.parseHead(cr.buffered(), hs)) |p| {
+        if (parser.parseHeadFrom(cr.buffered(), hs, &scan)) |p| {
             return p;
-        } else |err| switch (err) {
-            error.Incomplete => {},
-            error.TooManyHeaders => return error.HeaderFieldsTooLarge,
-            else => return error.Malformed,
-        }
+        } else |err| if (err != error.Incomplete) return err;
         const waiting_for_first_byte = cr.buffered().len == 0;
         cr.fill(if (waiting_for_first_byte) idle_to else read_to) catch |e| switch (e) {
             error.Timeout => return if (waiting_for_first_byte) error.Closed else error.Timeout,
-            error.BufferFull => return error.HeaderFieldsTooLarge,
+            // Head larger than the read buffer: 414 or 431 (R4).
+            error.BufferFull => return parser.headOverflowError(cr.buffered()),
             error.Closed => return error.Closed,
         };
     }
 }
 
-/// Read and attach the request body. Branches on chunked vs Content-Length.
-/// Sets `parsed.body_consumed` on both paths so the stream can advance past
-/// the encoded bytes (head_len + body_consumed).
+/// Read and attach the request body, framed only by `parsed.framing` (the
+/// parser's single decision). Sets `parsed.body_consumed` so the stream can
+/// advance past the encoded bytes (head_len + body_consumed).
 fn readBody(cr: *ConnReader, parsed: *parser.Parsed, max_body: usize, read_to: Io.Timeout) RequestError!void {
-    if (parsed.request.hasFramingConflict()) return error.Malformed;
-    if (parsed.request.isChunked()) {
-        const max = max_body; // bounds decoded length (0 = unbounded)
-        while (true) {
-            const enc = cr.buffered()[parsed.head_len..];
-            switch (chunked_mod.decodeInPlace(@constCast(enc), max)) {
-                .done => |d| {
-                    parsed.request.body = cr.buffered()[parsed.head_len .. parsed.head_len + d.body_len];
-                    parsed.body_consumed = d.consumed;
-                    return;
-                },
-                .incomplete => cr.fill(read_to) catch |e| switch (e) {
-                    error.Timeout => return error.Timeout,
-                    error.BufferFull => return error.BodyTooLarge,
-                    error.Closed => return error.Closed,
-                },
-                .malformed => return error.MalformedBody,
-                .too_large => return error.BodyTooLarge,
-            }
-        }
-    }
-    const clen = parsed.request.contentLength() orelse return;
+    const clen = switch (parsed.framing) {
+        .none => return, // no CL, no TE: empty body
+        .length => |n| n,
+        .chunked => return readChunkedBody(cr, parsed, max_body, read_to),
+    };
     const buf_bound = cr.buf.len - parsed.head_len;
     const limit = if (max_body == 0) buf_bound else @min(max_body, buf_bound);
     if (clen > limit) return error.BodyTooLarge;
@@ -1181,16 +1165,40 @@ fn readBody(cr: *ConnReader, parsed: *parser.Parsed, max_body: usize, read_to: I
     parsed.body_consumed = clen;
 }
 
-/// Send the terminal response for a RequestError (or nothing for Closed).
-fn terminalResponse(io: Io, w: *Io.Writer, e: RequestError) void {
-    switch (e) {
-        error.HeaderFieldsTooLarge => _ = writeResponse(w, Response.fromStatus(.request_header_fields_too_large), false, io, 0, 0),
-        error.BodyTooLarge => _ = writeResponse(w, Response.fromStatus(.payload_too_large), false, io, 0, 0),
-        error.Timeout => _ = writeResponse(w, Response.fromStatus(.request_timeout), false, io, 0, 0),
-        error.Malformed => _ = writeResponse(w, Response.fromStatus(.bad_request), false, io, 0, 0),
-        error.MalformedBody => _ = writeResponse(w, Response.fromStatus(.bad_request), false, io, 0, 0),
-        error.Closed => {},
+/// Chunked body: decode in place as bytes arrive (`decodeInPlace` is
+/// repeat-safe on a growing buffer).
+fn readChunkedBody(cr: *ConnReader, parsed: *parser.Parsed, max_body: usize, read_to: Io.Timeout) RequestError!void {
+    while (true) {
+        const enc = cr.buffered()[parsed.head_len..];
+        // max_body bounds the decoded length (0 = unbounded).
+        switch (chunked_mod.decodeInPlace(@constCast(enc), max_body)) {
+            .done => |d| {
+                parsed.request.body = cr.buffered()[parsed.head_len .. parsed.head_len + d.body_len];
+                parsed.body_consumed = d.consumed;
+                return;
+            },
+            .incomplete => cr.fill(read_to) catch |e| switch (e) {
+                error.Timeout => return error.Timeout,
+                error.BufferFull => return error.BodyTooLarge,
+                error.Closed => return error.Closed,
+            },
+            .malformed => return error.MalformedBody,
+            .too_large => return error.BodyTooLarge,
+        }
     }
+}
+
+/// Send the terminal response for a RequestError (or nothing for Closed).
+/// Always `connection: close`; the caller then closes the connection.
+fn terminalResponse(io: Io, w: *Io.Writer, e: RequestError) void {
+    const status: response.Status = switch (e) {
+        error.Closed => return,
+        error.BodyTooLarge => .payload_too_large,
+        error.Timeout => .request_timeout,
+        error.MalformedBody => .bad_request,
+        inline else => |pe| parser.statusFor(pe),
+    };
+    _ = writeResponse(w, Response.fromStatus(status), false, io, 0, 0);
 }
 
 // ----------------------------------------------------------------------------
