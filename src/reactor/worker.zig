@@ -338,20 +338,23 @@ pub const Worker = struct {
 
                     const fd = slot.fd;
 
-                    if (ev.hup and slot.ws == null and slot.conn.state == .lingering) {
-                        // R6: the peer's EOF ends the linger; step reads it and
-                        // closes (nothing unread is left to provoke a reset).
-                        const t = sockTransport(fd);
-                        self.handleStepResult(slot_idx, fd, slot.conn.step(t, self.dispatcher), &slot.conn);
-                        continue;
-                    }
                     if (ev.hup) {
-                        // Peer closed or error.
+                        // Peer closed its sending side, or error. WebSocket slots
+                        // and parked streams close at once.
                         if (slot.ws != null) {
                             self.closeWsSlot(slot_idx, fd);
-                        } else {
-                            self.closeSlot(slot_idx, fd);
+                            continue;
                         }
+                        if (slot.conn.state == .streaming) {
+                            self.closeSlot(slot_idx, fd);
+                            continue;
+                        }
+                        // R7: a request sent just before the FIN is still in the
+                        // kernel buffer — read and answer it, then close
+                        // (a lingering slot just reads the EOF and closes).
+                        slot.conn.peer_eof = true;
+                        const t = sockTransport(fd);
+                        self.handleStepResult(slot_idx, fd, slot.conn.step(t, self.dispatcher), &slot.conn);
                         continue;
                     }
 
@@ -543,26 +546,19 @@ pub const Worker = struct {
                 continue;
             };
 
-            // Arm the read deadline at accept time — NOT deferred to the first
+            // Arm the idle deadline at accept time — NOT deferred to the first
             // conn.step call.  A peer that completes the TCP handshake but sends
-            // nothing never triggers EPOLLIN, so conn.step never runs, the deadline
-            // is never set, and the fd+slot would leak until process exit (idle-conn
-            // DoS / fd exhaustion).  Pre-arming here closes that window.
+            // nothing never triggers EPOLLIN, so conn.step never runs, and the
+            // fd+slot would leak until process exit (idle-conn DoS / fd
+            // exhaustion).  Pre-arming here closes that window.
             //
-            // We mirror exactly what conn.step does on reading_head entry:
-            //   if read_timeout_ms == 0 → no deadline (sentinel)
-            //   else                    → now + timeout_ms * 1_000_000 ns
-            //
-            // conn.step detects "deadline already set" via `if (deadline_ns ==
-            // no_deadline)` and skips re-arming on first readable event, so there
-            // is no double-arm.
-            if (self.opts.read_timeout_ms != 0) {
-                slot.conn.deadline_ns = monotonicNow() +
-                    @as(i96, self.opts.read_timeout_ms) * 1_000_000;
-                self.timer.insert(slot_idx, slot.conn.deadline_ns);
-            }
-            // If read_timeout_ms == 0, deadline_ns stays at no_deadline (maxInt(i96))
-            // and no timer entry is created — consistent with conn.step's own logic.
+            // R8: a new connection waits for its first byte exactly like a
+            // keep-alive connection between requests: `.keep_alive_idle` under
+            // idle_timeout_ms (expiry closes silently, no 408). The first byte
+            // switches to read_timeout_ms (conn.step's keep_alive_idle arm).
+            // idle_timeout_ms == 0 → no deadline, no timer entry.
+            slot.conn.armIdle();
+            if (slot.conn.deadline_ns != no_deadline) self.timer.insert(slot_idx, slot.conn.deadline_ns);
         }
     }
 
@@ -575,6 +571,12 @@ pub const Worker = struct {
     ) void {
         switch (result) {
             .want_read => {
+                // R7: after the peer's EOF nothing more can arrive; a read wait
+                // would never end (Conn does not ask for one, but be safe).
+                if (c.peer_eof) {
+                    self.closeSlot(slot_idx, fd);
+                    return;
+                }
                 self.poller.mod(fd, @intCast(slot_idx), true, false) catch {
                     // epoll_ctl MOD failed — connection is unregisterable; close it.
                     self.closeSlot(slot_idx, fd);
@@ -588,7 +590,7 @@ pub const Worker = struct {
                 }
             },
             .want_write => {
-                self.poller.mod(fd, @intCast(slot_idx), false, true) catch {
+                self.rearm(fd, slot_idx, c, false, true) catch {
                     self.closeSlot(slot_idx, fd);
                     return;
                 };
@@ -602,7 +604,7 @@ pub const Worker = struct {
                 // Producer returned chunk(0) — not ready yet (e.g. sparse SSE stream).
                 // Disarm WRITE to stop busy-spin; KEEP READ armed so a peer disconnect
                 // during a parked stream is reaped (RDHUP/EOF → hup → closeSlot).
-                self.poller.mod(fd, @intCast(slot_idx), true, false) catch {
+                self.rearm(fd, slot_idx, c, true, false) catch {
                     self.closeSlot(slot_idx, fd);
                     return;
                 };
@@ -640,6 +642,13 @@ pub const Worker = struct {
                 self.armWsIdle(slot_idx, c);
             },
         }
+    }
+
+    /// Re-arm a connection's interest set. After the peer's EOF (R7) the
+    /// read side (which would report the EOF forever) is left out.
+    fn rearm(self: *Worker, fd: i32, slot_idx: usize, c: *const Conn, read: bool, write: bool) !void {
+        if (c.peer_eof) return self.poller.modNoHup(fd, @intCast(slot_idx), write);
+        return self.poller.mod(fd, @intCast(slot_idx), read, write);
     }
 
     fn closeWsSlot(self: *Worker, slot_idx: usize, fd: i32) void {
@@ -852,6 +861,7 @@ fn expiredCb(slot_idx: usize) void {
         },
         .want_read => {
             // Shouldn't happen from onDeadline, but handle gracefully.
+            if (slot.conn.peer_eof) return w.closeSlot(slot_idx, fd);
             w.poller.mod(fd, @intCast(slot_idx), true, false) catch {
                 w.closeSlot(slot_idx, fd);
             };
@@ -860,7 +870,7 @@ fn expiredCb(slot_idx: usize) void {
             // onDeadline for .streaming returns .want_write, not .want_stream_repoll.
             // This branch is unreachable in practice but required by the exhaustive switch.
             // Treat as another park: keep read armed, re-insert the timer.
-            w.poller.mod(fd, @intCast(slot_idx), true, false) catch {
+            w.rearm(fd, slot_idx, &slot.conn, true, false) catch {
                 w.closeSlot(slot_idx, fd);
                 return;
             };
@@ -1509,4 +1519,71 @@ test "evented slot ensureBuffers allocates once and is idempotent" {
     try slot.ensureBuffers(std.testing.allocator); // idempotent — no realloc
     try std.testing.expectEqual(rptr, slot.read_buf.ptr);
     try std.testing.expectEqual(wptr, slot.write_buf.ptr);
+}
+
+test "worker: R7 a hup on a reading slot still produces the response" {
+    if (!reactor_supported) return error.SkipZigTest;
+    const testing = std.testing;
+
+    const DispCtx = struct {
+        fn dispatch(_: *anyopaque, _: *const request.Request, _: *std.heap.ArenaAllocator) Response {
+            return Response.text("ok");
+        }
+    };
+    var dummy: u8 = 0;
+    const disp = Dispatcher{ .ctx = @ptrCast(&dummy), .dispatchFn = DispCtx.dispatch };
+    const opts = WorkerOpts{
+        .max_connections = 8,
+        .read_buffer_size = 4 * 1024,
+        .write_buffer_size = 4 * 1024,
+        .keep_alive = true,
+        .max_keep_alive_requests = 100,
+        .max_body_size = 0,
+        .read_timeout_ms = 5000,
+        .idle_timeout_ms = 5000,
+        .tcp_nodelay = true,
+    };
+    var shutdown = std.atomic.Value(bool).init(false);
+    const listen_addr = net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+    var worker = try Worker.init(testing.allocator, disp, opts, listen_addr, &shutdown);
+    defer worker.deinit();
+    const port = testGetPort(worker.listen_fd);
+
+    // Deterministic: the request and the FIN are both queued before the
+    // worker runs, so its first readable event for the slot carries the hup.
+    const cfd = try testConnect(port);
+    defer closeFd(cfd);
+    try testWrite(cfd, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    if (builtin.os.tag == .linux) {
+        _ = linux.shutdown(@intCast(cfd), linux.SHUT.WR);
+    } else {
+        _ = std.c.shutdown(cfd, std.c.SHUT.WR);
+    }
+    const tv = std.posix.timeval{ .sec = 5, .usec = 0 };
+    std.posix.setsockopt(cfd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+
+    var buf: [2048]u8 = undefined;
+    var total: usize = 0;
+    var eof = false;
+    while (total < buf.len) {
+        const n: isize = if (builtin.os.tag == .linux)
+            @bitCast(linux.read(@intCast(cfd), buf[total..].ptr, buf.len - total))
+        else
+            std.c.read(cfd, buf[total..].ptr, buf.len - total);
+        if (n == 0) eof = true;
+        if (n <= 0) break;
+        total += @intCast(n);
+    }
+
+    shutdown.store(true, .release);
+    worker.wake();
+    thread.join();
+
+    const got = buf[0..total];
+    try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 200 "));
+    try testing.expect(std.mem.indexOf(u8, got, "connection: close\r\n") != null);
+    try testing.expect(std.mem.endsWith(u8, got, "ok"));
+    try testing.expect(eof);
 }

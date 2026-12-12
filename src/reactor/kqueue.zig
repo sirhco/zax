@@ -139,6 +139,13 @@ pub const Poller = struct {
         try callKevent(self.kqfd, &changes, &.{}, null);
     }
 
+    /// R7: re-arm a connection whose peer has shut down its sending side.
+    /// EVFILT_READ carries EV_EOF (and would keep firing, level-triggered),
+    /// so it is disabled; EVFILT_WRITE follows `write`.
+    pub fn modNoHup(self: *Poller, fd: i32, data: u64, write: bool) !void {
+        return self.mod(fd, data, false, write);
+    }
+
     /// Deregister `fd` from both filters.  Errors are silently ignored.
     pub fn del(self: *Poller, fd: i32) void {
         const changes = [2]NativeEvent{

@@ -274,6 +274,11 @@ pub const Conn = struct {
     linger_after_write: bool = false,
     /// R6: bytes discarded so far in `.lingering`.
     linger_bytes: usize = 0,
+    /// R7: the peer has shut down its sending side (a hup event, or a read
+    /// that returned EOF). What the kernel still holds is read and complete
+    /// requests are answered (the last with `connection: close`); after that
+    /// the connection closes — `step` never returns `.want_read` again.
+    peer_eof: bool = false,
 
     /// Absolute monotonic deadline in nanoseconds for the current state.
     /// Set by step() on state entry; read by the worker's timer wheel via
@@ -563,7 +568,59 @@ pub const Conn = struct {
     /// always after a terminal error or `close_connection` response, else only
     /// when input past the consumed request is already buffered.
     fn shouldLinger(self: *const Conn) bool {
+        // R6: a close after the peer's EOF closes at once.
+        if (self.peer_eof) return false;
         return self.linger_after_write or self.r_end > self.r_start;
+    }
+
+    /// R8: wait for the first byte of a request under `idle_timeout_ms`
+    /// (expiry closes silently). Used for a brand-new connection (by the
+    /// worker) and between keep-alive requests.
+    pub fn armIdle(self: *Conn) void {
+        self.deadline_ns = if (self.idle_timeout_ms == 0)
+            no_deadline
+        else
+            monotonicNow() + @as(i96, self.idle_timeout_ms) * 1_000_000;
+        self.state = .keep_alive_idle;
+    }
+
+    /// R7: read everything the kernel still holds (after the peer's EOF)
+    /// into `read_buf[r_end..]`, until EOF, would_block or a full buffer.
+    fn drainKernel(self: *Conn, t: Transport) void {
+        while (self.r_end < self.read_buf.len) {
+            switch (t.read(self.read_buf[self.r_end..])) {
+                .ok => |n| {
+                    if (n == 0) return;
+                    self.r_end += n;
+                },
+                .would_block, .closed => return,
+            }
+        }
+    }
+
+    /// R7: whether `read_buf[r_start..r_end]` holds another request that will
+    /// get a response: a complete one, or one that already fails (bad head,
+    /// oversized body). Never mutates the buffer (a chunked body is checked
+    /// on an arena copy, since a complete decode compacts in place).
+    fn nextRequestComplete(self: *Conn) bool {
+        const buf = self.read_buf[self.r_start..self.r_end];
+        if (buf.len == 0) return false;
+        var hs: [request.max_headers]Header = undefined;
+        var scan: usize = 0;
+        const p = parser.parseHeadFrom(buf, &hs, &scan) catch |e| return e != error.Incomplete;
+        const body = buf[p.head_len..];
+        switch (p.framing) {
+            .none => return true,
+            .length => |n| {
+                const buf_bound = self.read_buf.len - (self.r_start + p.head_len);
+                const limit = if (self.max_body_size == 0) buf_bound else @min(self.max_body_size, buf_bound);
+                return n > limit or body.len >= n;
+            },
+            .chunked => {
+                const copy = self.arena.allocator().dupe(u8, body) catch return true;
+                return chunked_mod.decodeInPlace(copy, self.max_body_size) != .incomplete;
+            },
+        }
     }
 
     /// R6: half-close and enter `.lingering` with a fixed deadline. The
@@ -699,8 +756,17 @@ pub const Conn = struct {
                         else
                             monotonicNow() + @as(i96, self.read_timeout_ms) * 1_000_000;
                     }
+                    const r_end_before = self.r_end;
                     switch (self.fillAndParse(t)) {
-                        .need_more => return .want_read,
+                        .need_more => {
+                            if (!self.peer_eof) return .want_read;
+                            // R7: no more bytes will arrive. Retry while reads still
+                            // make progress; otherwise this request can never
+                            // complete — close silently.
+                            if (self.r_end > r_end_before) continue;
+                            self.state = .closing;
+                            return .done_close;
+                        },
                         .send_continue => {
                             // Drain the interim 100, then resume reading the body
                             // under the same request deadline.
@@ -708,6 +774,8 @@ pub const Conn = struct {
                             continue;
                         },
                         .closed => {
+                            // EOF with no complete request buffered (R7): close silently.
+                            self.peer_eof = true;
                             self.state = .closing;
                             return .done_close;
                         },
@@ -741,10 +809,19 @@ pub const Conn = struct {
                             self.r_start += consumed;
                             self.head_scan = 0; // request boundary
 
+                            // R7: after the peer's EOF, the last complete buffered
+                            // request is answered with `connection: close`.
+                            var last_after_eof = false;
+                            if (self.peer_eof) {
+                                self.drainKernel(t);
+                                last_after_eof = !self.nextRequestComplete();
+                            }
+
                             // Keep-alive decision (mirrors server.zig handleConn).
                             var persistent = self.keep_alive and
                                 p.request.isPersistent() and
-                                (self.served + 1) < self.max_keep_alive_requests;
+                                (self.served + 1) < self.max_keep_alive_requests and
+                                !last_after_eof;
 
                             // Dispatch → Response.
                             var resp = d.dispatch(&p.request, self.arena);
@@ -1014,12 +1091,13 @@ pub const Conn = struct {
                                 // pipelined data present — stay in the loop
                                 continue;
                             }
+                            if (self.peer_eof) {
+                                // R7: nothing left to answer and nothing more will come.
+                                self.state = .closing;
+                                return .done_close;
+                            }
                             // Enter idle state and set idle deadline.
-                            self.deadline_ns = if (self.idle_timeout_ms == 0)
-                                no_deadline
-                            else
-                                monotonicNow() + @as(i96, self.idle_timeout_ms) * 1_000_000;
-                            self.state = .keep_alive_idle;
+                            self.armIdle();
                             return .want_read;
                         },
                     }
@@ -3438,4 +3516,109 @@ test "conn: R6 a plain close with nothing buffered does not linger" {
     try testing.expectEqual(StepResult.done_close, c.step(ft.transport(), makeEchoDispatcher()));
     try testing.expect(std.mem.startsWith(u8, ft.written.items, "HTTP/1.1 200 "));
     try testing.expectEqual(@as(usize, 0), ft.shutdown_sends);
+}
+
+// ---------------------------------------------------------------------------
+// R7 half-close, R8 idle, R5 100-continue (mock transport)
+// ---------------------------------------------------------------------------
+
+test "conn: R7 after peer EOF, two pipelined requests are answered; only the last closes" {
+    const two = "GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n";
+    var ft = FakeTransport.init(testing.allocator, &.{two}); // then EOF
+    defer ft.deinit();
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var c = Conn.init(&rbuf, &wbuf, &arena);
+    c.peer_eof = true; // the worker saw a hup
+    try testing.expectEqual(StepResult.done_close, c.step(ft.transport(), makeEchoDispatcher()));
+    const out = ft.written.items;
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "HTTP/1.1 200 "));
+    const second = std.mem.lastIndexOf(u8, out, "HTTP/1.1 200 ").?;
+    try testing.expect(std.mem.indexOf(u8, out[0..second], "connection: keep-alive\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out[second..], "connection: close\r\n") != null);
+    try testing.expectEqual(@as(usize, 0), ft.shutdown_sends); // no linger after peer EOF
+}
+
+test "conn: R7 after peer EOF, one complete request and an incomplete tail: one response, close" {
+    const one = "GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HT";
+    var ft = FakeTransport.init(testing.allocator, &.{one});
+    defer ft.deinit();
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var c = Conn.init(&rbuf, &wbuf, &arena);
+    c.peer_eof = true;
+    try testing.expectEqual(StepResult.done_close, c.step(ft.transport(), makeEchoDispatcher()));
+    const out = ft.written.items;
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "HTTP/1.1 "));
+    try testing.expect(std.mem.indexOf(u8, out, "connection: close\r\n") != null);
+}
+
+test "conn: R7 after peer EOF an incomplete request closes silently" {
+    var ft = FakeTransport.init(testing.allocator, &.{"GET / HTTP/1.1\r\nHo"});
+    defer ft.deinit();
+    ft.block_after = 1; // the kernel is drained: the next read would block
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var c = Conn.init(&rbuf, &wbuf, &arena);
+    c.peer_eof = true;
+    try testing.expectEqual(StepResult.done_close, c.step(ft.transport(), makeEchoDispatcher()));
+    try testing.expectEqual(@as(usize, 0), ft.written.items.len);
+}
+
+test "conn: R8 a new connection waits under the idle deadline and closes silently" {
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var c = Conn.init(&rbuf, &wbuf, &arena);
+    c.read_timeout_ms = 5000;
+    c.idle_timeout_ms = 300;
+    const before = monotonicNow();
+    c.armIdle(); // what the worker does at accept
+    try testing.expectEqual(State.keep_alive_idle, c.state);
+    try testing.expect(c.deadline_ns > before and c.deadline_ns <= monotonicNow() + 300 * 1_000_000);
+    try testing.expectEqual(StepResult.done_close, c.onDeadline());
+    try testing.expectEqual(@as(usize, 0), c.w_len); // no 408
+
+    // The first byte switches to read_timeout_ms.
+    var ft = FakeTransport.init(testing.allocator, &.{"G"});
+    defer ft.deinit();
+    ft.block_after = 1;
+    var c2 = Conn.init(&rbuf, &wbuf, &arena);
+    c2.read_timeout_ms = 5000;
+    c2.idle_timeout_ms = 300;
+    c2.armIdle();
+    try testing.expectEqual(StepResult.want_read, c2.step(ft.transport(), makeEchoDispatcher()));
+    try testing.expectEqual(State.reading_head, c2.state);
+    try testing.expect(c2.deadline_ns > monotonicNow() + 1000 * 1_000_000);
+}
+
+test "conn: R5 100 Continue is written once, then the body is read and answered" {
+    const head = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n";
+    var ft = FakeTransport.init(testing.allocator, &.{ head, "hel", "lo" });
+    defer ft.deinit();
+    ft.block_after = 1; // the client waits for the 100 before sending the body
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var c = Conn.init(&rbuf, &wbuf, &arena);
+    const t = ft.transport();
+    const d = makeEchoDispatcher();
+    try testing.expectEqual(StepResult.want_read, c.step(t, d));
+    try testing.expectEqualStrings("HTTP/1.1 100 Continue\r\n\r\n", ft.written.items);
+    var result: StepResult = .want_read;
+    for (0..10) |_| {
+        result = c.step(t, d);
+        if (result == .done_close) break;
+    }
+    const out = ft.written.items;
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "100 Continue"));
+    try testing.expect(std.mem.indexOf(u8, out, "HTTP/1.1 200 ") != null);
 }

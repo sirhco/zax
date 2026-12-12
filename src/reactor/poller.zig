@@ -137,6 +137,17 @@ const EpollPoller = struct {
         if (e != .SUCCESS) return std.posix.unexpectedErrno(e);
     }
 
+    /// R7: re-arm a connection whose peer has shut down its sending side:
+    /// EPOLLOUT only when `write`, and neither EPOLLIN nor EPOLLRDHUP, which
+    /// would otherwise report the EOF forever (level-triggered spin).
+    /// EPOLLHUP/EPOLLERR cannot be masked; they mean the socket is fully dead.
+    pub fn modNoHup(self: *EpollPoller, fd: i32, data: u64, write: bool) !void {
+        var ev: linux.epoll_event = .{ .events = if (write) linux.EPOLL.OUT else 0, .data = .{ .u64 = data } };
+        const rc = linux.epoll_ctl(self.epfd, linux.EPOLL.CTL_MOD, fd, &ev);
+        const e = linux.errno(rc);
+        if (e != .SUCCESS) return std.posix.unexpectedErrno(e);
+    }
+
     /// Deregister `fd`.  Errors are silently ignored (fd may already be closed).
     pub fn del(self: *EpollPoller, fd: i32) void {
         // Linux ≥ 2.6.9 ignores the event pointer for EPOLL_CTL_DEL.

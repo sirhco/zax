@@ -5977,3 +5977,190 @@ test "lingering close: 413 mid-upload is read in full, then EOF (evented)" {
     try testing.expect(serve_ctx.err == null);
     try testing.expect(ok);
 }
+
+// ---------------------------------------------------------------------------
+// R7 half-close and R8 idle parity, end to end. Ports 18434/18435 (half-close,
+// threaded/evented) and 18436/18437 (idle, threaded/evented).
+//
+// Half-close determinism: a /block request holds the (single) evented worker
+// inside its handler while the test client queues its requests and FIN, so
+// the worker's first event for that connection carries both the data and the
+// hup. The threaded backend reads blocking and cannot see a FIN until its next
+// read, so there the rows check only that every request is answered and the
+// connection then ends with EOF (no reset); the `connection: close` on the
+// last response is an evented-backend guarantee (R7).
+// ---------------------------------------------------------------------------
+
+var hc_entered = std.atomic.Value(bool).init(false);
+var hc_release = std.atomic.Value(bool).init(false);
+
+fn hcBlockHandler() Response {
+    hc_entered.store(true, .release);
+    var waited: usize = 0;
+    while (!hc_release.load(.acquire) and waited < 2000) : (waited += 1) sevSleep(1);
+    return Response.text("blocked");
+}
+
+fn hcRoutes(app: *TestApp) !void {
+    try app.get("/ping", pingHandler);
+    try app.get("/block", hcBlockHandler);
+}
+
+fn runHalfCloseCase(port: u16, backend: []const u8, raw: []const u8, n: usize, check_close: bool) bool {
+    hc_entered.store(false, .release);
+    hc_release.store(false, .release);
+    const x = sevSocket() catch return false;
+    defer sevCloseFd(x);
+    if (!sevConnect(x, port)) return false;
+    sevWrite(x, "GET /block HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") catch return false;
+    var waited: usize = 0;
+    while (!hc_entered.load(.acquire) and waited < 2000) : (waited += 1) sevSleep(1);
+
+    const y = sevSocket() catch return false;
+    defer sevCloseFd(y);
+    const connected = sevConnect(y, port);
+    if (connected) {
+        sevWrite(y, raw) catch {};
+        sevShutdownSend(y);
+    }
+    hc_release.store(true, .release);
+    var xb: [1024]u8 = undefined;
+    _ = sevRecvAll(x, &xb);
+    if (!connected) return false;
+
+    var buf: [4096]u8 = undefined;
+    const res = semRecvAllErr(y, &buf);
+    const got = res.data;
+    var ok = !res.reset and std.mem.count(u8, got, "HTTP/1.1 200 ") == n and std.mem.endsWith(u8, got, "pong");
+    if (check_close) {
+        const last = std.mem.lastIndexOf(u8, got, "HTTP/1.1 ") orelse 0;
+        ok = ok and std.mem.count(u8, got, "connection: close\r\n") == 1 and
+            std.mem.indexOf(u8, got[last..], "connection: close\r\n") != null and
+            std.mem.count(u8, got[0..last], "connection: keep-alive\r\n") == n - 1;
+    }
+    if (!ok) std.debug.print("half-close e2e [{s}] n={d}: reset={} got {f}\n", .{ backend, n, res.reset, std.ascii.hexEscape(got, .lower) });
+    return ok;
+}
+
+fn runHalfClose(port: u16, backend: []const u8, check_close: bool) usize {
+    var failures: usize = 0;
+    if (!runHalfCloseCase(port, backend, "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n", 1, check_close)) failures += 1;
+    if (!runHalfCloseCase(port, backend, "GET /ping HTTP/1.1\r\nHost: x\r\n\r\nGET /ping HTTP/1.1\r\nHost: x\r\n\r\n", 2, check_close)) failures += 1;
+    return failures;
+}
+
+test "half-close: requests sent before FIN are answered, then EOF (threaded)" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, .{});
+    defer app.deinit();
+    try hcRoutes(&app);
+
+    const port: u16 = 18434;
+    var loop_fut = startTestApp(io, &app, port);
+    const failures = runHalfClose(port, "threaded", false);
+    app.requestShutdown(io);
+    loop_fut.await(io);
+    try testing.expectEqual(@as(usize, 0), failures);
+}
+
+test "half-close: requests sent before FIN are answered, last with close (evented)" {
+    if (!evented_supported) return error.SkipZigTest;
+
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, .{});
+    defer app.deinit();
+    try hcRoutes(&app);
+
+    const port: u16 = 18435;
+    const ServeCtx = struct { app: *TestApp, io: Io, port: u16, err: ?anyerror = null };
+    var srv_threaded = Io.Threaded.init(testing.allocator, .{});
+    defer srv_threaded.deinit();
+    var serve_ctx = ServeCtx{ .app = &app, .io = srv_threaded.io(), .port = port };
+    const srv_thread = try std.Thread.spawn(.{}, struct {
+        fn run(ctx: *ServeCtx) void {
+            ctx.app.serveEvented(ctx.io, .{ .ip4 = .loopback(ctx.port) }, .{ .workers = 1 }) catch |e| {
+                ctx.err = e;
+            };
+        }
+    }.run, .{&serve_ctx});
+    sevWaitListening(port, 50);
+
+    const failures = runHalfClose(port, "evented", true);
+
+    var shutdown_threaded = Io.Threaded.init(testing.allocator, .{});
+    defer shutdown_threaded.deinit();
+    app.requestShutdown(shutdown_threaded.io());
+    srv_thread.join();
+    try testing.expect(serve_ctx.err == null);
+    try testing.expectEqual(@as(usize, 0), failures);
+}
+
+const idle_opts: Options = .{ .idle_timeout_ms = 300, .read_timeout_ms = 5000 };
+
+/// R8: a connection that sends nothing reads EOF with 0 bytes within 1 s.
+fn runIdleCase(port: u16, backend: []const u8) bool {
+    const fd = sevSocket() catch return false;
+    defer sevCloseFd(fd);
+    if (!sevConnect(fd, port)) return false;
+    const t0 = conn_mod.monotonicNow();
+    var buf: [1024]u8 = undefined;
+    const res = semRecvAllErr(fd, &buf);
+    const ms = @divTrunc(conn_mod.monotonicNow() - t0, std.time.ns_per_ms);
+    const ok = res.data.len == 0 and !res.reset and ms < 1000;
+    if (!ok) std.debug.print("idle e2e [{s}]: {d} ms, reset={} got {f}\n", .{ backend, ms, res.reset, std.ascii.hexEscape(res.data, .lower) });
+    return ok;
+}
+
+test "idle: a silent new connection closes at idle_timeout_ms without 408 (threaded)" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, idle_opts);
+    defer app.deinit();
+    try app.get("/ping", pingHandler);
+
+    const port: u16 = 18436;
+    var loop_fut = startTestApp(io, &app, port);
+    const ok = runIdleCase(port, "threaded");
+    app.requestShutdown(io);
+    loop_fut.await(io);
+    try testing.expect(ok);
+}
+
+test "idle: a silent new connection closes at idle_timeout_ms without 408 (evented)" {
+    if (!evented_supported) return error.SkipZigTest;
+
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, idle_opts);
+    defer app.deinit();
+    try app.get("/ping", pingHandler);
+
+    const port: u16 = 18437;
+    const ServeCtx = struct { app: *TestApp, io: Io, port: u16, err: ?anyerror = null };
+    var srv_threaded = Io.Threaded.init(testing.allocator, .{});
+    defer srv_threaded.deinit();
+    var serve_ctx = ServeCtx{ .app = &app, .io = srv_threaded.io(), .port = port };
+    const srv_thread = try std.Thread.spawn(.{}, struct {
+        fn run(ctx: *ServeCtx) void {
+            ctx.app.serveEvented(ctx.io, .{ .ip4 = .loopback(ctx.port) }, .{ .workers = 1 }) catch |e| {
+                ctx.err = e;
+            };
+        }
+    }.run, .{&serve_ctx});
+    sevWaitListening(port, 50);
+
+    const ok = runIdleCase(port, "evented");
+
+    var shutdown_threaded = Io.Threaded.init(testing.allocator, .{});
+    defer shutdown_threaded.deinit();
+    app.requestShutdown(shutdown_threaded.io());
+    srv_thread.join();
+    try testing.expect(serve_ctx.err == null);
+    try testing.expect(ok);
+}
