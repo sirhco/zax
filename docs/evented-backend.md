@@ -94,8 +94,10 @@ Streamed responses use connection-close framing (the connection closes after the
 On both backends, a `.chunk = 0` parks the connection and re-polls after `Options.stream_repoll_ms`
 (default 5 ms; `0` = legacy busy behavior) — it does **not** busy-spin (since v0.3.0 on evented,
 now also on threaded). Note the `sse()` helper and the push `stream` streamer are Writer-based
-and **threaded-only**; for SSE on the evented backend, drive `streamPull` directly or use
-`ssePull` (below). Both backends achieve full parity on pull-stream backoff and idle-cap.
+and **not streamed here**: the evented backend renders their whole output into the connection's
+write buffer, sends it close-delimited, and sends a 500 and closes if the producer fails or the
+output does not fit. For true streaming, drive `streamPull` directly or use `ssePull` (below).
+Both backends achieve full parity on pull-stream backoff and idle-cap.
 
 `Options.stream_idle_timeout_ms` (default `0` = disabled) hard-closes a pull stream
 (`streamPull` / `ssePull`) that produces no data for that many milliseconds. When triggered,
@@ -106,9 +108,9 @@ via `EventedOptions`).
 
 ### Server-Sent Events on the evented backend
 
-The push `sse()` helper is threaded-only (it writes to a blocking writer). For SSE on the
-evented backend, use the pull-model `ssePull` — `nextFn` returns one `SsePull` step at a time
-and zax frames it:
+The push `sse()` helper only streams on the threaded backend (it writes to a blocking writer;
+see above for what happens here). For SSE on the evented backend, use the pull-model
+`ssePull` — `nextFn` returns one `SsePull` step at a time and zax frames it:
 
 ```zig
 const Feed = struct {

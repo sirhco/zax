@@ -29,8 +29,9 @@ followed by another request on the same connection.
 
 On the evented backend a push stream (`stream`/`sse`) is not streamed: its
 output is rendered into the write buffer after the head (rule 4,
-close-delimited) and the connection closes; a 500 is sent instead when it does
-not fit. Use `streamPull`/`ssePull` there for true streaming.
+close-delimited) and the connection closes; a 500 with `connection: close` is
+sent instead when the producer fails or the output does not fit. Use
+`streamPull`/`ssePull` there for true streaming.
 
 ## HEAD (R2)
 
@@ -39,6 +40,9 @@ handler, with the same middleware; the response is then framed by rule 2. An
 explicit HEAD route takes priority. A 405 `allow` header lists `HEAD`
 whenever it lists `GET` (`allow: GET, HEAD`). GET handlers must therefore be
 safe to run for HEAD (RFC 9110 §9.2.1).
+
+A WebSocket upgrade requires `GET`: a handshake with any other method (such as a
+HEAD that fell back to the GET route) gets 426 instead of 101.
 
 ## Date (R3)
 
@@ -92,13 +96,18 @@ open sees EOF after at most 2 s.
 
 When a client shuts down its sending side right after sending requests
 (`shutdown(SHUT_WR)`), the evented backend still reads everything the kernel
-holds and answers each complete request in order; the last one gets
-`connection: close`, and the connection closes once the responses are
-written. With no complete request buffered it closes silently. WebSocket
-connections and parked pull streams still close at once when the peer goes
-away. (The threaded backend reads blocking: it answers the buffered requests
-and closes when its next read sees the EOF, so there the last response may
-still say `keep-alive`.)
+holds and answers each complete request in order, including requests that
+arrive while a response is being written and requests that straddle the end of
+the read buffer. The last one gets `connection: close`, and the connection
+closes once the responses are written. With no complete request left it closes
+silently. The last response may still say `keep-alive` when the server could
+not tell that it was the last: the read buffer was full, or the FIN was only
+seen after that response was prepared. WebSocket connections and parked pull
+streams close at once when the peer goes away, and a pull stream that has
+nothing ready after the client's FIN closes instead of parking. (The threaded
+backend reads blocking: it answers the buffered requests and closes when its
+next read sees the EOF, so there the last response may still say
+`keep-alive`.)
 
 ## Idle timeout (R8)
 
@@ -106,6 +115,10 @@ On both backends a connection on which no byte of a new request has arrived,
 including a brand-new connection, closes silently (nothing is written) when
 `idle_timeout_ms` expires. Once a request's first byte arrives,
 `read_timeout_ms` applies as one absolute deadline and expiry gets 408.
+
+`idle_timeout_ms = 0` therefore means a silent connection has no deadline. On
+the evented backend this includes a new connection, which `read_timeout_ms`
+used to bound: it now starts at the first byte.
 
 ## Vary from compress (R9)
 
@@ -120,4 +133,7 @@ fields the first is edited.
 ## Observers
 
 Observers see the status actually written; `AccessRecord.bytes` is 0 when no
-body bytes were written (rules 1-2).
+body bytes were written (rules 1-2). On the evented backend observers and
+`Conn.on_response` run after the response is prepared and before it is sent, so
+a response that had to be replaced (e.g. a push stream that does not fit) is
+reported as the 500 the client gets.

@@ -320,8 +320,12 @@ try app.use(zax.compress(App.Context, .{}));
   ending in `+xml`.
 - Compression actually reduces the body size (no-gain responses are passed through unmodified).
 
-On success, `Content-Encoding: gzip` and `Vary: Accept-Encoding` are added to
-the response.  gzip is the only supported encoding.
+On success, `Content-Encoding: gzip` is added to the response.  gzip is the only
+supported encoding.
+
+`Vary: Accept-Encoding` is added to every response that could be compressed (all
+of the above except the `Accept-Encoding` and no-gain conditions), even when this
+request did not get it gzipped.  An existing `Vary` is extended, not duplicated.
 
 ### Built-in: rate limiting
 
@@ -422,7 +426,11 @@ Each observer receives a `zax.AccessRecord`:
 | `path` | `[]const u8` | request path (slice into the read buffer) |
 | `status` | `u16` | response status code |
 | `duration_ns` | `u64` | dispatch + write time in nanoseconds |
-| `bytes` | `usize` | buffered response body length (0 for streamed responses) |
+| `bytes` | `usize` | buffered response body length (0 for streamed responses and when no body is written: HEAD, 1xx/204/304) |
+
+On the evented backend observers run once the response is prepared, before it is
+sent: `status` is what the client is sent (e.g. the 500 that replaces a push
+stream too large for the write buffer) and `duration_ns` covers dispatch only.
 
 The built-in `zax.AccessLogger` is thread-safe and writes one line per request.
 Default format is `.text` (`GET /users/42 200 0.412ms 18b`); set `.json` for

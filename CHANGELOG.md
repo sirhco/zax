@@ -19,17 +19,19 @@ All notable changes to zax are documented here. The format is based on
 - **Automatic HEAD.** A HEAD request to a path with a GET route but no HEAD route now runs the GET handler (with the same middleware) and gets the GET response's head with no body (it was 405). An explicit HEAD route still wins, and a 405 `allow` lists `HEAD` whenever it lists `GET`. GET handlers with side effects now also run for HEAD (RFC 9110 requires GET to be safe).
 - **204 and 304** no longer carry `content-length`, `content-type` or a body (a handler-set body is dropped); other headers (`etag`, `vary`, ...) are kept.
 - **`date` on every response** (both backends, including error and terminal responses), unless the handler set its own `Date`.
-- **Evented idle close.** A new evented connection that sends nothing is now closed silently at `idle_timeout_ms` (it got a 408 at `read_timeout_ms`), matching keep-alive connections and the threaded backend.
+- **Evented idle close.** A new evented connection that sends nothing is now closed silently at `idle_timeout_ms` (it got a 408 at `read_timeout_ms`), matching keep-alive connections and the threaded backend. With `idle_timeout_ms = 0` such a connection now has no deadline (`read_timeout_ms` starts at the first byte).
+- **WebSocket upgrades require GET.** A handshake with any other method gets 426. Needed because HEAD now falls back to GET routes.
 - **HTTP/1.0 streams are close-delimited.** A streamed response to an HTTP/1.0 request with `Connection: keep-alive` is sent without `transfer-encoding: chunked` (which HTTP/1.0 does not define) and the connection closes after it.
-- On the evented backend a push stream (`stream`/`sse`) is now rendered into the write buffer after the head (close-delimited); it used to be sent as an empty `content-length: 0` body.
+- On the evented backend a push stream (`stream`/`sse`) is now rendered into the write buffer after the head (close-delimited), or replaced by a 500 + close when the producer fails or the output does not fit; it used to be sent as an empty `content-length: 0` body.
 - Observers record `bytes = 0` for responses that write no body (HEAD, 1xx/204/304).
-- `reactor_conn.RequestError` gained `ExpectationFailed`; `reactor_conn.State` gained `lingering` and `writing_continue`; `reactor_conn.ParseOutcome` gained `send_continue` (exhaustive switches need the new arms). `reactor_transport.Transport` gained an optional `shutdownSendFn`; `Poller` gained `modNoHup`.
+- Evented observers and `Conn.on_response` now run after the response is prepared instead of before, so they report the status actually written (e.g. the 500 when a push stream does not fit).
+- `reactor_conn.RequestError` gained `ExpectationFailed`; `reactor_conn.State` gained `lingering` and `writing_continue`; `reactor_conn.ParseOutcome` gained `send_continue` (exhaustive switches need the new arms). `reactor_conn.Dispatcher` gained an optional `finishFn`. `reactor_transport.Transport` gained an optional `shutdownSendFn`; `Poller` gained `modNoHup`.
 
 ### Fixed
 
 - **`Expect: 100-continue`.** A client that waits for `100 Continue` before sending its body no longer stalls until its own timeout: the server sends the interim response once, before waiting for the body (not when the body is too large: that is still 413). Any other expectation is now 417 + close instead of being ignored.
 - **Lingering close.** After a terminal error (e.g. 413 while the client is still uploading) or a `close_connection` response, and after other closes with unread input buffered, the server half-closes and drains input (up to 2 s / 64 KiB) before closing, so the client reads the whole response instead of a connection reset.
-- **Evented half-close.** Requests a client sent just before shutting down its sending side were dropped (the hup event closed the slot unread); they are now answered, the last one with `connection: close`.
+- **Evented half-close.** Requests a client sent just before shutting down its sending side were dropped (the hup event closed the slot unread); they are now answered, including requests that arrive during a write or straddle the end of the read buffer, the last one with `connection: close` (which may be missing when the read buffer is full or the FIN is seen late). A pull stream with nothing ready after the client's FIN is closed.
 - **`Vary` from compress.** Every compressible response now carries `vary: accept-encoding`, also when this request did not get it gzipped, and an existing `vary` (e.g. `origin` from CORS) is extended instead of duplicated.
 
 ## [0.22.0] - 2026-12-11
