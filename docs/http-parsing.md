@@ -29,7 +29,9 @@ ever parsed as another request.
 | R3 Target | A byte in 0x00-0x20 or 0x7F (0x80-0xFF, i.e. raw UTF-8, is allowed) | 400 |
 | | CONNECT: authority-form `host:port` only (port of 1-5 digits required) | 400 otherwise |
 | | OPTIONS: origin-form (`/...`), absolute-form or `*` | 400 otherwise |
-| | Every other method: origin-form or absolute-form (`scheme://...`) | 400 otherwise |
+| | Every other method: origin-form or absolute-form | 400 otherwise |
+| | Absolute-form: the scheme is `http` or `https` (any case, on plaintext and TLS connections alike) and the authority is non-empty and a valid Host value, so no userinfo (`ftp://h/`, `http:///x`, `http://u@h/`, `http://h#f`) | 400 otherwise |
+| | Absolute-form is split once, here: `path` and `query` come from the URL and the request is routed by that path; `target` keeps the raw text. An empty path is `/`; for `OPTIONS http://h` (no path, no `?`) it is `*` | accepted |
 | R4 URI too long | The read buffer (`read_buffer_size`) fills before the request line ends | 414 |
 | | The buffer fills later, in the header section (or more than 64 header fields) | 431 |
 | R5 Leading empty lines | CRLFs before the request line are skipped; they count as the request's first byte for `read_timeout_ms` | accepted |
@@ -40,6 +42,8 @@ ever parsed as another request.
 | R9 Host | HTTP/1.1: exactly one `Host` field (none or two or more is an error) | 400 |
 | | HTTP/1.0: Host optional, two or more is an error | 400 |
 | | Value must be empty or `uri-host [ ":" port ]` with a port of 0-5 digits; uri-host is a reg-name/IPv4 (unreserved, sub-delims, `%HH`) or `[ ... ]` (IPv6/IPvFuture). `Host: a b` is invalid | 400 |
+| | Absolute-form target: after the checks above, the value of the `Host` entry in `Request.headers` is replaced by the URL's authority, byte for byte (RFC 9112 §3.2.2) | accepted |
+| | The same on HTTP/1.0 without `Host`: a `Host` entry is appended; with 64 header fields already there is no room | 431 |
 | R10 Content-Length | Must be 1*DIGIT and fit in `usize`: `+5`, `1_0`, `-1`, empty, `5, 5` and overflow are errors | 400 |
 | | Two or more Content-Length fields | 400 |
 | | A valid length over the body limit (`max_body_size` or the read buffer) | 413 |
@@ -47,9 +51,10 @@ ever parsed as another request.
 | | TE in an HTTP/1.0 request | 400 |
 | | TE together with Content-Length, or two or more TE fields | 400 |
 | | The last coding is not `chunked`, or `chunked` appears twice (`gzip`, `chunked, gzip`) | 400 |
+| | A coding whose name (before any `;`) is not a token (`g@zip, chunked`); checked before the 501 rule | 400 |
 | | Another coding before the final `chunked` (`gzip, chunked`): zax decodes only chunked | 501 |
 | R12 One framing decision | The parser decides the body framing once (`Parsed.framing`: none, length or chunked); both backends read the body only from it. No CL and no TE means an empty body for every method | - |
-| R13 Chunked body | chunk-size is 1*HEXDIG (`+5`, `0_5`, `0x5` and a leading space are errors); after it only a valid chunk extension list (`;name[=token or "quoted"]`, with optional whitespace around `;` and `=`); every line ends in CRLF; trailer lines follow R6/R7; overflow; missing CRLF after the data | 400 |
+| R13 Chunked body | chunk-size is 1*HEXDIG (`+5`, `0_5`, `0x5` and a leading space are errors); after it only a valid chunk extension list (`;name[=token or "quoted"]`, with optional whitespace around `;` and `=` but none at the end of the line); every line ends in CRLF; trailer lines follow R6/R7; overflow; missing CRLF after the data | 400 |
 | | Decoded size over the body limit | 413 |
 | R14 Status mapping | `parser.statusFor` is the only mapping from parse errors to statuses (400, 414, 431, 501, 505) | - |
 | R15 Response headers | Before a response is written, every extra header name must be a token and every header value, `content_type` and `location` must satisfy R7. Otherwise the response is replaced by 500 with an empty body (its streaming producer is never run), observers record 500, and the connection closes. This stops CR/LF from user input (e.g. a redirect target) from splitting the response | 500 |
@@ -57,9 +62,16 @@ ever parsed as another request.
 
 ## Notes
 
-- Absolute-form targets and `OPTIONS *` are accepted by the parser but are
-  routed by their raw target today (usually 404); routing them properly is
-  planned work, as is `Expect: 100-continue`.
+- `Connection`, `Upgrade`, `Accept-Encoding` and `If-None-Match` are lists that may be
+  repeated over several lines (RFC 9110 §5.3); zax reads all of them. For
+  `Connection`, `close` on any line wins, then `keep-alive` on any line, then the
+  version's default. `Request.header` and `Headers.get` return the first line only;
+  use `Request.headerValues`, `headerHasToken` or `headerCombined`, or
+  `Headers.getCombined`, for list headers.
+- A WebSocket handshake with more than one `Sec-WebSocket-Key` or
+  `Sec-WebSocket-Version` line is refused with 426.
+- Response side: `Options.write_buffer_size` is raised to 512 bytes when it is
+  smaller, on both backends, so that the smallest responses always fit.
 - Unknown methods are refused with 501; zax has no extension-method routing.
 - The evented backend has always applied `read_timeout_ms` as one deadline
   per request; R16 brings the threaded backend (plain and TLS) in line.

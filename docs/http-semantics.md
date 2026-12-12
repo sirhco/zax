@@ -24,6 +24,11 @@ framing; the first matching rule wins:
 | 4 | Streamed, otherwise (HTTP/1.0, even with `Connection: keep-alive`; or a non-persistent request) | Close-delimited: `connection: close`, no `transfer-encoding`, the body ends when the server closes. |
 | 5 | Buffered | `content-length: <body length>` and the body. |
 
+The server owns the framing headers: a `content-length` or `transfer-encoding`
+(any case) that a handler puts in `headers` is never sent, also not on a HEAD of a
+stream. At most one `content-type` line is sent: the first `content-type` in
+`headers`, if any, replaces `Response.content_type`, and rule 1 drops both.
+
 Rules 1 and 2 keep the request's persistence, so a HEAD request can be
 followed by another request on the same connection.
 `zax.response.writesBody(status, method)` is false exactly for rules 1-2.
@@ -39,11 +44,33 @@ sent instead when the producer fails or the output does not fit. Use
 A `HEAD` request to a path with no HEAD route but a GET route runs the GET
 handler, with the same middleware; the response is then framed by rule 2. An
 explicit HEAD route takes priority. A 405 `allow` header lists `HEAD`
-whenever it lists `GET` (`allow: GET, HEAD`). GET handlers must therefore be
-safe to run for HEAD (RFC 9110 §9.2.1).
+whenever it lists `GET`, and always `OPTIONS` (`allow: GET, HEAD, OPTIONS`). GET
+handlers must therefore be safe to run for HEAD (RFC 9110 §9.2.1).
+
+## OPTIONS
+
+When the app has no OPTIONS route for the request, the server answers it:
+
+| Request | Answer |
+|---|---|
+| `OPTIONS` on a path that has routes for other methods | 204 with the path's methods, e.g. `allow: GET, HEAD, OPTIONS` |
+| `OPTIONS *` (also `OPTIONS http://host`) | 204 without `allow`; routes and the fallback are never consulted |
+| `OPTIONS` on an unknown path | The fallback, or 404 |
+
+The first two run as the end of the global middleware chain, and what the chain
+returns is sent as is: `cors` still answers preflights, and a response a
+middleware makes itself gets no `allow`. An error from the chain is rendered like
+any other; `on_error` is not called for the automatic answer. An OPTIONS route
+registered by the app takes priority.
+
+## WebSocket upgrades
 
 A WebSocket upgrade requires `GET`: a handshake with any other method (such as a
-HEAD that fell back to the GET route) gets 426 instead of 101.
+HEAD that fell back to the GET route) gets 426 instead of 101, like any request
+to a WebSocket route that is not a valid handshake. The 426 carries
+`upgrade: websocket` and a `connection: Upgrade` line beside the server's own
+`connection` line (RFC 9110 §15.5.22), unless an `on_error` response already has an
+`upgrade` header or uses another status.
 
 ## Date (R3)
 
@@ -68,7 +95,9 @@ one per evented worker, one per threaded connection). The interim
 
 The size check comes first: a `Content-Length` over the body limit gets 413
 with no `100 Continue` before it. A client that sends the body without
-waiting still works.
+waiting still works. On the evented backend a client that has already shut down
+its sending side gets no `100 Continue`: if the whole body has arrived the request
+is answered, otherwise the connection closes silently.
 
 ## Lingering close (R6)
 
@@ -138,7 +167,8 @@ fields the first is edited.
 ## Observers
 
 Observers see the status actually written; `AccessRecord.bytes` is 0 when no
-body bytes were written (rules 1-2). On the evented backend observers and
+body bytes were written (rules 1-2). A completed WebSocket upgrade is recorded
+as 101 on both backends, whatever status middleware left on the response. On the evented backend observers and
 `Conn.on_response` run after the response is prepared and before it is sent, so
 a response that had to be replaced (e.g. a push stream that does not fit) is
 reported as the 500 the client gets.

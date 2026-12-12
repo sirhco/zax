@@ -107,7 +107,7 @@ must be the **last** parameter (enforced at compile time).
 | `Cookies` | request cookies via `.get(name)` |
 | `Bytes` | raw request body |
 | `Multipart` | parse `multipart/form-data` bodies (file uploads) into a zero-copy parts list — must be last |
-| `Headers` | access all request headers — `.get(name)` (first match, case-insensitive), `.has(name)`, `.getAll(arena, name)` (all matches) |
+| `Headers` | access all request headers — `.get(name)` (first match, case-insensitive), `.has(name)`, `.getAll(arena, name)` (all matches), `.getCombined(arena, name)` (all matches joined with `", "`) |
 | `Files` | serve files: `files.file(path)` / `files.dir(root, requested)` (traversal-safe) |
 | `RequestId` | the request's correlation id (validated `X-Request-Id` or generated) — opt-in via `Options.request_id` |
 | `WebSocket` | upgrade to WebSocket via `.onUpgrade(handler)` |
@@ -146,7 +146,7 @@ zax ships four comptime-configured middleware (each `zax.x(Ctx, config)`, regist
 
 | Middleware | Purpose |
 |---|---|
-| `zax.cors` | `Access-Control-*` headers + auto-preflight |
+| `zax.cors` | `Access-Control-*` headers + auto-preflight (other `OPTIONS` requests to a path that only has routes for other methods get 204 + `allow` from the server) |
 | `zax.compress` | gzip eligible buffered responses |
 | `zax.rateLimit` | token-bucket throttle → `429` + `X-RateLimit-*` |
 | `zax.etag` | `ETag` on buffered `200` GET/HEAD + `If-None-Match` → `304` |

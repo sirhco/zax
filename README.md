@@ -88,7 +88,7 @@ extractor must come last** (enforced at compile time).
 | `Cookies` | request cookies via `.get(name)` |
 | `Bytes` | the raw request body (`[]const u8`, must be last) |
 | `Multipart` | parse `multipart/form-data` request bodies (file uploads) → a zero-copy parts list; `mp.field(name)` (text), `mp.file(name)` (file), `mp.part(name)` (either); must be last |
-| `Headers` | access all request headers — `.get(name)` (first match, case-insensitive), `.has(name)`, `.getAll(arena, name)` (all matches), `.all()`, `.count()` |
+| `Headers` | access all request headers — `.get(name)` (first match, case-insensitive), `.has(name)`, `.getAll(arena, name)` (all matches), `.getCombined(arena, name)` (all matches joined with `", "`), `.all()`, `.count()` |
 | `Files` | serve files: `files.file(path)` / `files.dir(root, requested)` (traversal-safe) |
 | `RequestId` | the request's correlation id (validated incoming `X-Request-Id` or generated) — opt-in via `Options.request_id`; see [Request IDs](#request-ids) |
 | `WebSocket` | upgrade a connection to WebSocket via `.onUpgrade(handler)`; see [WebSocket](#websocket) |
@@ -135,7 +135,9 @@ fn echo(h: zax.Headers, a: zax.Alloc) !zax.Response {
 ```
 
 `.get(name)` returns the first match; `.has(name)` tests existence; `.getAll(arena, name)`
-collects every value into an arena-allocated slice; `.all()` / `.count()` expose the full list.
+collects every value into an arena-allocated slice; `.getCombined(arena, name)` joins them
+with `", "` (null when absent, no allocation for a single line), which is how to read a list
+header such as `Accept` that a client may repeat; `.all()` / `.count()` expose the full list.
 
 ### Cookies
 
@@ -288,6 +290,9 @@ try app.use(zax.cors(Api.Context, .{
 answered with `204` and the appropriate `Allow-*` headers; the handler is not
 called.  Because zax runs the global middleware chain even when no `OPTIONS`
 route is registered, preflight **just works** — no need to add `OPTIONS` routes.
+Any other `OPTIONS` request to a path that only has routes for other methods is
+answered by the server: `204` with an `allow` header listing the path's methods (see
+[docs/http-semantics.md](docs/http-semantics.md#options)).
 
 ### Built-in: gzip compression
 
@@ -770,6 +775,7 @@ Configurable via `ServerOptions`:
 | Option | Default | Effect |
 |---|---|---|
 | `max_body_size` | `0` (buffer-bound) | Content-Length over the limit → `413` |
+| `write_buffer_size` | `8192` | response buffer per connection; at least 512 bytes are used, smaller values are raised to that |
 | `read_timeout_ms` | `30000` | full head+body must arrive within this once started → `408` |
 | `idle_timeout_ms` | `60000` | max wait for a request's first byte, on a new or keep-alive connection → connection closed silently |
 
@@ -903,10 +909,13 @@ its own epoll/kqueue loop.)
 **Strict HTTP/1.1 parsing.** Request lines, headers, Host, Content-Length,
 Transfer-Encoding and chunked bodies are parsed strictly on both backends; any
 ambiguity is rejected (400/414/431/501/505) and the connection closed. The full
-rule list is in [docs/http-parsing.md](docs/http-parsing.md).
+rule list is in [docs/http-parsing.md](docs/http-parsing.md). Absolute-form
+targets (`GET http://host/path`) are routed by the URL's path, and its authority
+replaces the `Host` value.
 
 **HTTP/1.1 response semantics.** HEAD (answered by GET routes), 204/304 and
-HTTP/1.0 streams are framed per RFC 9110/9112, every response carries a
+HTTP/1.0 streams are framed per RFC 9110/9112, `OPTIONS` is answered
+automatically (204 + `allow`), every response carries a
 `date`, `Expect: 100-continue` is honoured (other expectations get 417),
 closes linger so a client's unread upload cannot reset the response, and the
 evented backend answers requests sent just before a client's FIN. See
