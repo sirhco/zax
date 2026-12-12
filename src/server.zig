@@ -145,8 +145,11 @@ pub const Options = struct {
     /// by the read buffer. Effective limit = min(max_body_size, read_buffer_size
     /// − head length).
     max_body_size: usize = 0,
-    /// Deadline (ms) to receive a request's full head+body once its first byte
-    /// arrives. Defeats slow-trickle. 0 = no timeout.
+    /// Time (ms) allowed to receive a request's full head+body, as one
+    /// absolute deadline measured from a request's first byte (leading empty
+    /// lines and already-buffered pipelined bytes count). Later bytes do not
+    /// extend it, so a slow trickle cannot hold a connection. Expiry → 408.
+    /// 0 = no timeout.
     read_timeout_ms: u32 = 30_000,
     /// Max wait (ms) for the next request on a keep-alive connection. 0 = none.
     idle_timeout_ms: u32 = 60_000,
@@ -729,15 +732,18 @@ pub fn App(comptime AppState: type) type {
                 // Phase-timer stamps — comptime-elided when trace_latency is off.
                 const t_loop: i96 = if (comptime build_options.trace_latency) nowNs(io) else 0;
 
+                // R16: one absolute deadline for this request's head and body,
+                // armed by readHead when the request's first byte is buffered.
+                var req_deadline: ?Io.Timeout = null;
                 var hs: [request.max_headers]Header = undefined;
-                var parsed = readHead(&cr, &hs, read_to, idle_to) catch |e| {
+                var parsed = readHead(&cr, &hs, &req_deadline, read_to, idle_to) catch |e| {
                     terminalResponse(io, w, e);
                     break;
                 };
 
                 const t_head: i96 = if (comptime build_options.trace_latency) nowNs(io) else 0;
 
-                readBody(&cr, &parsed, self.opts.max_body_size, read_to) catch |e| {
+                readBody(&cr, &parsed, self.opts.max_body_size, req_deadline.?) catch |e| {
                     terminalResponse(io, w, e);
                     break;
                 };
@@ -1131,18 +1137,22 @@ const RequestError = parser.ParseError || error{
     Closed, // -> close, no response
 };
 
-/// Fill until a full head is parsed. The first receive (no bytes yet for this
-/// request) uses the idle deadline; subsequent receives use the read deadline.
-fn readHead(cr: *ConnReader, hs: *[request.max_headers]Header, read_to: Io.Timeout, idle_to: Io.Timeout) RequestError!parser.Parsed {
+/// Fill until a full head is parsed. While no byte of this request is
+/// buffered, a receive waits up to `idle_to` (expiry closes silently). Once
+/// one is (including pipelined leftovers), `deadline` is set to `read_to`
+/// from now as an absolute deadline, and every later receive for this request
+/// (head here, body in readBody) shares it: trickling bytes cannot extend it.
+fn readHead(cr: *ConnReader, hs: *[request.max_headers]Header, deadline: *?Io.Timeout, read_to: Io.Timeout, idle_to: Io.Timeout) RequestError!parser.Parsed {
     // Incremental line-ending scan cursor. readHead runs once per request,
     // after compact(), so the buffer start cannot move under it.
     var scan: usize = 0;
     while (true) {
+        if (deadline.* == null and cr.buffered().len > 0) deadline.* = read_to.toDeadline(cr.io);
         if (parser.parseHeadFrom(cr.buffered(), hs, &scan)) |p| {
             return p;
         } else |err| if (err != error.Incomplete) return err;
-        const waiting_for_first_byte = cr.buffered().len == 0;
-        cr.fill(if (waiting_for_first_byte) idle_to else read_to) catch |e| switch (e) {
+        const waiting_for_first_byte = deadline.* == null;
+        cr.fill(deadline.* orelse idle_to) catch |e| switch (e) {
             error.Timeout => return if (waiting_for_first_byte) error.Closed else error.Timeout,
             // Head larger than the read buffer: 414 or 431 (R4).
             error.BufferFull => return parser.headOverflowError(cr.buffered()),
@@ -1154,17 +1164,17 @@ fn readHead(cr: *ConnReader, hs: *[request.max_headers]Header, read_to: Io.Timeo
 /// Read and attach the request body, framed only by `parsed.framing` (the
 /// parser's single decision). Sets `parsed.body_consumed` so the stream can
 /// advance past the encoded bytes (head_len + body_consumed).
-fn readBody(cr: *ConnReader, parsed: *parser.Parsed, max_body: usize, read_to: Io.Timeout) RequestError!void {
+fn readBody(cr: *ConnReader, parsed: *parser.Parsed, max_body: usize, deadline: Io.Timeout) RequestError!void {
     const clen = switch (parsed.framing) {
         .none => return, // no CL, no TE: empty body
         .length => |n| n,
-        .chunked => return readChunkedBody(cr, parsed, max_body, read_to),
+        .chunked => return readChunkedBody(cr, parsed, max_body, deadline),
     };
     const buf_bound = cr.buf.len - parsed.head_len;
     const limit = if (max_body == 0) buf_bound else @min(max_body, buf_bound);
     if (clen > limit) return error.BodyTooLarge;
     while (cr.buffered().len < parsed.head_len + clen) {
-        cr.fill(read_to) catch |e| switch (e) {
+        cr.fill(deadline) catch |e| switch (e) {
             error.Timeout => return error.Timeout,
             error.BufferFull => return error.BodyTooLarge,
             error.Closed => return error.Closed,
@@ -1176,7 +1186,7 @@ fn readBody(cr: *ConnReader, parsed: *parser.Parsed, max_body: usize, read_to: I
 
 /// Chunked body: decode in place as bytes arrive (`decodeInPlace` is
 /// repeat-safe on a growing buffer).
-fn readChunkedBody(cr: *ConnReader, parsed: *parser.Parsed, max_body: usize, read_to: Io.Timeout) RequestError!void {
+fn readChunkedBody(cr: *ConnReader, parsed: *parser.Parsed, max_body: usize, deadline: Io.Timeout) RequestError!void {
     while (true) {
         const enc = cr.buffered()[parsed.head_len..];
         // max_body bounds the decoded length (0 = unbounded).
@@ -1186,7 +1196,7 @@ fn readChunkedBody(cr: *ConnReader, parsed: *parser.Parsed, max_body: usize, rea
                 parsed.body_consumed = d.consumed;
                 return;
             },
-            .incomplete => cr.fill(read_to) catch |e| switch (e) {
+            .incomplete => cr.fill(deadline) catch |e| switch (e) {
                 error.Timeout => return error.Timeout,
                 error.BufferFull => return error.BodyTooLarge,
                 error.Closed => return error.Closed,
@@ -5257,4 +5267,66 @@ test "response header injection: 500 + close, nothing injected (evented)" {
     try testing.expect(serve_ctx.err == null);
     try testing.expectEqual(@as(usize, 0), failures);
     try testing.expectEqual(@as(usize, 2), cap.count);
+}
+
+// R16: the threaded read deadline is absolute per request. One byte every
+// 100 ms used to reset a per-receive timeout forever (audit item 11); now the
+// 408 arrives read_timeout_ms after the first byte. Port 18404.
+test "timeout: trickled head gets 408 at read_timeout_ms from its first byte (threaded)" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, .{ .read_timeout_ms = 500 });
+    defer app.deinit();
+    try app.get("/ping", pingHandler);
+
+    const port: u16 = 18404;
+    var loop_fut = startTestApp(io, &app, port);
+    // Deferred so a failed expectation still drains the accept loop.
+    defer {
+        app.requestShutdown(io);
+        loop_fut.await(io);
+    }
+
+    var caddr: net.IpAddress = .{ .ip4 = .loopback(port) };
+    var cs = try caddr.connect(io, .{ .mode = .stream });
+    armRecvTimeout(cs.socket.handle);
+    defer cs.close(io);
+    var wb: [16]u8 = undefined;
+    var cw = cs.writer(io, &wb);
+
+    const trickle = "GET /ping HTTP/1.1\r\nHost: x\r\nX-Trickle: " ++ repeat("a", 64);
+    var got: [512]u8 = undefined;
+    var n: usize = 0;
+    var closed = false;
+    const t0 = nowNs(io);
+    for (trickle) |byte| {
+        if (nowNs(io) - t0 > 3_000_000_000) break; // fail fast below if never answered
+        cw.interface.writeByte(byte) catch break;
+        cw.interface.flush() catch break;
+        // ~100 ms between bytes, watching for the server's answer meanwhile.
+        const msg = cs.socket.receiveTimeout(io, got[n..], msTimeout(100)) catch |e| switch (e) {
+            error.Timeout => continue,
+            else => {
+                closed = true;
+                break;
+            },
+        };
+        if (msg.data.len == 0) {
+            closed = true;
+            break;
+        }
+        n += msg.data.len;
+        if (std.mem.indexOf(u8, got[0..n], "\r\n\r\n") != null) break;
+    }
+    if (!closed and std.mem.indexOf(u8, got[0..n], "\r\n\r\n") == null) {
+        const res = try waitServerClose(io, cs.socket, got[n..]);
+        n += res.n;
+    }
+    const ms = @divTrunc(nowNs(io) - t0, 1_000_000);
+    try testing.expect(std.mem.startsWith(u8, got[0..n], "HTTP/1.1 408 "));
+    try testing.expect(std.mem.indexOf(u8, got[0..n], "connection: close\r\n") != null);
+    try testing.expect(ms < 1500);
 }
