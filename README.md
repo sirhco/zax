@@ -886,5 +886,10 @@ both the threaded and evented backends.
 shipped and opt-in; the default backend remains `Io.Threaded`. (Zax's reactor is
 its own epoll/kqueue loop.)
 
+**Strict HTTP/1.1 parsing.** Request lines, headers, Host, Content-Length,
+Transfer-Encoding and chunked bodies are parsed strictly on both backends; any
+ambiguity is rejected (400/414/431/501/505) and the connection closed. The full
+rule list is in [docs/http-parsing.md](docs/http-parsing.md).
+
 A `SIGINT`/`SIGTERM` handler is not auto-installed (`Io.Threaded` uses signals
 for cancellation) — wire one to call `app.requestShutdown(io)`.

@@ -6,6 +6,24 @@ All notable changes to zax are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-11
+
+### Security
+
+- **Request smuggling / desync (both backends).** Body framing is now decided once by the parser (`Parsed.framing`) and read only from that decision. An invalid `Content-Length` (`abc`, `-1`, `+5`, `1_0`, `5, 5`, overflow) used to be ignored, so the body was parsed as the next request; it is now 400. A `Transfer-Encoding` whose final coding is not `chunked` (`gzip`, `xchunked`, `chunked, gzip`) is 400, TE in HTTP/1.0 is 400, and other codings before `chunked` are 501. Header names must be tokens immediately followed by `:` (`Content-Length : 5` was silently a different header), obs-fold lines are rejected, header values may not contain NUL/CR/LF/other control bytes, and a bare CR or LF anywhere in the head is 400. Chunked bodies require strict hex sizes (`+5`, `0_5` were accepted) and valid extensions and trailers.
+- **Response splitting.** A response whose header names are not tokens, or whose header values, `content_type` or `location` contain CR, LF or other control bytes (for example a redirect target taken from user input), is replaced by `500` with an empty body and the connection is closed (`Response.headersValid`).
+- **Host.** HTTP/1.1 requests must carry exactly one valid `Host`; a missing, duplicated or malformed Host is 400.
+- **Threaded slowloris.** On `serve`/`serveTls`, `read_timeout_ms` was reset by every received byte, so a client trickling one byte at a time could hold a connection indefinitely. It is now one absolute deadline measured from a request's first byte (as on the evented backend); expiry is 408.
+
+### Changed
+
+- **`Host` is now required on HTTP/1.1 requests** (RFC 9112 §3.2). Clients and tests that send raw HTTP/1.1 without `Host` now get 400.
+- **New statuses:** 501 for an unknown method token (e.g. `PURGE`, was 400) or an unsupported transfer-coding; 505 for a well-formed non-1.x version (`HTTP/2.0`, was 400); 414 when the request line does not fit in the read buffer (was 431). `HTTP/1.2`-`HTTP/1.9` are now served as HTTP/1.1 (were 400).
+- **Lenient inputs are now rejected** (400): request targets with control bytes or of the wrong form (`GET dump`, `GET *`, CONNECT without `host:port`), extra spaces in the request line, LF-only line endings (previously hung until the read timeout). Leading empty lines before the request line are now skipped (were 400). Every rule and its status is listed in [docs/http-parsing.md](docs/http-parsing.md).
+- `parser.ParseError` gained `UnknownTransferCoding`, `UriTooLong`, `InvalidTarget`, `InvalidHost`, `InvalidFraming` and `BareLineFeed`; exhaustive switches over it need the new arms. `UnknownMethod` now means a valid token that is not a known method, and `UnsupportedVersion` a well-formed non-1.x version. `reactor_conn.RequestError` is now `parser.ParseError || error{ BodyTooLarge, MalformedBody }` (`Malformed` and `HeaderFieldsTooLarge` are gone).
+- `Request.contentLength()` returns a value only for exactly one 1*DIGIT `Content-Length`; `Request.isChunked()` is true only when the last coding of the first TE field is `chunked`. The server no longer uses either.
+- Additive API: `zax.syntax` (RFC 9110 grammar predicates), `zax.Framing`, `request.framingOf`/`framingFrom`, `parser.parseHeadFrom`, `parser.statusFor`, `parser.headOverflowError`, `Parsed.framing`, `Response.headersValid`, `Response.invalidHeaders` and `Response.close_connection`.
+
 ## [0.21.0] - 2026-12-11
 
 ### Added
