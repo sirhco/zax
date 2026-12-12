@@ -5496,6 +5496,33 @@ fn semOwnDate() Response {
     return .{ .body = "d", .headers = &.{.{ .name = "Date", .value = "Mon, 01 Jan 2024 00:00:00 GMT" }} };
 }
 
+/// Calls into the /pull and /push producers, and runs of the /echo handler.
+var sem_producer_calls = std.atomic.Value(usize).init(0);
+var sem_echo_runs = std.atomic.Value(usize).init(0);
+
+fn semPullNext(c: *TwoChunks, buf: []u8) response.PullResult {
+    _ = sem_producer_calls.fetchAdd(1, .monotonic);
+    return twoChunksNext(c, buf);
+}
+fn semPull(a: Alloc) !Response {
+    const c = try a.value.create(TwoChunks);
+    c.* = .{ .n = 2 };
+    return Response.streamPull(TwoChunks, c, semPullNext, "text/plain");
+}
+fn semPushWrite(c: *const Lines, w: *Io.Writer) anyerror!void {
+    _ = sem_producer_calls.fetchAdd(1, .monotonic);
+    return writeLines(c, w);
+}
+fn semPush(a: Alloc) !Response {
+    const c = try a.value.create(Lines);
+    c.* = .{ .n = 3 };
+    return Response.stream(Lines, c, semPushWrite, "text/plain");
+}
+fn semEcho(b: Bytes) Response {
+    _ = sem_echo_runs.fetchAdd(1, .monotonic);
+    return echoBody(b);
+}
+
 const sem_opts: Options = .{ .read_buffer_size = 4096, .max_body_size = 1024 };
 
 /// Observer records for the R10 assertions (written by the server's threads,
@@ -5525,11 +5552,11 @@ const SemObs = struct {
 
 fn semRoutes(app: *TestApp, obs: *SemObs) !void {
     try app.get("/ping", pingHandler);
-    try app.post("/echo", echoBody);
+    try app.post("/echo", semEcho);
     try app.get("/nocontent", semNoContent);
     try app.get("/etag", semNotModified);
-    try app.get("/pull", twoChunksPullHandler);
-    try app.get("/push", streamHandler);
+    try app.get("/pull", semPull);
+    try app.get("/push", semPush);
     try app.get("/date", semOwnDate);
     try app.observe(.{ .context = obs, .func = SemObs.func });
 }
@@ -5584,37 +5611,47 @@ fn semDateOk(head: []const u8) bool {
 /// The last exchange's bytes, for failure diagnostics (test thread only).
 var sem_last: [800]u8 = undefined;
 var sem_last_len: usize = 0;
+/// Whether the last exchange ended in EOF, i.e. the server closed, rather than
+/// in a reset or the client's receive timeout.
+var sem_last_eof: bool = false;
 
 fn semRemember(got: []const u8) void {
     sem_last_len = @min(got.len, sem_last.len);
     @memcpy(sem_last[0..sem_last_len], got[0..sem_last_len]);
 }
 
+/// Read `buf[n..]` to EOF; record and return the whole exchange.
+fn semFinish(fd: i32, buf: []u8, n: usize) []u8 {
+    const rest = semRecvAllErr(fd, buf[n..]);
+    sem_last_eof = !rest.reset;
+    const got = buf[0 .. n + rest.data.len];
+    semRemember(got);
+    return got;
+}
+
 /// Connect, send `raw`, read to EOF.
 fn semExchange(port: u16, raw: []const u8, buf: []u8) []u8 {
     sem_last_len = 0;
+    sem_last_eof = false;
     const fd = sevSocket() catch return buf[0..0];
     defer sevCloseFd(fd);
     if (!sevConnect(fd, port)) return buf[0..0];
     sevWrite(fd, raw) catch {};
-    const got = sevRecvAll(fd, buf);
-    semRemember(got);
-    return got;
+    return semFinish(fd, buf, 0);
 }
 
 /// Like `semExchange` for a terminal error: read the one response, then
 /// half-close like a real client (ends the server's R6 linger), then to EOF.
 fn semExchangeFin(port: u16, raw: []const u8, buf: []u8) []u8 {
     sem_last_len = 0;
+    sem_last_eof = false;
     const fd = sevSocket() catch return buf[0..0];
     defer sevCloseFd(fd);
     if (!sevConnect(fd, port)) return buf[0..0];
     sevWrite(fd, raw) catch {};
     const first = sevRecvFull(fd, buf);
     sevShutdownSend(fd);
-    const got = buf[0 .. first.len + sevRecvAll(fd, buf[first.len..]).len];
-    semRemember(got);
-    return got;
+    return semFinish(fd, buf, first.len);
 }
 
 fn semRecvTimeoutMs(fd: i32, ms: u32) void {
@@ -5684,6 +5721,7 @@ const sem_rows = [_]SemRow{
     .{ .name = "head_pull_then_get", .run = struct {
         fn f(port: u16) bool {
             var buf: [4096]u8 = undefined;
+            const calls = sem_producer_calls.load(.monotonic);
             const got = semExchange(port, "HEAD /pull HTTP/1.1\r\nHost: x\r\n\r\nGET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &buf);
             const head = semHead(got);
             const rest = got[head.len..];
@@ -5691,23 +5729,40 @@ const sem_rows = [_]SemRow{
                 semCount(head, "transfer-encoding") == 0 and semCount(head, "content-type") == 1 and
                 semHas(head, "\r\nconnection: keep-alive\r\n") and semDateOk(head) and
                 std.mem.startsWith(u8, rest, "HTTP/1.1 200 ") and std.mem.endsWith(u8, rest, "\r\n\r\npong") and
-                std.mem.count(u8, got, "HTTP/1.1 ") == 2;
+                std.mem.count(u8, got, "HTTP/1.1 ") == 2 and sem_producer_calls.load(.monotonic) == calls;
         }
     }.f },
     // R1 rule 2 on a push stream (the evented push path must honour it too).
     .{ .name = "head_push_then_get", .run = struct {
         fn f(port: u16) bool {
             var buf: [4096]u8 = undefined;
+            const calls = sem_producer_calls.load(.monotonic);
             const got = semExchange(port, "HEAD /push HTTP/1.1\r\nHost: x\r\n\r\nGET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &buf);
             const head = semHead(got);
             const rest = got[head.len..];
             return std.mem.startsWith(u8, got, "HTTP/1.1 200 ") and semCount(head, "content-length") == 0 and
                 semCount(head, "transfer-encoding") == 0 and semHas(head, "\r\nconnection: keep-alive\r\n") and
                 semDateOk(head) and std.mem.startsWith(u8, rest, "HTTP/1.1 200 ") and
-                std.mem.endsWith(u8, rest, "\r\n\r\npong") and std.mem.count(u8, got, "HTTP/1.1 ") == 2;
+                std.mem.endsWith(u8, rest, "\r\n\r\npong") and std.mem.count(u8, got, "HTTP/1.1 ") == 2 and
+                sem_producer_calls.load(.monotonic) == calls;
         }
     }.f },
-    // R1 rule 4: an HTTP/1.0 keep-alive stream is close-delimited, never chunked.
+    // The same routes do run their producers for GET (so the counter counts).
+    .{ .name = "get_streams_run_producers", .run = struct {
+        fn f(port: u16) bool {
+            var buf: [4096]u8 = undefined;
+            for ([_][]const u8{ "/pull", "/push" }) |path| {
+                const calls = sem_producer_calls.load(.monotonic);
+                var raw: [128]u8 = undefined;
+                const req = std.fmt.bufPrint(&raw, "GET {s} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", .{path}) catch return false;
+                if (!std.mem.startsWith(u8, semExchange(port, req, &buf), "HTTP/1.1 200 ")) return false;
+                if (sem_producer_calls.load(.monotonic) == calls) return false;
+            }
+            return true;
+        }
+    }.f },
+    // R1 rule 4: an HTTP/1.0 keep-alive stream is close-delimited, never chunked;
+    // only the server's close ends the body.
     .{ .name = "http10_keepalive_pull_stream", .run = struct {
         fn f(port: u16) bool {
             var buf: [4096]u8 = undefined;
@@ -5715,7 +5770,7 @@ const sem_rows = [_]SemRow{
             const head = semHead(got);
             return std.mem.startsWith(u8, got, "HTTP/1.1 200 ") and semCount(head, "transfer-encoding") == 0 and
                 semCount(head, "content-length") == 0 and semHas(head, "\r\nconnection: close\r\n") and
-                semDateOk(head) and std.mem.eql(u8, got[head.len..], "onetwo");
+                semDateOk(head) and std.mem.eql(u8, got[head.len..], "onetwo") and sem_last_eof;
         }
     }.f },
     .{ .name = "http10_keepalive_push_stream", .run = struct {
@@ -5725,7 +5780,7 @@ const sem_rows = [_]SemRow{
             const head = semHead(got);
             return std.mem.startsWith(u8, got, "HTTP/1.1 200 ") and semCount(head, "transfer-encoding") == 0 and
                 semCount(head, "content-length") == 0 and semHas(head, "\r\nconnection: close\r\n") and
-                semDateOk(head) and std.mem.eql(u8, got[head.len..], "line0\nline1\nline2\n");
+                semDateOk(head) and std.mem.eql(u8, got[head.len..], "line0\nline1\nline2\n") and sem_last_eof;
         }
     }.f },
     // R2: a 405's Allow lists HEAD whenever it lists GET, and always OPTIONS.
@@ -5763,7 +5818,8 @@ const sem_rows = [_]SemRow{
         fn f(port: u16) bool {
             var buf: [4096]u8 = undefined;
             const got = semExchange(port, "GET /pull HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &buf);
-            return std.mem.startsWith(u8, got, "HTTP/1.1 200 ") and semDateOk(semHead(got));
+            return std.mem.startsWith(u8, got, "HTTP/1.1 200 ") and semDateOk(semHead(got)) and
+                std.mem.endsWith(u8, got, "\r\n\r\nonetwo") and sem_last_eof;
         }
     }.f },
     // R3: a handler-set Date is the only one sent.
@@ -5799,6 +5855,14 @@ const sem_rows = [_]SemRow{
             return ok;
         }
     }.f },
+    // R5: one 100 for a chunked body, however many reads the body takes.
+    .{ .name = "expect_100_chunked_two_writes", .run = struct {
+        fn f(port: u16) bool {
+            const runs = sem_echo_runs.load(.monotonic);
+            return continueOnce(port, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n", &.{ "5\r\nhel", "lo\r\n0\r\n\r\n" }, "hello") and
+                sem_echo_runs.load(.monotonic) == runs + 1;
+        }
+    }.f },
     // R5: an oversized Content-Length gets 413 with no 100 first.
     .{ .name = "expect_oversized_413", .run = struct {
         fn f(port: u16) bool {
@@ -5812,10 +5876,12 @@ const sem_rows = [_]SemRow{
     .{ .name = "expect_foo_417", .run = struct {
         fn f(port: u16) bool {
             var buf: [4096]u8 = undefined;
+            const runs = sem_echo_runs.load(.monotonic);
             const got = semExchangeFin(port, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: foo\r\n\r\nhello", &buf);
             const head = semHead(got);
             return std.mem.startsWith(u8, got, "HTTP/1.1 417 ") and semHas(head, "\r\nconnection: close\r\n") and
-                semDateOk(head) and std.mem.count(u8, got, "HTTP/1.1 ") == 1 and std.mem.indexOf(u8, got, "hello") == null;
+                semDateOk(head) and std.mem.count(u8, got, "HTTP/1.1 ") == 1 and std.mem.indexOf(u8, got, "hello") == null and
+                sem_echo_runs.load(.monotonic) == runs;
         }
     }.f },
 };
@@ -6258,16 +6324,18 @@ test "lingering close: unread input before a FIN does not reset the response (ev
 
 const idle_opts: Options = .{ .idle_timeout_ms = 300, .read_timeout_ms = 5000 };
 
-/// R8: a connection that sends nothing reads EOF with 0 bytes within 1 s.
+/// R8: a connection that sends nothing reads EOF with 0 bytes once the 300 ms
+/// idle timeout is over: not before 250 ms (timed from before the connect, so
+/// the server's clock cannot have started earlier) and within 1 s.
 fn runIdleCase(port: u16, backend: []const u8) bool {
     const fd = sevSocket() catch return false;
     defer sevCloseFd(fd);
-    if (!sevConnect(fd, port)) return false;
     const t0 = conn_mod.monotonicNow();
+    if (!sevConnect(fd, port)) return false;
     var buf: [1024]u8 = undefined;
     const res = semRecvAllErr(fd, &buf);
     const ms = @divTrunc(conn_mod.monotonicNow() - t0, std.time.ns_per_ms);
-    const ok = res.data.len == 0 and !res.reset and ms < 1000;
+    const ok = res.data.len == 0 and !res.reset and ms >= 250 and ms < 1000;
     if (!ok) std.debug.print("idle e2e [{s}]: {d} ms, reset={} got {f}\n", .{ backend, ms, res.reset, std.ascii.hexEscape(res.data, .lower) });
     return ok;
 }
@@ -6577,6 +6645,7 @@ const proto_rows = [_]ProtoRow{
     // R9: a 426 says what to upgrade to.
     .{ .name = "ws_plain_get_426", .raw = "GET /ws" ++ proto_tail, .status = "426", .has = &.{ "upgrade: websocket", "connection: Upgrade", "connection: close" }, .count = &.{ .{ .name = "upgrade", .n = 1 }, .{ .name = "connection", .n = 2 } }, .errors = 1 },
     .{ .name = "ws_426_own_upgrade", .raw = "GET /ws-own" ++ proto_tail, .status = "426", .has = &.{"Upgrade: websocket, x/1"}, .count = &.{ .{ .name = "upgrade", .n = 1 }, .{ .name = "connection", .n = 1 } }, .errors = 1 },
+    .{ .name = "ws_head_with_handshake", .raw = "HEAD /ws HTTP/1.1\r\nHost: x\r\n" ++ proto_ws_headers ++ "Connection: close\r\n\r\n", .status = "426", .has = &.{"upgrade: websocket"}, .body = "", .errors = 1 },
     .{ .name = "ws_rendered_as_400", .raw = "GET /ws-400" ++ proto_tail, .status = "400", .count = &.{ .{ .name = "upgrade", .n = 0 }, .{ .name = "connection", .n = 1 } }, .errors = 1 },
     .{ .name = "ws_status_rewritten", .raw = "GET /ws-rewrite HTTP/1.1\r\nHost: x\r\nX-Rewrite: 1\r\n" ++ proto_ws_headers ++ "\r\n", .then = proto_ws_close, .status = "101" },
     // R11: malformed transfer-coding names and chunk-size lines.
@@ -6599,6 +6668,7 @@ fn protoMismatch(row: ProtoRow, got: []const u8, errors: usize) ?[]const u8 {
     for (row.count) |c| if (semCount(head, c.name) != c.n) return c.name;
     if (row.body) |b| if (!std.mem.eql(u8, got[head.len..], b)) return "body";
     if (errors != row.errors) return "on_error calls";
+    if (!sem_last_eof) return "end (no EOF)";
     return null;
 }
 
@@ -6607,6 +6677,7 @@ fn protoMismatch(row: ProtoRow, got: []const u8, errors: usize) ?[]const u8 {
 fn protoExchange(port: u16, row: ProtoRow, buf: []u8) []u8 {
     if (row.fin) return semExchangeFin(port, row.raw, buf);
     if (row.then.len == 0) return semExchange(port, row.raw, buf);
+    sem_last_eof = false;
     const fd = sevSocket() catch return buf[0..0];
     defer sevCloseFd(fd);
     if (!sevConnect(fd, port)) return buf[0..0];
@@ -6614,7 +6685,7 @@ fn protoExchange(port: u16, row: ProtoRow, buf: []u8) []u8 {
     sevWrite(fd, row.raw) catch {};
     const first = sevRecvFull(fd, buf);
     _ = semSendNoSig(fd, row.then);
-    return buf[0 .. first.len + sevRecvAll(fd, buf[first.len..]).len];
+    return semFinish(fd, buf, first.len);
 }
 
 fn runProtoTable(rows: []const ProtoRow, port: u16, backend: []const u8) usize {
@@ -6640,6 +6711,7 @@ fn runProtoRows(port: u16, backend: []const u8) usize {
 /// `want` as its body.
 fn continueOnce(port: u16, head: []const u8, parts: []const []const u8, want: []const u8) bool {
     sem_last_len = 0;
+    sem_last_eof = false;
     const fd = sevSocket() catch return false;
     defer sevCloseFd(fd);
     if (!sevConnect(fd, port)) return false;
@@ -6649,9 +6721,8 @@ fn continueOnce(port: u16, head: []const u8, parts: []const []const u8, want: []
     var buf: [4096]u8 = undefined;
     const n1 = semRecvAtLeast(fd, &buf, interim.len).len;
     for (parts) |p| sevWrite(fd, p) catch {};
-    const rest = sevRecvAll(fd, buf[n1..]);
-    semRemember(buf[0 .. n1 + rest.len]);
-    return std.mem.eql(u8, buf[0..n1], interim) and std.mem.startsWith(u8, rest, "HTTP/1.1 200 ") and
+    const rest = semFinish(fd, &buf, n1)[n1..];
+    return sem_last_eof and std.mem.eql(u8, buf[0..n1], interim) and std.mem.startsWith(u8, rest, "HTTP/1.1 200 ") and
         std.mem.count(u8, rest, "HTTP/1.1 ") == 1 and std.mem.eql(u8, rest[semHead(rest).len..], want);
 }
 
@@ -6708,4 +6779,44 @@ test "http protocol: a tiny write_buffer_size still serves (threaded)" {
 test "http protocol: a tiny write_buffer_size still serves (evented)" {
     if (!evented_supported) return error.SkipZigTest;
     try protoSmallTest(18463, true);
+}
+
+// ---------------------------------------------------------------------------
+// Lingering close over TLS. Port 18464.
+// ---------------------------------------------------------------------------
+
+/// Upload a body the server has already refused, then read: the whole 413,
+/// close_notify, and a TCP EOF rather than a reset.
+fn tlsLingerCase(io: Io, port: u16) !void {
+    const c = try TlsTestClient.connect(io, port, .{ .strict_close_notify = true });
+    defer c.deinit(io);
+    semNoSigpipe(c.stream.socket.handle);
+    try c.send("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 32768\r\n\r\n");
+    const piece = repeat("u", 4096);
+    for (0..8) |_| try c.send(piece);
+    var out: [1024]u8 = undefined;
+    const got = readResp(c.reader(), &out);
+    try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 413 "));
+    try testing.expect(semHas(got, "\r\nconnection: close\r\n"));
+    try testing.expectEqual(semHead(got).len, got.len);
+    var tail: [64]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), try c.conn.read(&tail));
+    try testing.expectError(error.EndOfStream, c.sock_r.interface.takeByte());
+}
+
+test "tls: lingering close, 413 mid-upload is read in full, then a clean EOF" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, linger_opts);
+    defer app.deinit();
+    try app.post("/echo", echoBody);
+
+    const port: u16 = 18464;
+    var loop_fut = try startTlsTestApp(io, &app, port, tls_fx.ec_pem);
+    const result = tlsLingerCase(io, port);
+    app.requestShutdown(io);
+    loop_fut.await(io);
+    try result;
 }
