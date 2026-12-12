@@ -163,7 +163,8 @@ pub fn isAuthorityForm(s: []const u8) bool {
 
 /// absolute-form (RFC 9112 §3.2.2): scheme "://" ..., with
 /// scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ). Only the scheme
-/// prefix is checked; the target's bytes are validated separately.
+/// prefix is checked; the target's bytes are validated separately. The parser
+/// does not use this: it accepts only what the stricter `splitAbsoluteForm` does.
 pub fn isAbsoluteForm(s: []const u8) bool {
     const sep = std.mem.indexOf(u8, s, "://") orelse return false;
     if (sep == 0 or !std.ascii.isAlphabetic(s[0])) return false;

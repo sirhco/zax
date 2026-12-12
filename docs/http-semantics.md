@@ -61,7 +61,9 @@ The first two run as the end of the global middleware chain, and what the chain
 returns is sent as is: `cors` still answers preflights, and a response a
 middleware makes itself gets no `allow`. An error from the chain is rendered like
 any other; `on_error` is not called for the automatic answer. An OPTIONS route
-registered by the app takes priority.
+registered on the same pattern takes priority. A catch-all OPTIONS route
+(`/*path`) does not: a path that matches a more specific route without OPTIONS
+still gets the automatic answer.
 
 ## WebSocket upgrades
 

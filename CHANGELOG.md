@@ -15,11 +15,12 @@ All notable changes to zax are documented here. The format is based on
 
 ### Changed
 
-- **Absolute-form targets are routed by the URL.** For `GET http://host/path?q`, `Request.path` and `Request.query` come from the URL and the `Host` value is the URL's authority (RFC 9112 §3.2.2); `Request.target` keeps the raw text. These requests usually got 404; an app where a param route, a catch-all or a fallback matched the raw target now sees the real path and host. Schemes other than `http`/`https` and an empty or invalid authority (including userinfo) are now 400.
+- **Absolute-form targets are routed by the URL.** For `GET http://host/path?q`, `Request.path` and `Request.query` come from the URL and the `Host` value is the URL's authority (RFC 9112 §3.2.2); `Request.target` keeps the raw text. These requests usually got 404; an app where a param route, a catch-all or a fallback matched the raw target now sees the real path and host. Schemes other than `http`/`https` and an empty or invalid authority (including userinfo) are now 400. **Access checks must use `Request.path`, not `Request.target`:** an absolute-form target does not start with `/`, so middleware that guards a prefix such as `/admin` on `target` lets `GET http://host/admin` through to the route.
 - **Automatic OPTIONS.** A path without an OPTIONS route now answers OPTIONS with 204 and `allow` (it was 405), after the global middleware, without calling `on_error`. `OPTIONS *` is 204 without `allow`; it was 404, or reached a one-segment param route, a catch-all or the fallback with path `*`, which no longer happens. `allow` always lists `OPTIONS`, in 405 responses too.
-- **The server owns the framing headers.** A handler-set `content-length` or `transfer-encoding` is ignored on every response, including a `content-length` set for the HEAD of a stream (it was sent in addition to the server's own). A `content-type` in `Response.headers` now replaces `Response.content_type` instead of being sent as a second line.
+- **The server owns the framing headers.** A handler-set `content-length` or `transfer-encoding` is ignored on every response (on buffered responses it was sent in addition to the server's own `content-length`), including a `content-length` set for the HEAD of a stream. A `content-type` in `Response.headers` now replaces `Response.content_type` instead of being sent as a second line.
 - A WebSocket handshake with more than one `Sec-WebSocket-Key` or `Sec-WebSocket-Version` line gets 426.
 - `write_buffer_size` below 512 is raised to 512 on both backends.
+- Unit tests that pass a fake request to `WebSocket.fromContext`, `compress` or `etag` need the new `Request` helpers on it (`headerHasToken`, `headerValues`, `headerCombined`), or a real `Request`.
 
 ### Fixed
 

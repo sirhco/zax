@@ -5855,7 +5855,7 @@ const sem_rows = [_]SemRow{
             return ok;
         }
     }.f },
-    // R5: one 100 for a chunked body, however many reads the body takes.
+    // R5: one 100 for a chunked body sent in two writes (they may arrive in one read).
     .{ .name = "expect_100_chunked_two_writes", .run = struct {
         fn f(port: u16) bool {
             const runs = sem_echo_runs.load(.monotonic);
@@ -6596,6 +6596,7 @@ const proto_ws_headers = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSo
 const proto_ws_close = "\x88\x80\x00\x00\x00\x00";
 const proto_allow_get = "allow: GET, HEAD, OPTIONS";
 const proto_no_allow: []const ProtoCount = &.{.{ .name = "allow", .n = 0 }};
+const proto_star_options: []const ProtoCount = &.{ .{ .name = "allow", .n = 0 }, .{ .name = "content-length", .n = 0 }, .{ .name = "content-type", .n = 0 } };
 const proto_auto_options: []const ProtoCount = &.{ .{ .name = "allow", .n = 1 }, .{ .name = "content-length", .n = 0 }, .{ .name = "content-type", .n = 0 } };
 
 const proto_rows = [_]ProtoRow{
@@ -6616,7 +6617,7 @@ const proto_rows = [_]ProtoRow{
     // R3: the URL's authority is the host.
     .{ .name = "abs_host_replaced", .raw = "GET http://Real.example:81/host" ++ proto_tail, .status = "200", .body = "Real.example:81" },
     .{ .name = "abs_host_added_10", .raw = "GET http://h10/host HTTP/1.0\r\n\r\n", .status = "200", .body = "h10" },
-    .{ .name = "abs_host_missing_11", .raw = "GET http://h/host HTTP/1.1\r\nConnection: close\r\n\r\n", .status = "400", .fin = true },
+    .{ .name = "abs_host_missing_11", .raw = "GET http://h/host HTTP/1.1\r\nConnection: close\r\n\r\n", .status = "400", .has = &.{"connection: close"}, .fin = true },
     .{ .name = "origin_host_kept", .raw = "GET /host" ++ proto_tail, .status = "200", .body = "x" },
     // R4: Connection, Upgrade over several lines.
     .{ .name = "conn_ka_then_close", .raw = "GET /ping HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n", .status = "200", .has = &.{"connection: close"}, .body = "pong" },
@@ -6629,7 +6630,7 @@ const proto_rows = [_]ProtoRow{
     // R7: automatic OPTIONS.
     .{ .name = "options_path", .raw = "OPTIONS /ping" ++ proto_tail, .status = "204", .has = &.{proto_allow_get}, .count = proto_auto_options, .body = "" },
     .{ .name = "options_post_only", .raw = "OPTIONS /echo" ++ proto_tail, .status = "204", .has = &.{"allow: POST, OPTIONS"}, .count = proto_auto_options, .body = "" },
-    .{ .name = "options_star", .raw = "OPTIONS *" ++ proto_tail, .status = "204", .count = proto_no_allow, .body = "" },
+    .{ .name = "options_star", .raw = "OPTIONS *" ++ proto_tail, .status = "204", .count = proto_star_options, .body = "" },
     .{ .name = "options_unknown_fallback", .raw = "OPTIONS /no/such" ++ proto_tail, .status = "404", .count = proto_no_allow, .body = "fallback" },
     .{ .name = "options_user_route", .raw = "OPTIONS /own" ++ proto_tail, .status = "200", .count = proto_no_allow, .body = "own options" },
     .{ .name = "options_cors_preflight", .raw = "OPTIONS /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\nOrigin: https://a.com\r\nAccess-Control-Request-Method: GET\r\n\r\n", .status = "204", .has = &.{"access-control-allow-origin: *"}, .count = &.{ .{ .name = "allow", .n = 0 }, .{ .name = "access-control-allow-methods", .n = 1 } } },
@@ -6638,7 +6639,7 @@ const proto_rows = [_]ProtoRow{
     .{ .name = "options_mw_short_405", .raw = "OPTIONS /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\nX-Short: 405\r\n\r\n", .status = "405", .count = proto_no_allow },
     .{ .name = "options_star_mw_short", .raw = "OPTIONS * HTTP/1.1\r\nHost: x\r\nConnection: close\r\nX-Short: 405\r\n\r\n", .status = "405", .count = proto_no_allow },
     .{ .name = "options_mw_error", .raw = "OPTIONS /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\nX-Fail: 1\r\n\r\n", .status = "403", .count = proto_no_allow, .errors = 1 },
-    .{ .name = "options_star_mw_error", .raw = "OPTIONS * HTTP/1.1\r\nHost: x\r\nConnection: close\r\nX-Fail: 1\r\n\r\n", .status = "403", .errors = 1 },
+    .{ .name = "options_star_mw_error", .raw = "OPTIONS * HTTP/1.1\r\nHost: x\r\nConnection: close\r\nX-Fail: 1\r\n\r\n", .status = "403", .count = proto_no_allow, .errors = 1 },
     .{ .name = "405_allow_lists_options", .raw = "DELETE /ping" ++ proto_tail, .status = "405", .has = &.{proto_allow_get}, .errors = 1 },
     // R8: the server owns the framing headers; one content-type.
     .{ .name = "framing_headers_once", .raw = "GET /framed" ++ proto_tail, .status = "200", .has = &.{ "content-length: 4", "content-type: text/csv" }, .count = &.{ .{ .name = "content-length", .n = 1 }, .{ .name = "transfer-encoding", .n = 0 }, .{ .name = "content-type", .n = 1 } }, .body = "a,b\n" },
@@ -6649,8 +6650,8 @@ const proto_rows = [_]ProtoRow{
     .{ .name = "ws_rendered_as_400", .raw = "GET /ws-400" ++ proto_tail, .status = "400", .count = &.{ .{ .name = "upgrade", .n = 0 }, .{ .name = "connection", .n = 1 } }, .errors = 1 },
     .{ .name = "ws_status_rewritten", .raw = "GET /ws-rewrite HTTP/1.1\r\nHost: x\r\nX-Rewrite: 1\r\n" ++ proto_ws_headers ++ "\r\n", .then = proto_ws_close, .status = "101" },
     // R11: malformed transfer-coding names and chunk-size lines.
-    .{ .name = "te_name_not_token", .raw = "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: g@zip, chunked\r\n\r\n0\r\n\r\n", .status = "400", .fin = true },
-    .{ .name = "chunk_ext_trailing_space", .raw = "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5;a \r\nhello\r\n0\r\n\r\n", .status = "400", .fin = true },
+    .{ .name = "te_name_not_token", .raw = "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: g@zip, chunked\r\n\r\n0\r\n\r\n", .status = "400", .has = &.{"connection: close"}, .fin = true },
+    .{ .name = "chunk_ext_trailing_space", .raw = "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5;a \r\nhello\r\n0\r\n\r\n", .status = "400", .has = &.{"connection: close"}, .fin = true },
     .{ .name = "chunk_ext_space_before_semicolon", .raw = "POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5;a ;b\r\nhello\r\n0\r\n\r\n", .status = "200", .body = "hello" },
 };
 

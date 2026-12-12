@@ -30,7 +30,8 @@ pub fn Context(comptime AppState: type) type {
         secure: bool = false,
         /// The `allow` value of the server's automatic OPTIONS answer. Set by the
         /// server only while it answers OPTIONS for a path with no OPTIONS
-        /// route; null otherwise, including for `OPTIONS *`.
+        /// route; null otherwise, including for `OPTIONS *`, and when the value
+        /// could not be allocated.
         auto_allow: ?[]const u8 = null,
     };
 }

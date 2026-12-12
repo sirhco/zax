@@ -70,7 +70,7 @@ once while online.
 Run a second, plain app on port 80 whose only job is a 301 to the HTTPS origin
 (a middleware short-circuits every request; the fallback makes it run for
 unmatched paths too). The redirect uses a fixed canonical host, never the
-client's `Host` header, and only an origin-form path:
+client's `Host` header, with the request's path and query:
 
 ```zig
 const Redirect = zax.App(void);
@@ -78,10 +78,11 @@ const Redirect = zax.App(void);
 const canonical_host = "example.com";
 
 fn toHttps(ctx: *const Redirect.Context, _: *Redirect.Next) anyerror!zax.Response {
-    // Origin-form only: an absolute-form ("http://...") or "*" target becomes "/".
-    const t = ctx.req.target;
-    const path = if (t.len > 0 and t[0] == '/') t else "/";
-    const loc = try std.fmt.allocPrint(ctx.arena, "https://" ++ canonical_host ++ "{s}", .{path});
+    // Not `target`: for an absolute-form request that is the whole "http://..." URL.
+    // A path that does not start with '/' ("*", or CONNECT's host:port) becomes "/".
+    const path = if (std.mem.startsWith(u8, ctx.req.path, "/")) ctx.req.path else "/";
+    const sep = if (ctx.req.query.len > 0) "?" else "";
+    const loc = try std.fmt.allocPrint(ctx.arena, "https://" ++ canonical_host ++ "{s}{s}{s}", .{ path, sep, ctx.req.query });
     return zax.Response.fromStatus(.moved_permanently).withHeader(ctx.arena, "location", loc);
 }
 fn unreachableHandler() zax.Response {

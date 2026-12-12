@@ -62,6 +62,10 @@ ever parsed as another request.
 
 ## Notes
 
+- Access checks (in middleware or handlers) must use `Request.path`, not
+  `Request.target`. An absolute-form target does not start with `/`, so a check for
+  the prefix `/admin` on `target` misses `GET http://host/admin`, which is routed to
+  `/admin`.
 - `Connection`, `Upgrade`, `Accept-Encoding` and `If-None-Match` are lists that may be
   repeated over several lines (RFC 9110 §5.3); zax reads all of them. For
   `Connection`, `close` on any line wins, then `keep-alive` on any line, then the

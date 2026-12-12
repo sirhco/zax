@@ -632,7 +632,7 @@ test "fuzz: parseHead never panics; accepted heads satisfy the strict invariants
                 try testing.expect(syntax.isFieldValue(h.value));
             }
             try testing.expect(p.request.path[0] == '/' or p.request.method == .CONNECT or
-                std.mem.eql(u8, p.request.path, "*"));
+                (p.request.method == .OPTIONS and std.mem.eql(u8, p.request.path, "*")));
             try testing.expectEqual(try request.framingOf(p.request.headers, p.request.version_minor), p.framing);
         }
     }.one, .{

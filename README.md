@@ -217,7 +217,9 @@ fn requestId(ctx: *const Api.Context, next: *Api.Next) anyerror!zax.Response {
 try app.use(&requestId);
 ```
 
-Middleware run after routing, so `404`/`405` short-circuit before the chain.
+Middleware run after routing, so `404`/`405` short-circuit before the chain. The
+exceptions are a [fallback](#fallback) and the server's automatic `OPTIONS` answer
+(`204`): both run through the global chain.
 
 ### Per-route middleware
 
@@ -546,8 +548,9 @@ try app.get("/metrics", metricsHandler);
 ## Fallback
 
 Register a handler for requests that match no route — a custom 404 or an SPA
-index fallback. It runs through the global middleware chain (not-found only;
-method-not-allowed still returns 405):
+index fallback. It runs through the global middleware chain (not-found only: a
+path that has routes only for other methods still returns 405, or the automatic
+204 for `OPTIONS`):
 
 ```zig
 fn notFound() zax.Response { return zax.Response.fromStatus(.not_found); }
