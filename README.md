@@ -581,7 +581,8 @@ try app.get("/assets/*path", serveAsset);
   framing); the arena is reset between requests and the read buffer reused via
   `toss`/`rebase`. Honors `Connection`. Inbound `Transfer-Encoding: chunked`
   request bodies are decoded (bounded by `max_body_size`); streamed responses use
-  chunked framing to keep the connection alive on HTTP/1.1 persistent clients.
+  chunked framing to keep the connection alive on HTTP/1.1 persistent clients
+  (except push streams on the evented backend, which close it).
 - **`TCP_NODELAY` on every connection.** Nagle's algorithm is disabled so small
   responses are sent immediately instead of being held for the peer's delayed
   ACK (~40 ms) — standard for low-latency HTTP servers.
@@ -693,7 +694,9 @@ A streamed response writes its body incrementally to the connection; the `ctx`
 must be arena-allocated. Useful for large or generated bodies. On HTTP/1.1
 persistent clients the body is framed with **`Transfer-Encoding: chunked`** and
 the connection is kept alive; HTTP/1.0, `Connection: close`, or a keep-alive-
-disabled server fall back to connection-close framing.
+disabled server fall back to connection-close framing. Exception: on the evented
+backend `stream` and `sse` are buffered whole and close the connection (500
+if the output does not fit the write buffer); use `streamPull`/`ssePull` there.
 
 ```zig
 const Lines = struct { n: usize };
@@ -768,11 +771,12 @@ Configurable via `ServerOptions`:
 |---|---|---|
 | `max_body_size` | `0` (buffer-bound) | Content-Length over the limit → `413` |
 | `read_timeout_ms` | `30000` | full head+body must arrive within this once started → `408` |
-| `idle_timeout_ms` | `60000` | max wait for the next keep-alive request → connection closed |
+| `idle_timeout_ms` | `60000` | max wait for a request's first byte, on a new or keep-alive connection → connection closed silently |
 
 Request bodies are buffered in the read buffer, so they are bounded by
 `read_buffer_size`; oversized header blocks return `431`. Set a timeout to `0` to
-disable it.
+disable it; with `idle_timeout_ms = 0` a silent connection, new ones included, is
+never timed out on either backend (`read_timeout_ms` starts at the first byte).
 
 ## Performance
 
@@ -888,7 +892,8 @@ CI runs `zig build test` on Linux (epoll) and macOS (kqueue) plus a bench compil
 Streaming is full-featured: push (`stream`/`sse`) and pull
 (`streamPull`/`ssePull`) bodies, `Transfer-Encoding: chunked` with keep-alive,
 inbound chunked request-body decoding, and a not-ready backoff + idle cap — on
-both the threaded and evented backends.
+both the threaded and evented backends, except that the evented backend buffers
+push streams and closes the connection after them.
 
 **Not yet built:** HTTP/2, and TLS on the evented backend (`serveTls` is threaded-only). The evented reactor (`App.serveEvented`, epoll/kqueue) is
 shipped and opt-in; the default backend remains `Io.Threaded`. (Zax's reactor is

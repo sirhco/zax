@@ -232,7 +232,9 @@ headers. Set response cookies with `r.withCookie(arena, zax.SetCookie{ ... })` o
 clear them with `r.expireCookie(arena, name, path)` — see the
 [Cookies section](../README.md#cookies) in the README for the full attribute list.
 For large or generated bodies, `Response.stream(Ctx, ctx, fn, "text/plain")`
-writes the body incrementally (connection-close, no Content-Length). `Response.sse(Ctx, ctx, fn)`
+writes the body incrementally (no Content-Length; chunked + keep-alive for persistent HTTP/1.1
+clients, else connection-close). The evented backend buffers it instead and closes the
+connection; use `Response.streamPull` there. `Response.sse(Ctx, ctx, fn)`
 streams Server-Sent Events: `fn` gets an `Sse` writer and calls
 `s.send(.{ .event = "...", .data = "..." })` per event.
 
@@ -242,7 +244,8 @@ traversal-safe `files.dir("static", requested)`.
 ### Limits & timeouts
 
 Harden the server via options: `max_body_size` (413 over-limit), `read_timeout_ms`
-(408 on slow requests), `idle_timeout_ms` (close idle keep-alive connections):
+(408 on slow requests), `idle_timeout_ms` (close connections, new or keep-alive, that send no
+request; `0` = never):
 
 ```zig
 var app = try Api.init(init.gpa, &store, .{

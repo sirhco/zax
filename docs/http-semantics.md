@@ -4,8 +4,9 @@ How zax frames responses and manages connections (RFC 9110 / RFC 9112). Both
 backends (`App.serve` / `App.serveTls` and `App.serveEvented`) follow every
 rule below and send the same status line, the same framing headers
 (`content-length`, `transfer-encoding`, `connection`) and the same body
-bytes. No setting turns a rule off; [http-parsing.md](http-parsing.md) covers
-how requests are parsed.
+bytes, except for push streams (`stream`/`sse`), which the evented backend
+buffers and sends close-delimited (see below). No setting turns a rule off;
+[http-parsing.md](http-parsing.md) covers how requests are parsed.
 
 ## Response framing (R1)
 
@@ -19,7 +20,7 @@ framing; the first matching rule wins:
 | 1 | Status 1xx, 204 or 304 (any method) | No `content-length`, no `transfer-encoding`, no `content-type`, no body; every other header (`etag`, `vary`, `cache-control`, `location`, ...) is kept. The producer of a stream never runs. |
 | 2 | `HEAD`, buffered response | `content-length: <body length>` and `content-type`, no body. |
 | 2 | `HEAD`, streamed response | `content-type`, no `content-length`, no `transfer-encoding`, no body; the producer never runs. |
-| 3 | Streamed (`stream`, `sse`, `streamPull`, `ssePull`), persistent HTTP/1.1 request | `transfer-encoding: chunked`, `connection: keep-alive`. |
+| 3 | Streamed (`stream`, `sse`, `streamPull`, `ssePull`), persistent HTTP/1.1 request (not push streams on the evented backend, which use rule 4) | `transfer-encoding: chunked`, `connection: keep-alive`. |
 | 4 | Streamed, otherwise (HTTP/1.0, even with `Connection: keep-alive`; or a non-persistent request) | Close-delimited: `connection: close`, no `transfer-encoding`, the body ends when the server closes. |
 | 5 | Buffered | `content-length: <body length>` and the body. |
 
@@ -90,7 +91,8 @@ buffered. Every other close (nothing buffered, the idle timeout, any close
 after the peer's EOF) is immediate. The limits are fixed. The evented backend
 never blocks a worker to linger. Clients should close (or half-close) once they
 have read a `connection: close` response; a client that keeps the connection
-open sees EOF after at most 2 s.
+open sees EOF right after the response, and the server fully closes the
+connection at most 2 s later.
 
 ## Half-close (R7)
 
@@ -116,9 +118,10 @@ including a brand-new connection, closes silently (nothing is written) when
 `idle_timeout_ms` expires. Once a request's first byte arrives,
 `read_timeout_ms` applies as one absolute deadline and expiry gets 408.
 
-`idle_timeout_ms = 0` therefore means a silent connection has no deadline. On
-the evented backend this includes a new connection, which `read_timeout_ms`
-used to bound: it now starts at the first byte.
+`idle_timeout_ms = 0` therefore means a silent connection has no deadline
+(under `serveTls` the TLS handshake still has its own limit). On the evented
+backend this includes a new connection, which `read_timeout_ms` used to bound:
+it now starts at the first byte.
 
 ## Vary from compress (R9)
 
