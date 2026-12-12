@@ -43,8 +43,9 @@ pub const Framing = union(enum) {
 /// Framing failures. Both are request-caused and terminal for the connection.
 pub const FramingError = error{
     /// Ambiguous or invalid framing → 400: a bad or repeated Content-Length,
-    /// CL together with TE, repeated TE, TE in HTTP/1.0, or a TE list whose
-    /// final coding is not `chunked` (RFC 9112 §6.3 rules 3-5).
+    /// CL together with TE, repeated TE, TE in HTTP/1.0, a coding name that is
+    /// not a token, or a TE list whose final coding is not `chunked`
+    /// (RFC 9112 §6.3 rules 3-5).
     InvalidFraming,
     /// TE ends in `chunked` but lists another coding before it → 501
     /// (RFC 9112 §6.1: zax decodes no transfer-coding other than chunked).
@@ -104,9 +105,10 @@ pub fn framingOf(headers: []const Header, version_minor: u8) FramingError!Framin
 
 /// Transfer-Encoding list rules (R11): codings are compared
 /// case-insensitively, empty list elements are ignored (RFC 9110 §5.6.1), at
-/// least one coding is required, the final coding must be `chunked` and
-/// `chunked` may appear only once (RFC 9112 §6.3 rule 4). Any other coding
-/// before it is unsupported (501).
+/// least one coding is required, every coding name (the part before any ';')
+/// must be a token, the final coding must be `chunked` and `chunked` may
+/// appear only once (RFC 9112 §6.3 rule 4). Any other coding before it is
+/// unsupported (501).
 fn checkTransferCodings(value: []const u8) FramingError!void {
     var n: usize = 0;
     var n_chunked: usize = 0;
@@ -115,6 +117,8 @@ fn checkTransferCodings(value: []const u8) FramingError!void {
     while (it.next()) |raw| {
         const coding = std.mem.trim(u8, raw, " \t");
         if (coding.len == 0) continue;
+        const name_end = std.mem.indexOfScalar(u8, coding, ';') orelse coding.len;
+        if (!syntax.isToken(std.mem.trim(u8, coding[0..name_end], " \t"))) return error.InvalidFraming;
         n += 1;
         if (std.ascii.eqlIgnoreCase(coding, "chunked")) n_chunked += 1;
         last = coding;
@@ -139,16 +143,52 @@ fn lastCoding(value: []const u8) []const u8 {
 /// rather than a silent truncation.
 pub const max_headers = 64;
 
+/// Iterator over the values of every field line named `name` (ASCII
+/// case-insensitive), in order.
+pub const HeaderValues = struct {
+    headers: []const Header,
+    name: []const u8,
+    index: usize = 0,
+
+    pub fn next(self: *HeaderValues) ?[]const u8 {
+        while (self.index < self.headers.len) {
+            const h = self.headers[self.index];
+            self.index += 1;
+            if (std.ascii.eqlIgnoreCase(h.name, self.name)) return h.value;
+        }
+        return null;
+    }
+};
+
+/// Every value of `name` in `headers`, joined with ", " (RFC 9110 §5.3). Null
+/// when absent; a single line is returned as stored, without allocating.
+pub fn combineValues(arena: std.mem.Allocator, headers: []const Header, name: []const u8) error{OutOfMemory}!?[]const u8 {
+    var it = HeaderValues{ .headers = headers, .name = name };
+    const first = it.next() orelse return null;
+    const second = it.next() orelse return first;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    try out.appendSlice(arena, first);
+    var value: ?[]const u8 = second;
+    while (value) |v| : (value = it.next()) {
+        try out.appendSlice(arena, ", ");
+        try out.appendSlice(arena, v);
+    }
+    return out.items;
+}
+
 pub const Request = struct {
     method: Method,
     /// Raw request target as received, e.g. "/users/42?active=true".
     target: []const u8,
-    /// Path portion of `target` (before '?'). Slice into the buffer.
+    /// Path portion of `target` (before '?'). Slice into the buffer, or a static
+    /// "/" or "*" for an absolute-form target with an empty path.
     path: []const u8,
     /// Query portion of `target` (after '?'), empty if none. Slice into buffer.
     query: []const u8,
     /// HTTP minor version (1 for HTTP/1.1, 0 for HTTP/1.0).
     version_minor: u8,
+    /// Header fields in order. For an absolute-form target, the `Host` entry
+    /// holds the target's authority (RFC 9112 §3.2.2).
     headers: []const Header,
     /// Request body. May be empty. Slice into the buffer; only valid once the
     /// full body has been read into it.
@@ -160,6 +200,25 @@ pub const Request = struct {
             if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
         }
         return null;
+    }
+
+    /// Iterator over every value of `name` (case-insensitive), in order.
+    pub fn headerValues(self: *const Request, name: []const u8) HeaderValues {
+        return .{ .headers = self.headers, .name = name };
+    }
+
+    /// Whether the comma-separated list in any `name` line holds `token`
+    /// (case-insensitive, OWS trimmed).
+    pub fn headerHasToken(self: *const Request, name: []const u8, token: []const u8) bool {
+        var it = self.headerValues(name);
+        while (it.next()) |v| if (hasToken(v, token)) return true;
+        return false;
+    }
+
+    /// All `name` lines joined with ", "; null when absent. A single line is
+    /// returned as stored, without allocating.
+    pub fn headerCombined(self: *const Request, arena: std.mem.Allocator, name: []const u8) error{OutOfMemory}!?[]const u8 {
+        return combineValues(arena, self.headers, name);
     }
 
     /// The Content-Length value when there is exactly one Content-Length
@@ -175,14 +234,16 @@ pub const Request = struct {
     }
 
     /// Whether the connection should be kept alive after this request.
-    /// HTTP/1.1 defaults to keep-alive (unless `Connection: close`); HTTP/1.0
-    /// defaults to close (unless `Connection: keep-alive`).
+    /// `close` on any Connection line wins, then `keep-alive` on any line; with
+    /// neither, HTTP/1.1 defaults to keep-alive and HTTP/1.0 to close.
     pub fn isPersistent(self: *const Request) bool {
-        if (self.header("connection")) |c| {
-            if (hasToken(c, "close")) return false;
-            if (hasToken(c, "keep-alive")) return true;
+        var keep_alive = self.version_minor >= 1;
+        var it = self.headerValues("connection");
+        while (it.next()) |v| {
+            if (hasToken(v, "close")) return false;
+            if (hasToken(v, "keep-alive")) keep_alive = true;
         }
-        return self.version_minor >= 1;
+        return keep_alive;
     }
 
     /// True when the request's framing headers are ambiguous (RFC 7230 §3.3.3) —
@@ -283,6 +344,51 @@ test "isPersistent honors version defaults and Connection header" {
     try testing.expect(!reqWith(1, &.{.{ .name = "Connection", .value = "Keep-Alive, Close" }}).isPersistent());
 }
 
+test "isPersistent reads every Connection line; close wins in any order" {
+    const ka = Header{ .name = "Connection", .value = "keep-alive" };
+    const cl = Header{ .name = "connection", .value = "close" };
+    const other = Header{ .name = "Connection", .value = "x-hop" };
+    for ([_]u8{ 0, 1 }) |minor| {
+        try testing.expect(!reqWith(minor, &.{ ka, cl }).isPersistent());
+        try testing.expect(!reqWith(minor, &.{ cl, ka }).isPersistent());
+        try testing.expect(!reqWith(minor, &.{ other, cl }).isPersistent());
+        try testing.expect(reqWith(minor, &.{ other, ka }).isPersistent());
+        try testing.expectEqual(minor == 1, reqWith(minor, &.{ other, other }).isPersistent());
+    }
+}
+
+test "headerValues / headerHasToken / headerCombined: 0, 1 and 3 lines" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const r = reqWith(1, &.{
+        .{ .name = "X-L", .value = "a, B" },
+        .{ .name = "Host", .value = "h" },
+        .{ .name = "x-l", .value = "" },
+        .{ .name = "X-l", .value = "\tc d , e" },
+    });
+    // Absent.
+    var none = r.headerValues("x-missing");
+    try testing.expectEqual(@as(?[]const u8, null), none.next());
+    try testing.expect(!r.headerHasToken("x-missing", "a"));
+    try testing.expectEqual(@as(?[]const u8, null), try r.headerCombined(testing.failing_allocator, "x-missing"));
+    // One line: borrowed, no allocation.
+    const host = (try r.headerCombined(testing.failing_allocator, "HOST")).?;
+    try testing.expectEqual(r.headers[1].value.ptr, host.ptr);
+    try testing.expectEqual(r.headers[1].value.len, host.len);
+    // Three lines, in order.
+    var it = r.headerValues("x-l");
+    try testing.expectEqualStrings("a, B", it.next().?);
+    try testing.expectEqualStrings("", it.next().?);
+    try testing.expectEqualStrings("\tc d , e", it.next().?);
+    try testing.expectEqual(@as(?[]const u8, null), it.next());
+    try testing.expectEqualStrings("a, B, , \tc d , e", (try r.headerCombined(arena.allocator(), "X-L")).?);
+    try testing.expectError(error.OutOfMemory, r.headerCombined(testing.failing_allocator, "x-l"));
+    for ([_][]const u8{ "a", "b", "C D", "E" }) |t| try testing.expect(r.headerHasToken("X-L", t));
+    for ([_][]const u8{ "c", "a, B", "ab" }) |t| try testing.expect(!r.headerHasToken("X-L", t));
+    // The first line still wins for header().
+    try testing.expectEqualStrings("a, B", r.header("x-l").?);
+}
+
 test "isChunked detects chunked transfer-encoding" {
     try testing.expect(reqWith(1, &.{.{ .name = "Transfer-Encoding", .value = "chunked" }}).isChunked());
     try testing.expect(reqWith(1, &.{.{ .name = "transfer-encoding", .value = "gzip, chunked" }}).isChunked());
@@ -342,6 +448,11 @@ test "framingOf: R10-R12 truth table" {
         .{ .vm = 1, .hs = &.{.{ .name = "Transfer-Encoding", .value = "chunked, chunked" }}, .want = error.InvalidFraming },
         .{ .vm = 1, .hs = &.{.{ .name = "Transfer-Encoding", .value = "gzip, chunked" }}, .want = error.UnknownTransferCoding },
         .{ .vm = 1, .hs = &.{.{ .name = "Transfer-Encoding", .value = "identity, chunked" }}, .want = error.UnknownTransferCoding },
+        .{ .vm = 1, .hs = &.{.{ .name = "Transfer-Encoding", .value = "gzip ;q=1, chunked" }}, .want = error.UnknownTransferCoding },
+        // A coding name that is not a token is malformed, not unsupported.
+        .{ .vm = 1, .hs = &.{.{ .name = "Transfer-Encoding", .value = "g@zip, chunked" }}, .want = error.InvalidFraming },
+        .{ .vm = 1, .hs = &.{.{ .name = "Transfer-Encoding", .value = "gz ip, chunked" }}, .want = error.InvalidFraming },
+        .{ .vm = 1, .hs = &.{.{ .name = "Transfer-Encoding", .value = ";q=1, chunked" }}, .want = error.InvalidFraming },
     };
     for (rows) |row| {
         const got = framingOf(row.hs, row.vm);

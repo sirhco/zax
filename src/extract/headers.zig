@@ -1,9 +1,11 @@
 //! `Headers` — read arbitrary request headers from a handler. Names are matched
 //! case-insensitively (RFC 9110). Values are borrowed slices into the request
-//! buffer (zero-copy); only `getAll` allocates (into the arena).
+//! buffer (zero-copy); only `getAll` and, for a name on several lines,
+//! `getCombined` allocate (into the arena).
 
 const std = @import("std");
-const Header = @import("../http/request.zig").Header;
+const request = @import("../http/request.zig");
+const Header = request.Header;
 
 pub const Headers = struct {
     /// Borrowed view of the parsed request header list (zero-copy).
@@ -39,6 +41,13 @@ pub const Headers = struct {
         return out.toOwnedSlice(arena);
     }
 
+    /// All lines matching `name` (case-insensitive) joined with ", ", for a
+    /// header defined as a comma-separated list. Null when absent; a single
+    /// line is returned as stored, without allocating.
+    pub fn getCombined(self: @This(), arena: std.mem.Allocator, name: []const u8) error{OutOfMemory}!?[]const u8 {
+        return request.combineValues(arena, self.list, name);
+    }
+
     /// Raw header list for iteration.
     pub fn all(self: @This()) []const Header {
         return self.list;
@@ -52,7 +61,7 @@ pub const Headers = struct {
 
 // ----------------------------------------------------------------------------
 const testing = std.testing;
-const Request = @import("../http/request.zig").Request;
+const Request = request.Request;
 
 fn ctxWith(headers: []const Header) struct { req: *const Request } {
     const S = struct {
@@ -139,6 +148,22 @@ test "Headers.getAll: no match -> empty slice" {
     }));
     const vals = try h.getAll(arena.allocator(), "x-missing");
     try testing.expectEqual(@as(usize, 0), vals.len);
+}
+
+test "Headers.getCombined: 0, 1 and 3 lines; one line is borrowed" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const h = try Headers.fromContext(ctxWith(&.{
+        .{ .name = "Accept", .value = "text/html" },
+        .{ .name = "X-Foo", .value = "only" },
+        .{ .name = "accept", .value = "application/json, a/b" },
+        .{ .name = "ACCEPT", .value = "image/webp" },
+    }));
+    try testing.expectEqual(@as(?[]const u8, null), try h.getCombined(testing.failing_allocator, "x-missing"));
+    const one = (try h.getCombined(testing.failing_allocator, "x-foo")).?;
+    try testing.expectEqual(h.list[1].value.ptr, one.ptr);
+    try testing.expectEqualStrings("only", one);
+    try testing.expectEqualStrings("text/html, application/json, a/b, image/webp", (try h.getCombined(arena.allocator(), "accept")).?);
 }
 
 test "Headers.count and all reflect the raw list" {

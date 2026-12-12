@@ -1,6 +1,7 @@
 //! Zero-copy, strict HTTP/1.1 request-head parser (RFC 9112 §2-§6, RFC 9110
 //! §5). Operates on a single contiguous byte buffer and returns a `Request` whose
-//! every field is a slice into that buffer. No allocation, no copies.
+//! every field is a slice into that buffer (or a static literal, for the empty
+//! path of an absolute-form target). No allocation, no copies.
 //!
 //! Strictness is a security property: two HTTP implementations that frame
 //! the same bytes differently can be made to disagree about where a request
@@ -30,7 +31,8 @@ pub const ParseError = error{
     /// (including whitespace before the colon, and obs-fold continuation
     /// lines), or a value with bytes outside the field-value rule. → 400
     InvalidHeader,
-    /// More than `request.max_headers` header fields. → 431
+    /// More than `request.max_headers` header fields, counting the Host added for
+    /// an HTTP/1.0 absolute-form request without one. → 431
     TooManyHeaders,
     /// A well-formed version whose major is not 1 (e.g. HTTP/2.0). → 505
     UnsupportedVersion,
@@ -39,8 +41,9 @@ pub const ParseError = error{
     /// The request line does not fit in the read buffer. Returned only by
     /// `headOverflowError`; the parser itself never knows the capacity. → 414
     UriTooLong,
-    /// The request target has a CTL/SP/DEL byte or the wrong form for its
-    /// method. → 400
+    /// The request target has a CTL/SP/DEL byte, the wrong form for its
+    /// method, or is an absolute-form URL that is not http(s) or has an
+    /// invalid authority. → 400
     InvalidTarget,
     /// Missing (HTTP/1.1), repeated, or syntactically invalid Host. → 400
     InvalidHost,
@@ -129,6 +132,7 @@ pub fn parseHeadFrom(
 
     // 5. Header lines (R6, R7), collecting Host / CL / TE in the same pass.
     var host: request.FieldSummary = .{};
+    var host_index: usize = 0;
     var cl: request.FieldSummary = .{};
     var te: request.FieldSummary = .{};
     var n: usize = 0;
@@ -150,7 +154,10 @@ pub fn parseHeadFrom(
         headers_storage[n] = .{ .name = name, .value = value };
         n += 1;
         switch (name.len) {
-            4 => if (std.ascii.eqlIgnoreCase(name, "host")) host.add(value),
+            4 => if (std.ascii.eqlIgnoreCase(name, "host")) {
+                host.add(value);
+                host_index = n - 1;
+            },
             14 => if (std.ascii.eqlIgnoreCase(name, "content-length")) cl.add(value),
             17 => if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) te.add(value),
             else => {},
@@ -163,6 +170,18 @@ pub fn parseHeadFrom(
     } else if (host.count > 1) return error.InvalidHost;
     if (host.count == 1 and !syntax.isHostValue(host.first)) return error.InvalidHost;
 
+    // RFC 9112 §3.2.2: the authority of an absolute-form target replaces the
+    // Host field (which had to be valid on its own).
+    if (rl.absolute) |abs| {
+        if (host.count == 1) {
+            headers_storage[host_index].value = abs.authority;
+        } else {
+            if (n == request.max_headers) return error.TooManyHeaders;
+            headers_storage[n] = .{ .name = "Host", .value = abs.authority };
+            n += 1;
+        }
+    }
+
     // 7. One framing decision (R10-R12).
     const framing = try request.framingFrom(cl, te, rl.version_minor);
 
@@ -170,7 +189,13 @@ pub fn parseHeadFrom(
     const target = rl.target;
     var path = target;
     var query: []const u8 = target[target.len..target.len];
-    if (std.mem.indexOfScalar(u8, target, '?')) |q| {
+    if (rl.absolute) |abs| {
+        // OPTIONS for a URL with no path and no query asks about the server
+        // as a whole, like `*` (RFC 9112 §3.2.4).
+        const whole_server = rl.method == .OPTIONS and !abs.has_query;
+        path = if (abs.path.len != 0) abs.path else if (whole_server) "*" else "/";
+        query = abs.query;
+    } else if (std.mem.indexOfScalar(u8, target, '?')) |q| {
         path = target[0..q];
         query = target[q + 1 ..];
     }
@@ -223,6 +248,8 @@ fn scanHeadEnd(buffer: []const u8, start: usize, scan_from: *usize) ParseError!?
 const RequestLine = struct {
     method: request.Method,
     target: []const u8,
+    /// Set when `target` is in absolute-form.
+    absolute: ?syntax.AbsoluteTarget,
     version_minor: u8,
 };
 
@@ -249,14 +276,17 @@ fn parseRequestLine(line: []const u8) ParseError!RequestLine {
     const method = request.Method.parse(method_tok);
     const is_connect = method != null and method.? == .CONNECT;
     const is_options = method != null and method.? == .OPTIONS;
+    var absolute: ?syntax.AbsoluteTarget = null;
     const form_ok = if (is_connect)
         syntax.isAuthorityForm(target) // RFC 9112 §3.2.3: CONNECT is authority-form only
     else if (target[0] == '/')
         true // origin-form
     else if (is_options and std.mem.eql(u8, target, "*"))
         true // asterisk-form
-    else
-        syntax.isAbsoluteForm(target);
+    else blk: {
+        absolute = syntax.splitAbsoluteForm(target);
+        break :blk absolute != null;
+    };
     if (!form_ok) return error.InvalidTarget;
 
     // R2: HTTP/1.0 and 1.1; 1.2-1.9 are served as 1.1; other majors → 505.
@@ -266,6 +296,7 @@ fn parseRequestLine(line: []const u8) ParseError!RequestLine {
     return .{
         .method = method orelse return error.UnknownMethod,
         .target = target,
+        .absolute = absolute,
         .version_minor = version_minor,
     };
 }
@@ -379,6 +410,22 @@ const strict_rows = [_]Row{
     .{ .raw = "OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n", .want = null },
     .{ .raw = "OPTIONS /x HTTP/1.1\r\nHost: x\r\n\r\n", .want = null },
     .{ .raw = "OPTIONS http://h/ HTTP/1.1\r\nHost: h\r\n\r\n", .want = null },
+    .{ .raw = "GET HTTPS://h HTTP/1.1\r\nHost: h\r\n\r\n", .want = null },
+    .{ .raw = "GET ftp://h/ HTTP/1.1\r\nHost: h\r\n\r\n", .want = error.InvalidTarget },
+    .{ .raw = "GET http:///x HTTP/1.1\r\nHost: h\r\n\r\n", .want = error.InvalidTarget },
+    .{ .raw = "GET http://u@h/ HTTP/1.1\r\nHost: h\r\n\r\n", .want = error.InvalidTarget },
+    .{ .raw = "GET http://h:99999999/ HTTP/1.1\r\nHost: h\r\n\r\n", .want = error.InvalidTarget },
+    .{ .raw = "GET http://h#f HTTP/1.1\r\nHost: h\r\n\r\n", .want = error.InvalidTarget },
+    // A bad URL keeps its place: 400 before 505 and 501.
+    .{ .raw = "GET ftp://h/ HTTP/2.0\r\nHost: h\r\n\r\n", .want = error.InvalidTarget },
+    .{ .raw = "PURGE ftp://h/ HTTP/1.1\r\nHost: h\r\n\r\n", .want = error.InvalidTarget },
+    .{ .raw = "PURGE http://h/ HTTP/1.1\r\nHost: h\r\n\r\n", .want = error.UnknownMethod },
+    // The Host field rules hold for absolute-form too.
+    .{ .raw = "GET http://h/ HTTP/1.1\r\n\r\n", .want = error.InvalidHost },
+    .{ .raw = "GET http://h/ HTTP/1.1\r\nHost: h\r\nHost: h\r\n\r\n", .want = error.InvalidHost },
+    .{ .raw = "GET http://h/ HTTP/1.1\r\nHost: a b\r\n\r\n", .want = error.InvalidHost },
+    .{ .raw = "GET http://h/ HTTP/1.0\r\nHost: a\r\nHost: b\r\n\r\n", .want = error.InvalidHost },
+    .{ .raw = "GET http://h/ HTTP/1.0\r\n\r\n", .want = null },
     .{ .raw = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n", .want = null },
     .{ .raw = "CONNECT example.com HTTP/1.1\r\nHost: x\r\n\r\n", .want = error.InvalidTarget },
     .{ .raw = "CONNECT /x HTTP/1.1\r\nHost: x\r\n\r\n", .want = error.InvalidTarget },
@@ -435,6 +482,7 @@ const strict_rows = [_]Row{
     .{ .raw = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: xchunked\r\n\r\n", .want = error.InvalidFraming },
     .{ .raw = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, gzip\r\n\r\n", .want = error.InvalidFraming },
     .{ .raw = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", .want = error.UnknownTransferCoding },
+    .{ .raw = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: g@zip, chunked\r\n\r\n", .want = error.InvalidFraming },
     .{ .raw = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: ,\r\n\r\n", .want = error.InvalidFraming },
     .{ .raw = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked,\r\n\r\n", .want = null },
     .{ .raw = "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", .want = error.InvalidFraming },
@@ -477,6 +525,56 @@ test "strict parsing: accepted heads expose version, framing and skipped empty l
     // Pipelined bytes after the head are never scanned (a bare LF there is fine).
     const pipe = "GET / HTTP/1.1\r\nHost: x\r\n\r\nGARBAGE\n\r";
     try testing.expectEqual(pipe.len - 9, (try parseHead(pipe, &hs)).head_len);
+}
+
+test "absolute-form: path, query and target table" {
+    var hs: [request.max_headers]Header = undefined;
+    const T = struct { method: []const u8 = "GET", target: []const u8, path: []const u8, query: []const u8 = "" };
+    const rows = [_]T{
+        .{ .target = "http://h/a?b=1", .path = "/a", .query = "b=1" },
+        .{ .target = "HTTPS://h", .path = "/" },
+        .{ .target = "http://h?x", .path = "/", .query = "x" },
+        .{ .target = "http://h/", .path = "/" },
+        .{ .target = "http://h/r?u=http://o/", .path = "/r", .query = "u=http://o/" },
+        .{ .method = "OPTIONS", .target = "http://h", .path = "*" },
+        .{ .method = "OPTIONS", .target = "http://h/", .path = "/" },
+        .{ .method = "OPTIONS", .target = "http://h?x", .path = "/", .query = "x" },
+        .{ .method = "OPTIONS", .target = "http://h?", .path = "/" },
+        // Origin-form targets that merely contain a URL are not absolute-form.
+        .{ .target = "/r?u=http://o/", .path = "/r", .query = "u=http://o/" },
+    };
+    for (rows) |row| {
+        var buf: [256]u8 = undefined;
+        const raw = try std.fmt.bufPrint(&buf, "{s} {s} HTTP/1.1\r\nHost: h\r\n\r\n", .{ row.method, row.target });
+        const p = try parseHead(raw, &hs);
+        try testing.expectEqualStrings(row.target, p.request.target);
+        try testing.expectEqualStrings(row.path, p.request.path);
+        try testing.expectEqualStrings(row.query, p.request.query);
+    }
+}
+
+test "absolute-form: the URL's authority becomes the Host value" {
+    var hs: [request.max_headers]Header = undefined;
+    const p = try parseHead("GET http://Real.example:81/x HTTP/1.1\r\nX-A: 1\r\nhOst: other\r\nX-B: 2\r\n\r\n", &hs);
+    try testing.expectEqual(@as(usize, 3), p.request.headers.len);
+    try testing.expectEqualStrings("hOst", p.request.headers[1].name);
+    try testing.expectEqualStrings("Real.example:81", p.request.header("host").?);
+    try testing.expectEqualStrings("2", p.request.headers[2].value);
+    // HTTP/1.0: replaced when present, appended when absent.
+    const r10 = try parseHead("GET http://h/ HTTP/1.0\r\nHost: other\r\n\r\n", &hs);
+    try testing.expectEqual(@as(usize, 1), r10.request.headers.len);
+    try testing.expectEqualStrings("h", r10.request.header("host").?);
+    const a10 = try parseHead("GET http://h/ HTTP/1.0\r\nX-A: 1\r\n\r\n", &hs);
+    try testing.expectEqual(@as(usize, 2), a10.request.headers.len);
+    try testing.expectEqualStrings("Host", a10.request.headers[1].name);
+    try testing.expectEqualStrings("h", a10.request.headers[1].value);
+    // The appended field counts towards max_headers.
+    const full = "GET http://h/ HTTP/1.0\r\n" ++ repeat("X: y\r\n", request.max_headers) ++ "\r\n";
+    try testing.expectError(error.TooManyHeaders, parseHead(full, &hs));
+    const room = "GET http://h/ HTTP/1.0\r\n" ++ repeat("X: y\r\n", request.max_headers - 1) ++ "\r\n";
+    try testing.expectEqual(@as(usize, request.max_headers), (try parseHead(room, &hs)).request.headers.len);
+    // Origin-form leaves Host alone.
+    try testing.expectEqualStrings("other", (try parseHead("GET /x HTTP/1.1\r\nHost: other\r\n\r\n", &hs)).request.header("host").?);
 }
 
 test "parseHeadFrom: incremental scan finds a terminator split across reads" {
@@ -533,6 +631,8 @@ test "fuzz: parseHead never panics; accepted heads satisfy the strict invariants
                 try testing.expect(syntax.isToken(h.name));
                 try testing.expect(syntax.isFieldValue(h.value));
             }
+            try testing.expect(p.request.path[0] == '/' or p.request.method == .CONNECT or
+                std.mem.eql(u8, p.request.path, "*"));
             try testing.expectEqual(try request.framingOf(p.request.headers, p.request.version_minor), p.framing);
         }
     }.one, .{
@@ -550,6 +650,8 @@ test "fuzz: parseHead never panics; accepted heads satisfy the strict invariants
             "GET /ping http/1.1\r\nHost: x\r\n\r\n",
             "GET /ping\r\n\r\n",
             "GET http://example.com/dump?a=1 HTTP/1.1\r\nHost: other\r\n\r\n",
+            "GET http://h?x HTTP/1.0\r\n\r\n",
+            "OPTIONS https://h HTTP/1.1\r\nHost: h\r\n\r\n",
             "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
             "OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n",
             "GET  /ping HTTP/1.1\r\nHost: x\r\n\r\n",

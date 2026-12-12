@@ -173,6 +173,39 @@ pub fn isAbsoluteForm(s: []const u8) bool {
     return true;
 }
 
+/// The parts of an absolute-form request target (RFC 9112 §3.2.2), as received.
+pub const AbsoluteTarget = struct {
+    /// Non-empty, a valid Host field value (no userinfo).
+    authority: []const u8,
+    /// From the first '/' after the authority up to '?'; "" when the URL has none.
+    path: []const u8,
+    /// After the '?'; "" when there is none.
+    query: []const u8,
+    has_query: bool,
+};
+
+/// Split `scheme "://" authority [path] ["?" query]`. Null unless the scheme
+/// is http or https (ASCII case-insensitive) and the authority, which ends at
+/// the first '/', '?' or the end, is non-empty and passes `isHostValue`.
+/// The target's bytes are validated separately.
+pub fn splitAbsoluteForm(target: []const u8) ?AbsoluteTarget {
+    const sep = std.mem.indexOf(u8, target, "://") orelse return null;
+    const scheme = target[0..sep];
+    if (!std.ascii.eqlIgnoreCase(scheme, "http") and !std.ascii.eqlIgnoreCase(scheme, "https")) return null;
+    const rest = target[sep + 3 ..];
+    const auth_end = std.mem.indexOfAny(u8, rest, "/?") orelse rest.len;
+    const authority = rest[0..auth_end];
+    if (authority.len == 0 or !isHostValue(authority)) return null;
+    const tail = rest[auth_end..];
+    const q = std.mem.indexOfScalar(u8, tail, '?');
+    return .{
+        .authority = authority,
+        .path = tail[0 .. q orelse tail.len],
+        .query = if (q) |i| tail[i + 1 ..] else tail[tail.len..],
+        .has_query = q != null,
+    };
+}
+
 fn skipBws(s: []const u8, i: usize) usize {
     var j = i;
     while (j < s.len and (s[j] == ' ' or s[j] == '\t')) j += 1;
@@ -206,7 +239,8 @@ fn quotedStringEnd(s: []const u8, i: usize) ?usize {
 /// The bytes after a chunk-size on its line (the CRLF excluded) must be empty
 /// or a valid chunk-ext list (RFC 9112 §7.1.1):
 ///   chunk-ext = *( BWS ";" BWS token [ BWS "=" BWS ( token / quoted-string ) ] )
-/// Anything else (stray text, CTLs, a bare CR or LF) is invalid.
+/// Anything else (stray text, whitespace at the end of the line, CTLs, a bare
+/// CR or LF) is invalid.
 pub fn chunkExtValid(s: []const u8) bool {
     var i: usize = 0;
     while (i < s.len) {
@@ -216,6 +250,7 @@ pub fn chunkExtValid(s: []const u8) bool {
         const name_end = tokenEnd(s, i);
         if (name_end == i) return false;
         i = skipBws(s, name_end);
+        if (i == s.len and i != name_end) return false; // BWS must precede ';' or '='
         if (i < s.len and s[i] == '=') {
             i = skipBws(s, i + 1);
             if (i < s.len and s[i] == '"') {
@@ -319,16 +354,45 @@ test "isAbsoluteForm: scheme :// prefix" {
     try testing.expect(!isAbsoluteForm("dump"));
 }
 
+test "splitAbsoluteForm: http(s) only, valid non-empty authority" {
+    const Row = struct { target: []const u8, authority: []const u8, path: []const u8, query: []const u8, has_query: bool };
+    const ok = [_]Row{
+        .{ .target = "http://h/a?b=1", .authority = "h", .path = "/a", .query = "b=1", .has_query = true },
+        .{ .target = "HTTPS://h", .authority = "h", .path = "", .query = "", .has_query = false },
+        .{ .target = "http://h?x", .authority = "h", .path = "", .query = "x", .has_query = true },
+        .{ .target = "http://h?", .authority = "h", .path = "", .query = "", .has_query = true },
+        .{ .target = "http://h?a/b?c", .authority = "h", .path = "", .query = "a/b?c", .has_query = true },
+        .{ .target = "http://h/", .authority = "h", .path = "/", .query = "", .has_query = false },
+        .{ .target = "http://[::1]:80/x", .authority = "[::1]:80", .path = "/x", .query = "", .has_query = false },
+        .{ .target = "http://Ex.COM:8080//a", .authority = "Ex.COM:8080", .path = "//a", .query = "", .has_query = false },
+    };
+    for (ok) |row| {
+        const got = splitAbsoluteForm(row.target) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(row.authority, got.authority);
+        try testing.expectEqualStrings(row.path, got.path);
+        try testing.expectEqualStrings(row.query, got.query);
+        try testing.expectEqual(row.has_query, got.has_query);
+    }
+    const bad = [_][]const u8{
+        "",              "/x",              "h",         "http:/h",     "http:h",     "://h",               "ftp://h/",   "xhttp://h/",
+        "http://",       "http:///x",       "http://?x", "http://u@h/", "http://:80", "http://h:99999999/", "http://h#f", "http://a b/",
+        "http://u:p@h/", "/r?u=http://h/x",
+    };
+    for (bad) |t| try testing.expect(splitAbsoluteForm(t) == null);
+}
+
 test "chunkExtValid: R13 extension grammar" {
     const ok = [_][]const u8{
         "",       ";a",       ";a=b",           " ;a=b",        "\t; a = b",
         ";a;b=c", ";a=\"q\"", ";a=\"x y\\\"\"", ";foo=bar;baz", ";a=\"caf\xc3\xa9\"",
+        ";a ;b",  ";a=b ;c",  ";a\t=\tb",
     };
     for (ok) |s| try testing.expect(chunkExtValid(s));
     const bad = [_][]const u8{
-        " ",     "x",       " x",        ";",           ";=b",  ";a=",
-        ";a\nb", ";a=b\rc", ";a=\"open", ";a=\"\x00\"", ";a b", ";a=b c",
-        "; ",    ";a=\"\\", ";a=b;",     ";a=b ",
+        " ",     "x",         " x",        ";",           ";=b",  ";a=",
+        ";a\nb", ";a=b\rc",   ";a=\"open", ";a=\"\x00\"", ";a b", ";a=b c",
+        "; ",    ";a=\"\\",   ";a=b;",     ";a=b ",       ";a ",  ";a\t",
+        ";a;b ", ";a=\"q\" ",
     };
     for (bad) |s| try testing.expect(!chunkExtValid(s));
 }

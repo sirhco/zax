@@ -5157,9 +5157,9 @@ const strict_e2e_rows = [_]StrictRow{
     .{ .name = "target_bad_scheme", .raw = "GET 1http://x/ping HTTP/1.1\r\nHost: x\r\n\r\n", .status = "400" },
     .{ .name = "connect_no_port", .raw = "CONNECT example.com HTTP/1.1\r\nHost: x\r\n\r\n", .status = "400" },
     .{ .name = "connect_origin_form", .raw = "CONNECT /ping HTTP/1.1\r\nHost: x\r\n\r\n", .status = "400" },
-    // Accepted target forms reach the router (routing them is roadmap 3b: 404 today).
+    // Accepted target forms reach the router.
     .{ .name = "options_star", .raw = "OPTIONS * HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", .status = "404" },
-    .{ .name = "absolute_form", .raw = "GET http://x/ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", .status = "404" },
+    .{ .name = "absolute_form", .raw = "GET http://x/ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", .status = "200" },
     .{ .name = "connect_authority", .raw = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nConnection: close\r\n\r\n", .status = "404" },
     // Audit 17 + R1: methods.
     .{ .name = "custom_method", .raw = "PURGE /ping HTTP/1.1\r\nHost: x\r\n\r\n", .status = "501" },
