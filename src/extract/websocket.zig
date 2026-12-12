@@ -7,6 +7,7 @@ const std = @import("std");
 const ws = @import("../ws.zig");
 const Response = @import("../http/response.zig").Response;
 const classify = @import("../error.zig").classify;
+const Method = @import("../http/request.zig").Method;
 
 /// True if `list` (a comma-separated HTTP header list) contains `token`,
 /// case-insensitively, after trimming surrounding whitespace from each element.
@@ -30,7 +31,10 @@ pub const WebSocket = struct {
     pub const zax_is_extractor = true;
     pub const zax_is_body = false;
 
+    /// Requires GET (RFC 6455 §4.2.1): HEAD requests fall back to GET routes, so the router alone does not ensure it.
     pub fn fromContext(ctx: anytype) error{NotWebSocketUpgrade}!@This() {
+        if (ctx.req.method != .GET) return error.NotWebSocketUpgrade;
+
         const up = ctx.req.header("upgrade") orelse return error.NotWebSocketUpgrade;
         if (!hasToken(up, "websocket")) return error.NotWebSocketUpgrade;
 
@@ -58,6 +62,7 @@ const testing = std.testing;
 // Minimal fake request exposing the case-insensitive `header` lookup the
 // extractor uses, so fromContext can be tested without a full server.
 const FakeReq = struct {
+    method: Method = .GET,
     pairs: []const [2][]const u8,
     fn header(self: *const FakeReq, name: []const u8) ?[]const u8 {
         for (self.pairs) |p| if (std.ascii.eqlIgnoreCase(p[0], name)) return p[1];
@@ -81,6 +86,13 @@ test "WebSocket.fromContext accepts a valid handshake" {
     const req = FakeReq{ .pairs = &valid_pairs };
     const w = try WebSocket.fromContext(ctxWith(&req));
     try testing.expectEqualStrings("dGhlIHNhbXBsZSBub25jZQ==", w.key);
+}
+
+test "WebSocket.fromContext requires GET: HEAD with a valid handshake is rejected" {
+    const head = FakeReq{ .method = .HEAD, .pairs = &valid_pairs };
+    try testing.expectError(error.NotWebSocketUpgrade, WebSocket.fromContext(ctxWith(&head)));
+    const get = FakeReq{ .method = .GET, .pairs = &valid_pairs };
+    _ = try WebSocket.fromContext(ctxWith(&get));
 }
 
 test "WebSocket.fromContext rejects each missing handshake header" {
