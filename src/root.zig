@@ -8,6 +8,7 @@ const std = @import("std");
 pub const request = @import("http/request.zig");
 pub const response = @import("http/response.zig");
 pub const parser = @import("http/parser.zig");
+pub const syntax = @import("http/syntax.zig");
 
 pub const Request = request.Request;
 pub const Method = request.Method;
