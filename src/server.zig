@@ -707,9 +707,11 @@ pub fn App(comptime AppState: type) type {
             defer if (tls_out.len != 0) self.gpa.free(tls_out);
             var tc: tls_mod.TlsConn = undefined;
             var secure = false;
+            // Set once lingerClose has already sent close_notify.
+            var tls_closed = false;
             // Runs before the buffer frees and `stream.close` above (LIFO):
             // best-effort close_notify, then the socket closes.
-            defer if (secure) tc.close();
+            defer if (secure and !tls_closed) tc.close();
             if (tls_pair) |pair| {
                 tls_in = self.gpa.alloc(u8, tls_mod.input_buffer_len) catch return;
                 tls_out = self.gpa.alloc(u8, tls_mod.output_buffer_len) catch return;
@@ -728,6 +730,14 @@ pub fn App(comptime AppState: type) type {
             // R3: one formatted Date per second per connection.
             var date_cache: response.DateCache = .{};
 
+            // R6: set when the loop ends with a close that may leave client
+            // input unread; lingerClose then runs before the deferred closes.
+            var linger = false;
+            defer if (linger) {
+                tls_closed = secure;
+                lingerClose(io, stream, if (secure) &tc else null);
+            };
+
             var served: usize = 0;
             while (true) {
                 _ = arena.reset(.retain_capacity);
@@ -742,6 +752,7 @@ pub fn App(comptime AppState: type) type {
                 var hs: [request.max_headers]Header = undefined;
                 var parsed = readHead(&cr, &hs, &req_deadline, read_to, idle_to) catch |e| {
                     terminalResponse(io, w, e, dateNow(io, &date_cache));
+                    linger = e != error.Closed; // every terminal error response
                     break;
                 };
 
@@ -749,6 +760,7 @@ pub fn App(comptime AppState: type) type {
 
                 readBody(&cr, w, &parsed, self.opts.max_body_size, req_deadline.?) catch |e| {
                     terminalResponse(io, w, e, dateNow(io, &date_cache));
+                    linger = e != error.Closed; // every terminal error response
                     break;
                 };
                 const consumed = parsed.head_len + parsed.body_consumed;
@@ -876,7 +888,13 @@ pub fn App(comptime AppState: type) type {
 
                 cr.consume(consumed);
                 served += 1;
-                if (!persistent) break;
+                if (!persistent) {
+                    // R6: a close_connection response always lingers; any other
+                    // server-initiated close only when input is already buffered
+                    // past this request.
+                    linger = resp.close_connection or cr.buffered().len > 0;
+                    break;
+                }
             }
         }
 
@@ -1017,6 +1035,28 @@ fn writeResponse(w: *Io.Writer, resp: Response, p: response.Plan, date: []const 
     }
     w.flush() catch return false;
     return true;
+}
+
+/// R6 lingering-close limits (fixed; no setting turns them off).
+pub const linger_timeout_ms: u32 = 2000;
+pub const linger_max_bytes: usize = 65536;
+
+/// R6: half-close, then discard client input until EOF, `linger_timeout_ms`
+/// after the shutdown, or `linger_max_bytes` — so unread input does not turn
+/// the close into a reset that destroys the response in flight. Over TLS
+/// `close_notify` goes first; the discarded bytes are read from the raw
+/// socket (never decrypted). The caller's deferred close then closes.
+fn lingerClose(io: Io, stream: net.Stream, tc: ?*tls_mod.TlsConn) void {
+    if (tc) |t| t.close();
+    stream.shutdown(io, .send) catch return;
+    const deadline = msTimeout(linger_timeout_ms).toDeadline(io);
+    var discard: [4096]u8 = undefined;
+    var total: usize = 0;
+    while (total < linger_max_bytes) {
+        const msg = stream.socket.receiveTimeout(io, &discard, deadline) catch return;
+        if (msg.data.len == 0) return;
+        total += msg.data.len;
+    }
 }
 
 /// R3: the current IMF-fixdate from the realtime clock, formatted at most
@@ -3231,6 +3271,15 @@ fn sevRecvFull(fd: i32, buf: []u8) []u8 {
     return buf[0..total];
 }
 
+/// Shut down the client's sending side (FIN), keep reading.
+fn sevShutdownSend(fd: i32) void {
+    if (builtin.os.tag == .linux) {
+        _ = std.os.linux.shutdown(@intCast(fd), std.os.linux.SHUT.WR);
+    } else {
+        _ = std.c.shutdown(fd, std.c.SHUT.WR);
+    }
+}
+
 /// Poll until localhost:port accepts a connection (up to max_attempts * 10ms).
 fn sevWaitListening(port: u16, max_attempts: usize) void {
     var i: usize = 0;
@@ -5149,8 +5198,12 @@ fn runStrictRows(port: u16, backend: []const u8) usize {
         // The server may answer and close before reading everything (414).
         sevWrite(fd, row.raw) catch {};
         var buf: [16 * 1024]u8 = undefined;
-        const got = sevRecvAll(fd, &buf);
+        // R6: read the response, then half-close like a real client so the
+        // server's lingering close ends at once; then read on to EOF.
+        const first = sevRecvFull(fd, &buf);
         const ms = @divTrunc(conn_mod.monotonicNow() - t0, std.time.ns_per_ms);
+        sevShutdownSend(fd);
+        const got = buf[0 .. first.len + sevRecvAll(fd, buf[first.len..]).len];
 
         const status_ok = got.len > 13 and std.mem.startsWith(u8, got, "HTTP/1.1 ") and
             std.mem.eql(u8, got[9..12], row.status) and got[12] == ' ';
@@ -5251,8 +5304,11 @@ fn runInjectionRows(port: u16, backend: []const u8, cap: *const ObsCapture) usiz
         const t0 = conn_mod.monotonicNow();
         sevWrite(fd, req) catch {};
         var buf: [4096]u8 = undefined;
-        const got = sevRecvAll(fd, &buf);
+        // R6: read the response, then half-close so the lingering close ends.
+        const first = sevRecvFull(fd, &buf);
         const ms = @divTrunc(conn_mod.monotonicNow() - t0, std.time.ns_per_ms);
+        sevShutdownSend(fd);
+        const got = buf[0 .. first.len + sevRecvAll(fd, buf[first.len..]).len];
         const ok = std.mem.startsWith(u8, got, "HTTP/1.1 500 ") and
             std.mem.indexOf(u8, got, "\r\nconnection: close\r\n") != null and
             std.mem.indexOf(u8, got, "X-Injected") == null and
@@ -5510,6 +5566,21 @@ fn semExchange(port: u16, raw: []const u8, buf: []u8) []u8 {
     return got;
 }
 
+/// Like `semExchange` for a terminal error: read the one response, then
+/// half-close like a real client (ends the server's R6 linger), then to EOF.
+fn semExchangeFin(port: u16, raw: []const u8, buf: []u8) []u8 {
+    sem_last_len = 0;
+    const fd = sevSocket() catch return buf[0..0];
+    defer sevCloseFd(fd);
+    if (!sevConnect(fd, port)) return buf[0..0];
+    sevWrite(fd, raw) catch {};
+    const first = sevRecvFull(fd, buf);
+    sevShutdownSend(fd);
+    const got = buf[0 .. first.len + sevRecvAll(fd, buf[first.len..]).len];
+    semRemember(got);
+    return got;
+}
+
 fn semRecvTimeoutMs(fd: i32, ms: u32) void {
     const tv = std.posix.timeval{ .sec = @intCast(ms / 1000), .usec = @intCast((ms % 1000) * 1000) };
     std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
@@ -5648,7 +5719,7 @@ const sem_rows = [_]SemRow{
     .{ .name = "date_terminal_400", .run = struct {
         fn f(port: u16) bool {
             var buf: [4096]u8 = undefined;
-            const got = semExchange(port, "GET /ping HTTP/1.1\r\n\r\n", &buf);
+            const got = semExchangeFin(port, "GET /ping HTTP/1.1\r\n\r\n", &buf);
             return std.mem.startsWith(u8, got, "HTTP/1.1 400 ") and semDateOk(semHead(got));
         }
     }.f },
@@ -5696,7 +5767,7 @@ const sem_rows = [_]SemRow{
     .{ .name = "expect_oversized_413", .run = struct {
         fn f(port: u16) bool {
             var buf: [4096]u8 = undefined;
-            const got = semExchange(port, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\nExpect: 100-continue\r\n\r\n", &buf);
+            const got = semExchangeFin(port, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\nExpect: 100-continue\r\n\r\n", &buf);
             return std.mem.startsWith(u8, got, "HTTP/1.1 413 ") and std.mem.indexOf(u8, got, "100 Continue") == null and
                 semHas(semHead(got), "\r\nconnection: close\r\n") and std.mem.count(u8, got, "HTTP/1.1 ") == 1;
         }
@@ -5705,7 +5776,7 @@ const sem_rows = [_]SemRow{
     .{ .name = "expect_foo_417", .run = struct {
         fn f(port: u16) bool {
             var buf: [4096]u8 = undefined;
-            const got = semExchange(port, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: foo\r\n\r\nhello", &buf);
+            const got = semExchangeFin(port, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: foo\r\n\r\nhello", &buf);
             const head = semHead(got);
             return std.mem.startsWith(u8, got, "HTTP/1.1 417 ") and semHas(head, "\r\nconnection: close\r\n") and
                 semDateOk(head) and std.mem.count(u8, got, "HTTP/1.1 ") == 1 and std.mem.indexOf(u8, got, "hello") == null;
@@ -5795,4 +5866,114 @@ test "http semantics: e2e table (evented)" {
     try testing.expect(serve_ctx.err == null);
     try testing.expectEqual(@as(usize, 0), failures);
     try testing.expectEqual(@as(usize, 0), obs_failures);
+}
+
+// ---------------------------------------------------------------------------
+// R6: lingering close, end to end. The client keeps uploading a 32 KiB body
+// the server has already refused (413): it must read the whole 413 with no
+// reset and see EOF within 3 s (the server's 2 s linger deadline; the client
+// never closes). Ports 18432 (threaded), 18433 (evented).
+// ---------------------------------------------------------------------------
+
+/// Send without SIGPIPE (the peer may have closed); false on any error.
+fn semSendNoSig(fd: i32, data: []const u8) bool {
+    var sent: usize = 0;
+    while (sent < data.len) {
+        const n: isize = if (builtin.os.tag == .linux)
+            @bitCast(std.os.linux.sendto(@intCast(fd), data[sent..].ptr, data.len - sent, std.os.linux.MSG.NOSIGNAL, null, 0))
+        else
+            std.c.write(fd, data[sent..].ptr, data.len - sent);
+        if (n <= 0) return false;
+        sent += @intCast(n);
+    }
+    return true;
+}
+
+/// Read to EOF; `reset` reports a read error (e.g. ECONNRESET) instead of EOF.
+fn semRecvAllErr(fd: i32, buf: []u8) struct { data: []u8, reset: bool } {
+    var total: usize = 0;
+    while (total < buf.len) {
+        const n: isize = if (builtin.os.tag == .linux)
+            @bitCast(std.os.linux.read(@intCast(fd), buf[total..].ptr, buf.len - total))
+        else
+            std.c.read(fd, buf[total..].ptr, buf.len - total);
+        if (n == 0) return .{ .data = buf[0..total], .reset = false };
+        if (n < 0) return .{ .data = buf[0..total], .reset = true };
+        total += @intCast(n);
+    }
+    return .{ .data = buf[0..total], .reset = false };
+}
+
+fn runLingerCase(port: u16, backend: []const u8) bool {
+    const fd = sevSocket() catch return false;
+    defer sevCloseFd(fd);
+    if (builtin.os.tag != .linux) {
+        const one: c_int = 1;
+        _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+    }
+    if (!sevConnect(fd, port)) return false;
+    const t0 = conn_mod.monotonicNow();
+    var upload_ok = semSendNoSig(fd, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 32768\r\n\r\n");
+    const piece = repeat("u", 4096);
+    for (0..8) |_| upload_ok = upload_ok and semSendNoSig(fd, piece);
+    var buf: [4096]u8 = undefined;
+    const res = semRecvAllErr(fd, &buf);
+    const ms = @divTrunc(conn_mod.monotonicNow() - t0, std.time.ns_per_ms);
+    const head = semHead(res.data);
+    const ok = std.mem.startsWith(u8, res.data, "HTTP/1.1 413 ") and std.mem.endsWith(u8, head, "\r\n\r\n") and
+        semHas(head, "\r\nconnection: close\r\n") and res.data.len == head.len and !res.reset and upload_ok and ms < 3000;
+    if (!ok) std.debug.print("linger e2e [{s}]: reset={} upload_ok={} {d} ms, got {f}\n", .{ backend, res.reset, upload_ok, ms, std.ascii.hexEscape(res.data, .lower) });
+    return ok;
+}
+
+const linger_opts: Options = .{ .max_body_size = 1024 };
+
+test "lingering close: 413 mid-upload is read in full, then EOF (threaded)" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, linger_opts);
+    defer app.deinit();
+    try app.post("/echo", echoBody);
+
+    const port: u16 = 18432;
+    var loop_fut = startTestApp(io, &app, port);
+    const ok = runLingerCase(port, "threaded");
+    app.requestShutdown(io);
+    loop_fut.await(io);
+    try testing.expect(ok);
+}
+
+test "lingering close: 413 mid-upload is read in full, then EOF (evented)" {
+    if (!evented_supported) return error.SkipZigTest;
+
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, linger_opts);
+    defer app.deinit();
+    try app.post("/echo", echoBody);
+
+    const port: u16 = 18433;
+    const ServeCtx = struct { app: *TestApp, io: Io, port: u16, err: ?anyerror = null };
+    var srv_threaded = Io.Threaded.init(testing.allocator, .{});
+    defer srv_threaded.deinit();
+    var serve_ctx = ServeCtx{ .app = &app, .io = srv_threaded.io(), .port = port };
+    const srv_thread = try std.Thread.spawn(.{}, struct {
+        fn run(ctx: *ServeCtx) void {
+            ctx.app.serveEvented(ctx.io, .{ .ip4 = .loopback(ctx.port) }, .{ .workers = 1 }) catch |e| {
+                ctx.err = e;
+            };
+        }
+    }.run, .{&serve_ctx});
+    sevWaitListening(port, 50);
+
+    const ok = runLingerCase(port, "evented");
+
+    var shutdown_threaded = Io.Threaded.init(testing.allocator, .{});
+    defer shutdown_threaded.deinit();
+    app.requestShutdown(shutdown_threaded.io());
+    srv_thread.join();
+    try testing.expect(serve_ctx.err == null);
+    try testing.expect(ok);
 }

@@ -52,6 +52,9 @@ pub const State = enum {
     streaming, // mid-stream: head pumped, iterating pull_streamer.next()
     keep_alive_idle,
     closing,
+    /// R6: send side shut down; discarding input until EOF, the byte cap or
+    /// the linger deadline, then close.
+    lingering,
     /// Draining the interim `100 Continue` before reading the body (R5).
     writing_continue,
 };
@@ -116,6 +119,10 @@ pub const ParseOutcome = union(enum) {
 /// Default body size cap when the caller does not set `max_body_size`.
 /// 0 means "bounded only by the read buffer".
 const default_max_body_size: usize = 0;
+
+/// R6 lingering-close limits (fixed constants; mirror server.zig).
+pub const linger_timeout_ms: u32 = 2000;
+pub const linger_max_bytes: usize = 65536;
 
 /// Sentinel deadline_ns meaning "no deadline set / deadline disabled".
 const no_deadline: i96 = std.math.maxInt(i96);
@@ -262,6 +269,11 @@ pub const Conn = struct {
     date_cache: ?*response_mod.DateCache = null,
     /// R5: the interim 100 Continue for the current request was already sent.
     sent_continue: bool = false,
+    /// R6: the close after this write must linger regardless of buffered input
+    /// (terminal error responses and `close_connection` responses).
+    linger_after_write: bool = false,
+    /// R6: bytes discarded so far in `.lingering`.
+    linger_bytes: usize = 0,
 
     /// Absolute monotonic deadline in nanoseconds for the current state.
     /// Set by step() on state entry; read by the worker's timer wheel via
@@ -547,6 +559,22 @@ pub const Conn = struct {
         return true;
     }
 
+    /// R6: whether the close that follows the current write must linger:
+    /// always after a terminal error or `close_connection` response, else only
+    /// when input past the consumed request is already buffered.
+    fn shouldLinger(self: *const Conn) bool {
+        return self.linger_after_write or self.r_end > self.r_start;
+    }
+
+    /// R6: half-close and enter `.lingering` with a fixed deadline. The
+    /// caller loops into the `.lingering` arm.
+    fn startLinger(self: *Conn, t: Transport) void {
+        t.shutdownSend();
+        self.linger_bytes = 0;
+        self.deadline_ns = monotonicNow() + @as(i96, linger_timeout_ms) * 1_000_000;
+        self.state = .lingering;
+    }
+
     /// R5: load the interim response into `write_buf` (sent once per request).
     fn loadContinue(self: *Conn) void {
         const line = "HTTP/1.1 100 Continue\r\n\r\n";
@@ -693,6 +721,7 @@ pub const Conn = struct {
                             };
                             self.deadline_ns = no_deadline;
                             self.close_after_write = true;
+                            self.linger_after_write = true; // R6: every terminal error
                             // Serialize; ignore truncation for error responses
                             // (a short error response is still sent best-effort).
                             self.serializeError(status);
@@ -721,6 +750,7 @@ pub const Conn = struct {
                             var resp = d.dispatch(&p.request, self.arena);
                             // A response may demand a close (e.g. the R15 500).
                             persistent = persistent and !resp.close_connection;
+                            if (resp.close_connection) self.linger_after_write = true; // R6
 
                             // WebSocket upgrade: serialize the 101 and signal the worker.
                             if (resp.upgrade) |up| {
@@ -853,6 +883,10 @@ pub const Conn = struct {
                                     } else {
                                         self.pull_streamer = null;
                                         self.served += 1;
+                                        if (self.shouldLinger()) {
+                                            self.startLinger(t);
+                                            continue;
+                                        }
                                         self.state = .closing;
                                         return .done_close;
                                     }
@@ -924,9 +958,13 @@ pub const Conn = struct {
                                             self.loadChunkedTerminator();
                                             continue;
                                         }
-                                        // Stream finished — close.
+                                        // Stream finished — close (close-delimited end).
                                         self.pull_streamer = null;
                                         self.served += 1;
+                                        if (self.shouldLinger()) {
+                                            self.startLinger(t);
+                                            continue;
+                                        }
                                         self.state = .closing;
                                         return .done_close;
                                     },
@@ -955,6 +993,10 @@ pub const Conn = struct {
                             // Count this request regardless of keep-alive disposition.
                             self.served += 1;
                             if (self.close_after_write) {
+                                if (self.shouldLinger()) {
+                                    self.startLinger(t);
+                                    continue;
+                                }
                                 self.state = .closing;
                                 return .done_close;
                             }
@@ -981,6 +1023,24 @@ pub const Conn = struct {
                             return .want_read;
                         },
                     }
+                },
+
+                .lingering => {
+                    // R6: discard input until EOF, error, the byte cap, or the
+                    // deadline (onDeadline). Never blocks: would_block re-arms.
+                    while (true) {
+                        switch (t.read(self.read_buf)) {
+                            .ok => |n| {
+                                if (n == 0) break;
+                                self.linger_bytes += n;
+                                if (self.linger_bytes >= linger_max_bytes) break;
+                            },
+                            .would_block => return .want_read,
+                            .closed => break,
+                        }
+                    }
+                    self.state = .closing;
+                    return .done_close;
                 },
 
                 .writing_continue => switch (self.pumpWrite(t)) {
@@ -1040,6 +1100,7 @@ pub const Conn = struct {
         switch (self.state) {
             .reading_head, .reading_body => {
                 self.close_after_write = true;
+                self.linger_after_write = true; // R6: terminal 408
                 self.serializeError(.request_timeout);
                 self.state = .writing;
                 return .want_write;
@@ -1057,6 +1118,11 @@ pub const Conn = struct {
                 return .want_write; // routes through worker's existing expiredCb .want_write branch
             },
             .keep_alive_idle => {
+                self.state = .closing;
+                return .done_close;
+            },
+            .lingering => {
+                // R6: the linger window is over; close.
                 self.state = .closing;
                 return .done_close;
             },
@@ -3292,4 +3358,84 @@ test "Conn.step: an upgrade response serializes a 101 and returns .upgraded" {
     try testing.expect(c.ws_upgrade != null);
     try testing.expect(std.mem.indexOf(u8, ft.written.items, "101 Switching Protocols") != null);
     try testing.expect(std.mem.indexOf(u8, ft.written.items, "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") != null);
+}
+
+// ---------------------------------------------------------------------------
+// R6: lingering close (mock transport)
+// ---------------------------------------------------------------------------
+
+const repeat = @import("../test_util.zig").repeat;
+
+test "conn: R6 terminal 413 shuts down send, discards input to EOF, then closes" {
+    const head = "POST /data HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n";
+    const part = repeat("x", 50);
+    var ft = FakeTransport.init(testing.allocator, &.{ head, part, part });
+    defer ft.deinit();
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var c = Conn.init(&rbuf, &wbuf, &arena);
+    c.max_body_size = 10;
+    const result = c.step(ft.transport(), makeEchoDispatcher());
+    try testing.expectEqual(StepResult.done_close, result);
+    try testing.expect(std.mem.startsWith(u8, ft.written.items, "HTTP/1.1 413 "));
+    try testing.expectEqual(@as(usize, 1), ft.shutdown_sends);
+    try testing.expectEqual(@as(usize, 100), c.linger_bytes);
+    try testing.expectEqual(State.closing, c.state);
+}
+
+test "conn: R6 linger stops at the byte cap" {
+    const head = "POST /data HTTP/1.1\r\nHost: x\r\nContent-Length: 999999\r\n\r\n";
+    const big = repeat("z", 4096);
+    var reads: [21][]const u8 = undefined; // 80 KiB after the head
+    reads[0] = head;
+    for (reads[1..]) |*r| r.* = big;
+    var ft = FakeTransport.init(testing.allocator, &reads);
+    defer ft.deinit();
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var c = Conn.init(&rbuf, &wbuf, &arena);
+    c.max_body_size = 10;
+    const result = c.step(ft.transport(), makeEchoDispatcher());
+    try testing.expectEqual(StepResult.done_close, result);
+    try testing.expectEqual(@as(usize, 1), ft.shutdown_sends);
+    try testing.expect(c.linger_bytes >= linger_max_bytes);
+    try testing.expect(ft.read_idx < reads.len); // closed before EOF
+}
+
+test "conn: R6 linger waits on would_block, then closes at the deadline" {
+    const head = "GET / HTTP/1.1\r\nHost: x\r\nExpect: foo\r\n\r\n";
+    var ft = FakeTransport.init(testing.allocator, &.{ head, "late" });
+    defer ft.deinit();
+    ft.block_after = 1; // the linger read would block
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var c = Conn.init(&rbuf, &wbuf, &arena);
+    const before = monotonicNow();
+    const result = c.step(ft.transport(), makeEchoDispatcher());
+    try testing.expectEqual(StepResult.want_read, result);
+    try testing.expectEqual(State.lingering, c.state);
+    try testing.expect(std.mem.startsWith(u8, ft.written.items, "HTTP/1.1 417 "));
+    try testing.expectEqual(@as(usize, 1), ft.shutdown_sends);
+    try testing.expect(c.deadline_ns > before and c.deadline_ns <= monotonicNow() + @as(i96, linger_timeout_ms) * 1_000_000);
+    try testing.expectEqual(StepResult.done_close, c.onDeadline());
+    try testing.expectEqual(State.closing, c.state);
+}
+
+test "conn: R6 a plain close with nothing buffered does not linger" {
+    var ft = FakeTransport.init(testing.allocator, &.{"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"});
+    defer ft.deinit();
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var c = Conn.init(&rbuf, &wbuf, &arena);
+    try testing.expectEqual(StepResult.done_close, c.step(ft.transport(), makeEchoDispatcher()));
+    try testing.expect(std.mem.startsWith(u8, ft.written.items, "HTTP/1.1 200 "));
+    try testing.expectEqual(@as(usize, 0), ft.shutdown_sends);
 }

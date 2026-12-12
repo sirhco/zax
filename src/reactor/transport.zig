@@ -34,6 +34,8 @@ pub const Transport = struct {
     context: *anyopaque,
     readFn: *const fn (ctx: *anyopaque, buf: []u8) IoResult,
     writeFn: *const fn (ctx: *anyopaque, buf: []const u8) IoResult,
+    /// Shut down the sending side only (R6 lingering close). Null = no-op.
+    shutdownSendFn: ?*const fn (ctx: *anyopaque) void = null,
 
     pub fn read(self: Transport, buf: []u8) IoResult {
         return self.readFn(self.context, buf);
@@ -41,6 +43,11 @@ pub const Transport = struct {
 
     pub fn write(self: Transport, buf: []const u8) IoResult {
         return self.writeFn(self.context, buf);
+    }
+
+    /// Half-close: send FIN, keep reading. Best-effort.
+    pub fn shutdownSend(self: Transport) void {
+        if (self.shutdownSendFn) |f| f(self.context);
     }
 };
 
@@ -83,6 +90,8 @@ pub const FakeTransport = struct {
     write_bytes_total: usize = 0,
     /// Set to `true` internally when the one-shot write block has been fired.
     write_blocked_once: bool = false,
+    /// How many times `shutdownSend` was called (R6).
+    shutdown_sends: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator, reads: []const []const u8) FakeTransport {
         return .{
@@ -101,7 +110,13 @@ pub const FakeTransport = struct {
             .context = self,
             .readFn = readFn,
             .writeFn = writeFn,
+            .shutdownSendFn = shutdownSendFn,
         };
+    }
+
+    fn shutdownSendFn(ctx: *anyopaque) void {
+        const self: *FakeTransport = @ptrCast(@alignCast(ctx));
+        self.shutdown_sends += 1;
     }
 
     // -- vtable implementations --

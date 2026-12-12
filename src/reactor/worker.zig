@@ -338,6 +338,13 @@ pub const Worker = struct {
 
                     const fd = slot.fd;
 
+                    if (ev.hup and slot.ws == null and slot.conn.state == .lingering) {
+                        // R6: the peer's EOF ends the linger; step reads it and
+                        // closes (nothing unread is left to provoke a reset).
+                        const t = sockTransport(fd);
+                        self.handleStepResult(slot_idx, fd, slot.conn.step(t, self.dispatcher), &slot.conn);
+                        continue;
+                    }
                     if (ev.hup) {
                         // Peer closed or error.
                         if (slot.ws != null) {
@@ -755,7 +762,17 @@ fn sockTransport(fd: i32) Transport {
         .context = ctx,
         .readFn = sockReadFn,
         .writeFn = sockWriteFn,
+        .shutdownSendFn = sockShutdownSendFn,
     };
+}
+
+fn sockShutdownSendFn(ctx: *anyopaque) void {
+    const fd: i32 = @intCast(@intFromPtr(ctx));
+    if (builtin.os.tag == .linux) {
+        _ = linux.shutdown(@intCast(fd), linux.SHUT.WR);
+    } else {
+        _ = std.c.shutdown(fd, std.c.SHUT.WR);
+    }
 }
 
 fn sockReadFn(ctx: *anyopaque, buf: []u8) IoResult {
