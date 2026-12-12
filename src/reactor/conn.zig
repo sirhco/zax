@@ -52,6 +52,8 @@ pub const State = enum {
     streaming, // mid-stream: head pumped, iterating pull_streamer.next()
     keep_alive_idle,
     closing,
+    /// Draining the interim `100 Continue` before reading the body (R5).
+    writing_continue,
 };
 
 /// What the worker event loop should arm after `step` returns.
@@ -84,6 +86,8 @@ pub const RequestError = parser.ParseError || error{
     BodyTooLarge,
     /// Chunked body framing is malformed. → 400
     MalformedBody,
+    /// An `Expect` other than 100-continue (R4). → 417
+    ExpectationFailed,
 };
 
 // ---------------------------------------------------------------------------
@@ -100,6 +104,9 @@ pub const ParseOutcome = union(enum) {
     failed: RequestError,
     /// The peer closed the connection.
     closed,
+    /// R5: `HTTP/1.1 100 Continue` is loaded into write_buf; drain it, then
+    /// keep reading the body.
+    send_continue,
 };
 
 // ---------------------------------------------------------------------------
@@ -126,6 +133,20 @@ pub fn monotonicNow() i96 {
         var ts: std.c.timespec = undefined;
         _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
         return @as(i96, ts.sec) * 1_000_000_000 + @as(i96, ts.nsec);
+    }
+}
+
+/// Wall-clock seconds since the Unix epoch (for the `date` header).
+pub fn realtimeSec() i64 {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .linux) {
+        var ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.REALTIME, &ts);
+        return @intCast(ts.sec);
+    } else {
+        var ts: std.c.timespec = undefined;
+        _ = std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts);
+        return @intCast(ts.sec);
     }
 }
 
@@ -237,6 +258,11 @@ pub const Conn = struct {
     /// When true, `pumpWrite` drains `pending_body` instead of `write_buf`.
     /// False during head phase; set to true once the head is fully written.
     body_phase: bool = false,
+    /// R3: the worker's per-second Date cache. Null (unit tests) = no `date`.
+    date_cache: ?*response_mod.DateCache = null,
+    /// R5: the interim 100 Continue for the current request was already sent.
+    sent_continue: bool = false,
+
     /// Absolute monotonic deadline in nanoseconds for the current state.
     /// Set by step() on state entry; read by the worker's timer wheel via
     /// `conn.deadline_ns`. Sentinel `no_deadline` means no active deadline.
@@ -321,10 +347,24 @@ pub const Conn = struct {
             self.state = .reading_body;
             const max = self.max_body_size;
 
+            var first = true;
             while (true) {
                 // Try to decode whatever is buffered after the head.
                 const buf_slice = self.read_buf[head_abs..self.r_end];
-                switch (chunked_mod.decodeInPlace(buf_slice, max)) {
+                const res = chunked_mod.decodeInPlace(buf_slice, max);
+                // R4/R5: the first decode attempt says whether the body is complete.
+                if (first and (res == .done or res == .incomplete)) {
+                    first = false;
+                    switch (request.expectAction(&p.request, p.framing, res == .done)) {
+                        .none => {},
+                        .reject_417 => return .{ .failed = error.ExpectationFailed },
+                        .send_continue => if (!self.sent_continue) {
+                            self.loadContinue();
+                            return .send_continue;
+                        },
+                    }
+                }
+                switch (res) {
                     .done => |d| {
                         var result = p;
                         result.request.body = self.read_buf[head_abs .. head_abs + d.body_len];
@@ -357,6 +397,9 @@ pub const Conn = struct {
         const clen = switch (p.framing) {
             .length => |n| n,
             .none, .chunked => {
+                // No body: only a non-100-continue expectation matters (417).
+                if (request.expectAction(&p.request, .none, true) == .reject_417)
+                    return .{ .failed = error.ExpectationFailed };
                 var result = p;
                 result.request.body = "";
                 result.body_consumed = 0;
@@ -378,6 +421,16 @@ pub const Conn = struct {
 
         // The absolute offset into read_buf where the body ends.
         const body_end = self.r_start + p.head_len + clen;
+
+        // R4/R5: after the size check, before waiting for body bytes.
+        switch (request.expectAction(&p.request, p.framing, self.r_end >= body_end)) {
+            .none => {},
+            .reject_417 => return .{ .failed = error.ExpectationFailed },
+            .send_continue => if (!self.sent_continue) {
+                self.loadContinue();
+                return .send_continue;
+            },
+        }
 
         // Fill until the full body is buffered.
         while (self.r_end < body_end) {
@@ -435,20 +488,72 @@ pub const Conn = struct {
         return self.w_len;
     }
 
-    /// Serialize the response HEAD with `content-length: resp.body.len` into
-    /// `write_buf` (no body bytes). Used to send the head of a large buffered
-    /// response before pumping the body in place. Returns `error.ResponseTooLarge`
-    /// if the head itself does not fit in `write_buf`.
-    fn serializeHeadWithLen(self: *Conn, resp: Response) error{ResponseTooLarge}!usize {
+    /// R3: the current `date` value, or "" when no cache is attached.
+    fn dateValue(self: *Conn) []const u8 {
+        const dc = self.date_cache orelse return "";
+        return dc.get(realtimeSec());
+    }
+
+    /// Serialize `resp` as `pl` dictates (head via `writeHeadPlanned`, then
+    /// the buffered body when `pl.write_body`) into `write_buf`. Returns
+    /// `error.ResponseTooLarge` when it does not fit (w_len = bytes that did).
+    pub fn serializePlanned(self: *Conn, resp: Response, pl: response_mod.Plan) error{ResponseTooLarge}!usize {
         var w = std.Io.Writer.fixed(self.write_buf);
-        resp.writeHeaders(&w, resp.body.len) catch {
+        const date = self.dateValue();
+        self.w_off = 0;
+        resp.writeHeadPlanned(&w, pl, date) catch {
             self.w_len = w.end;
-            self.w_off = 0;
+            return error.ResponseTooLarge;
+        };
+        if (pl.write_body) w.writeAll(resp.body) catch {
+            self.w_len = w.end;
             return error.ResponseTooLarge;
         };
         self.w_len = w.end;
-        self.w_off = 0;
         return self.w_len;
+    }
+
+    /// Serialize only the head for `pl` into `write_buf` (streams, and the
+    /// head of a body too large for `write_buf`).
+    pub fn serializeHeadPlanned(self: *Conn, resp: Response, pl: response_mod.Plan) error{ResponseTooLarge}!usize {
+        var w = std.Io.Writer.fixed(self.write_buf);
+        const date = self.dateValue();
+        self.w_off = 0;
+        resp.writeHeadPlanned(&w, pl, date) catch {
+            self.w_len = w.end;
+            return error.ResponseTooLarge;
+        };
+        self.w_len = w.end;
+        return self.w_len;
+    }
+
+    /// A bodyless `status` response with `connection: close` (terminal and
+    /// internal errors), best-effort.
+    fn serializeError(self: *Conn, status: response_mod.Status) void {
+        const r = Response.fromStatus(status);
+        _ = self.serializePlanned(r, response_mod.plan(r, .GET, 1, false)) catch {};
+    }
+
+    /// Push stream on the evented backend: render the head and the producer's
+    /// whole output into `write_buf` (close-delimited). False when it fails
+    /// or does not fit.
+    fn renderPush(self: *Conn, resp: Response, pl: response_mod.Plan) bool {
+        var w = std.Io.Writer.fixed(self.write_buf);
+        resp.writeHeadPlanned(&w, pl, self.dateValue()) catch return false;
+        const s = resp.streamer.?;
+        s.func(s.context, &w) catch return false;
+        self.w_off = 0;
+        self.w_len = w.end;
+        return true;
+    }
+
+    /// R5: load the interim response into `write_buf` (sent once per request).
+    fn loadContinue(self: *Conn) void {
+        const line = "HTTP/1.1 100 Continue\r\n\r\n";
+        @memcpy(self.write_buf[0..line.len], line);
+        self.w_off = 0;
+        self.w_len = line.len;
+        self.sent_continue = true;
     }
 
     /// Serialize the 101 WebSocket handshake by hand into `write_buf` (the generic
@@ -568,6 +673,12 @@ pub const Conn = struct {
                     }
                     switch (self.fillAndParse(t)) {
                         .need_more => return .want_read,
+                        .send_continue => {
+                            // Drain the interim 100, then resume reading the body
+                            // under the same request deadline.
+                            self.state = .writing_continue;
+                            continue;
+                        },
                         .closed => {
                             self.state = .closing;
                             return .done_close;
@@ -577,21 +688,21 @@ pub const Conn = struct {
                             const status: response_mod.Status = switch (e) {
                                 error.BodyTooLarge => .payload_too_large, // 413
                                 error.MalformedBody => .bad_request, // 400
+                                error.ExpectationFailed => .expectation_failed, // 417
                                 inline else => |pe| parser.statusFor(pe),
                             };
-                            var err_resp = Response.fromStatus(status);
-                            err_resp.keep_alive = false;
                             self.deadline_ns = no_deadline;
                             self.close_after_write = true;
                             // Serialize; ignore truncation for error responses
                             // (a short error response is still sent best-effort).
-                            _ = self.serializeResponse(err_resp) catch {};
+                            self.serializeError(status);
                             self.state = .writing;
                             // fall through to writing on the next iteration
                         },
                         .parsed => |p| {
                             // Clear deadline — we successfully parsed.
                             self.deadline_ns = no_deadline;
+                            self.sent_continue = false;
 
                             // Advance r_start past this request so the next
                             // compact() sees only pipelined leftovers.
@@ -617,9 +728,7 @@ pub const Conn = struct {
                                 if (self.serializeUpgrade(up.accept)) |_| {} else |_| {
                                     // 101 won't fit (absurdly small write_buf) — 500 + close.
                                     self.ws_upgrade = null;
-                                    var e500 = Response.fromStatus(.internal_server_error);
-                                    e500.keep_alive = false;
-                                    _ = self.serializeResponse(e500) catch {};
+                                    self.serializeError(.internal_server_error);
                                     self.close_after_write = true;
                                     self.state = .writing;
                                     continue;
@@ -628,63 +737,55 @@ pub const Conn = struct {
                                 continue;
                             }
 
-                            // Handle pull-streamed responses: true non-blocking streaming.
-                            // The legacy push `streamer` keeps buffer-or-500 behavior on
-                            // the evented path (see comment below).
-                            if (resp.pull_streamer) |ps| {
-                                // Chunked transfer-encoding + keep-alive when the request is
-                                // persistent; otherwise legacy connection-close raw framing.
-                                self.stream_chunked = persistent;
-                                resp.keep_alive = persistent; // header disposition (writeHead(chunked) drives the actual line)
-                                if (self.on_response) |hook| hook(&p.request, &resp);
-                                if (self.serializeHead(resp, self.stream_chunked)) |_| {} else |_| {
+                            // R1: the single framing decision. The evented backend has
+                            // no true push streaming: a push `streamer` that runs is
+                            // rendered into write_buf and the connection closes
+                            // (close-delimited), but rules 1-2 (no body) keep the
+                            // request's persistence.
+                            const is_push = resp.streamer != null and resp.pull_streamer == null;
+                            var pl = response_mod.plan(resp, p.request.method, p.request.version_minor, persistent);
+                            if (is_push and pl.run_producer) pl = response_mod.plan(resp, p.request.method, p.request.version_minor, false);
+                            resp.keep_alive = pl.keep_alive;
+
+                            // Observer hook (zero-cost when null).
+                            if (self.on_response) |hook| hook(&p.request, &resp);
+
+                            // Pull-streamed responses: true non-blocking streaming.
+                            if (pl.run_producer and resp.pull_streamer != null) {
+                                self.stream_chunked = pl.mode == .chunked;
+                                if (self.serializeHeadPlanned(resp, pl)) |_| {} else |_| {
                                     // Head won't fit (extremely small write_buf) — 500 + close.
-                                    var e500 = Response.fromStatus(.internal_server_error);
-                                    e500.keep_alive = false;
-                                    _ = self.serializeResponse(e500) catch {};
+                                    self.serializeError(.internal_server_error);
                                     self.stream_chunked = false;
                                     self.close_after_write = true;
                                     self.state = .writing;
                                     continue;
                                 }
-                                self.pull_streamer = ps;
+                                self.pull_streamer = resp.pull_streamer.?;
                                 self.last_produce_ns = monotonicNow();
-                                self.close_after_write = !self.stream_chunked; // chunked → keep-alive after terminator
+                                self.close_after_write = !pl.keep_alive; // chunked → keep-alive after terminator
                                 self.state = .writing; // pump the head first
                                 continue;
                             }
 
-                            // Handle push-streamed responses: no true streaming on the
-                            // evented path (v1 rule) — render into write_buf up to capacity.
-                            const is_streamed = resp.streamer != null;
-
-                            // Set keep_alive on the response header.
-                            resp.keep_alive = persistent and !is_streamed;
-
-                            // Observer hook (zero-cost when null).
-                            if (self.on_response) |hook| hook(&p.request, &resp);
-
-                            // Serialize into write_buf; detect overflow via error signal.
-                            if (self.serializeResponse(resp)) |_| {
-                                if (is_streamed) {
-                                    // Streamed but fit: still close-after-write (v1 rule).
-                                    self.close_after_write = true;
-                                } else if (!persistent) {
-                                    self.close_after_write = true;
-                                }
+                            if (pl.run_producer) {
+                                // Push stream: head + the producer's output, rendered into
+                                // write_buf (close-delimited); 500 when it does not fit.
+                                self.close_after_write = true;
+                                if (!self.renderPush(resp, pl)) self.serializeError(.internal_server_error);
+                            } else if (self.serializePlanned(resp, pl)) |_| {
+                                if (!pl.keep_alive) self.close_after_write = true;
                             } else |_| {
                                 // Response body overflowed write_buf — send the head from
                                 // write_buf, then pump the body in place (no copy).
                                 // Only fall back to 500 if the head itself overflows.
-                                if (self.serializeHeadWithLen(resp)) |_| {
-                                    self.pending_body = resp.body;
+                                if (self.serializeHeadPlanned(resp, pl)) |_| {
+                                    self.pending_body = if (pl.write_body) resp.body else &.{};
                                     self.body_phase = false; // head first; body_phase set after wrote_all
-                                    if (!persistent) self.close_after_write = true;
+                                    if (!pl.keep_alive) self.close_after_write = true;
                                 } else |_| {
                                     // Head too large — synthesize 500 and close.
-                                    var e500 = Response.fromStatus(.internal_server_error);
-                                    e500.keep_alive = false;
-                                    _ = self.serializeResponse(e500) catch {};
+                                    self.serializeError(.internal_server_error);
                                     self.close_after_write = true;
                                 }
                             }
@@ -882,6 +983,19 @@ pub const Conn = struct {
                     }
                 },
 
+                .writing_continue => switch (self.pumpWrite(t)) {
+                    .want_write => return .want_write,
+                    .closed => {
+                        self.state = .closing;
+                        return .done_close;
+                    },
+                    .wrote_all => {
+                        self.w_off = 0;
+                        self.w_len = 0;
+                        self.state = .reading_body;
+                    },
+                },
+
                 .keep_alive_idle => {
                     // Waiting for the next pipelined/keep-alive request.
                     // Clear idle deadline and set read deadline for the new request.
@@ -925,10 +1039,8 @@ pub const Conn = struct {
         self.deadline_ns = no_deadline;
         switch (self.state) {
             .reading_head, .reading_body => {
-                var r408 = Response.fromStatus(.request_timeout);
-                r408.keep_alive = false;
                 self.close_after_write = true;
-                _ = self.serializeResponse(r408) catch {};
+                self.serializeError(.request_timeout);
                 self.state = .writing;
                 return .want_write;
             },

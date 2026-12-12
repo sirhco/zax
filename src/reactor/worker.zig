@@ -117,6 +117,8 @@ pub const Worker = struct {
     /// is removed from epoll to stop busy-spinning; it is re-added in closeSlot
     /// once a slot + fd frees up.
     accept_paused: bool = false,
+    /// R3: one formatted Date per second for every connection on this worker.
+    date_cache: @import("../http/response.zig").DateCache = .{},
 
     // Sentinel data.u64 values for the listen and wake fds.
     // They must not collide with any valid slot index (0..max_connections-1).
@@ -523,6 +525,7 @@ pub const Worker = struct {
             // Initialise / reuse the slot.
             slot.conn = Conn.init(slot.read_buf, slot.write_buf, &slot.arena);
             applyConnConfig(&slot.conn, self.opts);
+            slot.conn.date_cache = &self.date_cache;
             slot.fd = conn_fd;
             slot.active = true;
 

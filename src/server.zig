@@ -543,7 +543,8 @@ pub fn App(comptime AppState: type) type {
                             .path = req.path,
                             .status = resp.status.code(),
                             .duration_ns = dur,
-                            .bytes = resp.body.len,
+                            // R10: 0 when no body bytes will be written (1xx/204/304, HEAD).
+                            .bytes = if (response.writesBody(resp.status, req.method)) resp.body.len else 0,
                             .request_id = rid,
                         };
                         for (b.app.observers.items) |obs| obs.func(obs.context, rec);
