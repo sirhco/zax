@@ -1738,7 +1738,7 @@ test "contrast: Json handler does allocate (discriminates the alloc check)" {
     try app.post("/u", jsonHandler);
 
     var hs: [request.max_headers]Header = undefined;
-    const raw = "POST /u HTTP/1.1\r\nContent-Length: 16\r\n\r\n{\"name\":\"grace\"}";
+    const raw = "POST /u HTTP/1.1\r\nHost: x\r\nContent-Length: 16\r\n\r\n{\"name\":\"grace\"}";
     var parsed = parser.parseHead(raw, &hs) catch unreachable;
     parsed.request.body = raw[parsed.head_len .. parsed.head_len + parsed.request.contentLength().?];
 
@@ -1824,7 +1824,7 @@ test "errors: extractor failures map to 4xx, handler errors to mapped status" {
 
     var rb: [2048]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, doRequest(io, port, "GET /users/abc HTTP/1.1\r\nHost: x\r\n\r\n", &rb), "400 Bad Request") != null);
-    try testing.expect(std.mem.indexOf(u8, doRequest(io, port, "POST /u HTTP/1.1\r\nContent-Length: 9\r\n\r\n{not json", &rb), "422 Unprocessable Entity") != null);
+    try testing.expect(std.mem.indexOf(u8, doRequest(io, port, "POST /u HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\n{not json", &rb), "422 Unprocessable Entity") != null);
     try testing.expect(std.mem.indexOf(u8, doRequest(io, port, "GET /nf HTTP/1.1\r\nHost: x\r\n\r\n", &rb), "404 Not Found") != null);
     try testing.expect(std.mem.indexOf(u8, doRequest(io, port, "GET /conflict HTTP/1.1\r\nHost: x\r\n\r\n", &rb), "409 Conflict") != null);
     try testing.expect(std.mem.indexOf(u8, doRequest(io, port, "GET /boom HTTP/1.1\r\nHost: x\r\n\r\n", &rb), "500 Internal Server Error") != null);
@@ -1967,7 +1967,7 @@ test "limits: oversized body returns 413" {
     var loop_fut = startTestApp(io, &app, port);
 
     var rb: [2048]u8 = undefined;
-    const r = doRequest(io, port, "POST /u HTTP/1.1\r\nContent-Length: 20\r\n\r\n01234567890123456789", &rb);
+    const r = doRequest(io, port, "POST /u HTTP/1.1\r\nHost: x\r\nContent-Length: 20\r\n\r\n01234567890123456789", &rb);
     try testing.expect(std.mem.indexOf(u8, r, "413 Payload Too Large") != null);
 
     app.requestShutdown(io);

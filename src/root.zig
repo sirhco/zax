@@ -13,6 +13,7 @@ pub const syntax = @import("http/syntax.zig");
 pub const Request = request.Request;
 pub const Method = request.Method;
 pub const Header = request.Header;
+pub const Framing = request.Framing;
 pub const Response = response.Response;
 pub const sse = @import("http/sse.zig");
 pub const chunked = @import("http/chunked.zig");

@@ -4,6 +4,7 @@
 //! are valid only for the lifetime of that buffer (i.e. the request).
 
 const std = @import("std");
+const syntax = @import("syntax.zig");
 
 pub const Method = enum {
     GET,
@@ -25,6 +26,114 @@ pub const Header = struct {
     name: []const u8,
     value: []const u8,
 };
+
+/// How a request body is delimited (RFC 9112 §6.3). Decided once, by
+/// `framingFrom` during `parser.parseHead`; both server backends read the
+/// body only according to this value.
+pub const Framing = union(enum) {
+    /// No Content-Length and no Transfer-Encoding: the body is empty, for every
+    /// method.
+    none,
+    /// A single, valid Content-Length.
+    length: usize,
+    /// Transfer-Encoding whose only (and final) coding is `chunked`.
+    chunked,
+};
+
+/// Framing failures. Both are request-caused and terminal for the connection.
+pub const FramingError = error{
+    /// Ambiguous or invalid framing → 400: a bad or repeated Content-Length,
+    /// CL together with TE, repeated TE, TE in HTTP/1.0, or a TE list whose
+    /// final coding is not `chunked` (RFC 9112 §6.3 rules 3-5).
+    InvalidFraming,
+    /// TE ends in `chunked` but lists another coding before it → 501
+    /// (RFC 9112 §6.1: zax decodes no transfer-coding other than chunked).
+    UnknownTransferCoding,
+};
+
+/// Every field line of one framing header (Content-Length or
+/// Transfer-Encoding): how many there were, and the first one's value.
+pub const FieldSummary = struct {
+    count: usize = 0,
+    first: []const u8 = "",
+
+    pub fn add(self: *FieldSummary, value: []const u8) void {
+        if (self.count == 0) self.first = value;
+        self.count += 1;
+    }
+};
+
+/// The single body-framing decision (R10-R12). `cl`/`te` summarize every
+/// Content-Length / Transfer-Encoding field line. Any doubt is an error, never
+/// "no body": ignoring a framing header is what lets a smuggled request
+/// through.
+pub fn framingFrom(cl: FieldSummary, te: FieldSummary, version_minor: u8) FramingError!Framing {
+    if (te.count > 0) {
+        // RFC 9112 §6.1: TE in an HTTP/1.0 request is faulty framing.
+        if (version_minor == 0) return error.InvalidFraming;
+        // RFC 9112 §6.3 rule 3: CL with TE is a smuggling vector; so is a
+        // repeated TE field (two parsers may read different lines).
+        if (cl.count > 0 or te.count > 1) return error.InvalidFraming;
+        try checkTransferCodings(te.first);
+        return .chunked;
+    }
+    if (cl.count > 1) return error.InvalidFraming;
+    if (cl.count == 1) {
+        // 1*DIGIT only: no sign, no "_", no list ("5, 5"), no overflow.
+        const n = syntax.parseDecimal(std.mem.trim(u8, cl.first, " \t")) orelse
+            return error.InvalidFraming;
+        return .{ .length = n };
+    }
+    return .none;
+}
+
+/// `framingFrom` over a header list (scans every field line). Public so
+/// callers and tests can recompute the decision `parseHead` made.
+pub fn framingOf(headers: []const Header, version_minor: u8) FramingError!Framing {
+    var cl: FieldSummary = .{};
+    var te: FieldSummary = .{};
+    for (headers) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "content-length")) {
+            cl.add(h.value);
+        } else if (std.ascii.eqlIgnoreCase(h.name, "transfer-encoding")) {
+            te.add(h.value);
+        }
+    }
+    return framingFrom(cl, te, version_minor);
+}
+
+/// Transfer-Encoding list rules (R11): codings are compared
+/// case-insensitively, empty list elements are ignored (RFC 9110 §5.6.1), at
+/// least one coding is required, the final coding must be `chunked` and
+/// `chunked` may appear only once (RFC 9112 §6.3 rule 4). Any other coding
+/// before it is unsupported (501).
+fn checkTransferCodings(value: []const u8) FramingError!void {
+    var n: usize = 0;
+    var n_chunked: usize = 0;
+    var last: []const u8 = "";
+    var it = std.mem.splitScalar(u8, value, ',');
+    while (it.next()) |raw| {
+        const coding = std.mem.trim(u8, raw, " \t");
+        if (coding.len == 0) continue;
+        n += 1;
+        if (std.ascii.eqlIgnoreCase(coding, "chunked")) n_chunked += 1;
+        last = coding;
+    }
+    if (n == 0) return error.InvalidFraming;
+    if (!std.ascii.eqlIgnoreCase(last, "chunked") or n_chunked != 1) return error.InvalidFraming;
+    if (n > 1) return error.UnknownTransferCoding;
+}
+
+/// The last non-empty coding in a Transfer-Encoding value, or "".
+fn lastCoding(value: []const u8) []const u8 {
+    var last: []const u8 = "";
+    var it = std.mem.splitScalar(u8, value, ',');
+    while (it.next()) |raw| {
+        const coding = std.mem.trim(u8, raw, " \t");
+        if (coding.len != 0) last = coding;
+    }
+    return last;
+}
 
 /// Maximum header fields captured per request. Excess headers are a parse error
 /// rather than a silent truncation.
@@ -53,9 +162,16 @@ pub const Request = struct {
         return null;
     }
 
+    /// The Content-Length value when there is exactly one Content-Length
+    /// field and it is 1*DIGIT (no sign, separators or list); null otherwise.
+    /// The server does not use this: it reads the body by `Parsed.framing`.
     pub fn contentLength(self: *const Request) ?usize {
-        const v = self.header("content-length") orelse return null;
-        return std.fmt.parseInt(usize, std.mem.trim(u8, v, " \t"), 10) catch null;
+        var cl: FieldSummary = .{};
+        for (self.headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "content-length")) cl.add(h.value);
+        }
+        if (cl.count != 1) return null;
+        return syntax.parseDecimal(std.mem.trim(u8, cl.first, " \t"));
     }
 
     /// Whether the connection should be kept alive after this request.
@@ -90,11 +206,13 @@ pub const Request = struct {
         return n_cl >= 1 and n_te >= 1;
     }
 
-    /// Whether the request body uses chunked transfer-encoding (unsupported in
-    /// v1.1 — the server rejects these with 411).
+    /// Whether the last non-empty coding of the first Transfer-Encoding field
+    /// is `chunked`. The server does not use this: it reads the body by
+    /// `Parsed.framing`, which also rejects the cases this tolerates
+    /// (repeated TE, other codings before chunked).
     pub fn isChunked(self: *const Request) bool {
         const te = self.header("transfer-encoding") orelse return false;
-        return hasToken(te, "chunked");
+        return std.ascii.eqlIgnoreCase(lastCoding(te), "chunked");
     }
 };
 
@@ -136,6 +254,69 @@ test "isChunked detects chunked transfer-encoding" {
     try testing.expect(reqWith(1, &.{.{ .name = "transfer-encoding", .value = "gzip, chunked" }}).isChunked());
     try testing.expect(!reqWith(1, &.{.{ .name = "Transfer-Encoding", .value = "gzip" }}).isChunked());
     try testing.expect(!reqWith(1, &.{}).isChunked());
+    // Strict: chunked must be the LAST coding.
+    try testing.expect(!reqWith(1, &.{.{ .name = "Transfer-Encoding", .value = "chunked, gzip" }}).isChunked());
+    try testing.expect(!reqWith(1, &.{.{ .name = "Transfer-Encoding", .value = "xchunked" }}).isChunked());
+    try testing.expect(reqWith(1, &.{.{ .name = "Transfer-Encoding", .value = "Chunked ," }}).isChunked());
+}
+
+test "contentLength: exactly one 1*DIGIT field, else null" {
+    try testing.expectEqual(@as(?usize, 5), reqWith(1, &.{.{ .name = "Content-Length", .value = "5" }}).contentLength());
+    try testing.expectEqual(@as(?usize, 0), reqWith(1, &.{.{ .name = "content-length", .value = " 0 " }}).contentLength());
+    try testing.expectEqual(@as(?usize, null), reqWith(1, &.{}).contentLength());
+    for ([_][]const u8{ "+5", "1_0", "-1", "", "abc", "5, 5", "99999999999999999999999" }) |v| {
+        try testing.expectEqual(@as(?usize, null), reqWith(1, &.{.{ .name = "Content-Length", .value = v }}).contentLength());
+    }
+    try testing.expectEqual(@as(?usize, null), reqWith(1, &.{
+        .{ .name = "Content-Length", .value = "5" },
+        .{ .name = "Content-Length", .value = "5" },
+    }).contentLength());
+}
+
+test "framingOf: R10-R12 truth table" {
+    const H = Header;
+    const E = FramingError;
+    const Row = struct { vm: u8, hs: []const H, want: E!Framing };
+    const rows = [_]Row{
+        // No framing headers → no body, for every method.
+        .{ .vm = 1, .hs = &.{}, .want = .none },
+        .{ .vm = 0, .hs = &.{.{ .name = "Host", .value = "x" }}, .want = .none },
+        // Content-Length (R10).
+        .{ .vm = 1, .hs = &.{.{ .name = "Content-Length", .value = "5" }}, .want = .{ .length = 5 } },
+        .{ .vm = 0, .hs = &.{.{ .name = "content-length", .value = "0" }}, .want = .{ .length = 0 } },
+        .{ .vm = 1, .hs = &.{.{ .name = "Content-Length", .value = "abc" }}, .want = error.InvalidFraming },
+        .{ .vm = 1, .hs = &.{.{ .name = "Content-Length", .value = "+5" }}, .want = error.InvalidFraming },
+        .{ .vm = 1, .hs = &.{.{ .name = "Content-Length", .value = "1_0" }}, .want = error.InvalidFraming },
+        .{ .vm = 1, .hs = &.{.{ .name = "Content-Length", .value = "-1" }}, .want = error.InvalidFraming },
+        .{ .vm = 1, .hs = &.{.{ .name = "Content-Length", .value = "" }}, .want = error.InvalidFraming },
+        .{ .vm = 1, .hs = &.{.{ .name = "Content-Length", .value = "5, 5" }}, .want = error.InvalidFraming },
+        .{ .vm = 1, .hs = &.{.{ .name = "Content-Length", .value = "99999999999999999999999" }}, .want = error.InvalidFraming },
+        .{ .vm = 1, .hs = &.{ .{ .name = "Content-Length", .value = "5" }, .{ .name = "content-length", .value = "5" } }, .want = error.InvalidFraming },
+        // Transfer-Encoding (R11), in check order.
+        .{ .vm = 1, .hs = &.{.{ .name = "Transfer-Encoding", .value = "chunked" }}, .want = .chunked },
+        .{ .vm = 1, .hs = &.{.{ .name = "transfer-encoding", .value = "CHUNKED" }}, .want = .chunked },
+        .{ .vm = 1, .hs = &.{.{ .name = "Transfer-Encoding", .value = "chunked," }}, .want = .chunked },
+        .{ .vm = 1, .hs = &.{.{ .name = "Transfer-Encoding", .value = " , chunked" }}, .want = .chunked },
+        .{ .vm = 0, .hs = &.{.{ .name = "Transfer-Encoding", .value = "chunked" }}, .want = error.InvalidFraming },
+        .{ .vm = 1, .hs = &.{ .{ .name = "Content-Length", .value = "5" }, .{ .name = "Transfer-Encoding", .value = "chunked" } }, .want = error.InvalidFraming },
+        .{ .vm = 1, .hs = &.{ .{ .name = "Transfer-Encoding", .value = "chunked" }, .{ .name = "Transfer-Encoding", .value = "chunked" } }, .want = error.InvalidFraming },
+        .{ .vm = 1, .hs = &.{.{ .name = "Transfer-Encoding", .value = "" }}, .want = error.InvalidFraming },
+        .{ .vm = 1, .hs = &.{.{ .name = "Transfer-Encoding", .value = " , " }}, .want = error.InvalidFraming },
+        .{ .vm = 1, .hs = &.{.{ .name = "Transfer-Encoding", .value = "gzip" }}, .want = error.InvalidFraming },
+        .{ .vm = 1, .hs = &.{.{ .name = "Transfer-Encoding", .value = "xchunked" }}, .want = error.InvalidFraming },
+        .{ .vm = 1, .hs = &.{.{ .name = "Transfer-Encoding", .value = "chunked, gzip" }}, .want = error.InvalidFraming },
+        .{ .vm = 1, .hs = &.{.{ .name = "Transfer-Encoding", .value = "chunked, chunked" }}, .want = error.InvalidFraming },
+        .{ .vm = 1, .hs = &.{.{ .name = "Transfer-Encoding", .value = "gzip, chunked" }}, .want = error.UnknownTransferCoding },
+        .{ .vm = 1, .hs = &.{.{ .name = "Transfer-Encoding", .value = "identity, chunked" }}, .want = error.UnknownTransferCoding },
+    };
+    for (rows) |row| {
+        const got = framingOf(row.hs, row.vm);
+        if (row.want) |want| {
+            try testing.expectEqual(want, try got);
+        } else |want_err| {
+            try testing.expectError(want_err, got);
+        }
+    }
 }
 
 test "hasFramingConflict detects smuggling framing" {

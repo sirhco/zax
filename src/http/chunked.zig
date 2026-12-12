@@ -1,6 +1,7 @@
 //! HTTP/1.1 chunked transfer-encoding wire framing.
 
 const std = @import("std");
+const syntax = @import("syntax.zig");
 const Writer = std.Io.Writer;
 
 /// Write one chunk: `<hexlen>\r\n<data>\r\n`. Empty `data` writes nothing — a
@@ -82,8 +83,14 @@ pub const DecodeResult = union(enum) {
 /// Decode a chunked request body IN PLACE. `buf` starts at the first chunk-size
 /// line. On `.done`, the decoded body is buf[0..body_len]; bytes at
 /// buf[consumed..] (a pipelined next request) are untouched. `max` caps decoded
-/// length (0 = unbounded). Tolerates chunk extensions (`<hex>;...`) and trailer
-/// headers after the 0-chunk (both skipped, not surfaced).
+/// length (0 = unbounded).
+///
+/// STRICT framing (RFC 9112 §7.1, R13): chunk-size is 1*HEXDIG (no sign, "_",
+/// "0x" or leading space), what follows it on the line must be a valid
+/// chunk-ext list (validated, then skipped), every line ends in CRLF (a bare LF
+/// is malformed as soon as it is buffered), and each trailer line must be a
+/// valid header field (validated, then discarded). A lenient decoder here would
+/// disagree with a strict front-end about where the body ends.
 ///
 /// TWO-PASS and REPEAT-SAFE: pass 1 validates framing + measures WITHOUT writing,
 /// so calling this repeatedly on a growing buffer (incremental reads) never
@@ -95,20 +102,23 @@ pub fn decodeInPlace(buf: []u8, max: usize) DecodeResult {
     var total: usize = 0;
     const consumed = blk: {
         while (true) {
-            const line_end = std.mem.indexOfPos(u8, buf, i, "\r\n") orelse return .incomplete;
-            var size_end = line_end;
-            if (std.mem.indexOfScalarPos(u8, buf[0..line_end], i, ';')) |semi| size_end = semi;
-            const size_tok = buf[i..size_end];
-            if (size_tok.len == 0) return .malformed;
-            const size = std.fmt.parseInt(usize, size_tok, 16) catch return .malformed;
-            const data_start = line_end + 2;
+            // chunk-size [ chunk-ext ] CRLF
+            const lf = std.mem.indexOfScalarPos(u8, buf, i, '\n') orelse return .incomplete;
+            if (lf == i or buf[lf - 1] != '\r') return .malformed; // bare LF
+            const line_end = lf - 1;
+            const size_end = hexEnd(buf, i, line_end);
+            const size = syntax.parseHex(buf[i..size_end]) orelse return .malformed; // empty or overflow
+            if (!syntax.chunkExtValid(buf[size_end..line_end])) return .malformed;
+            const data_start = lf + 1;
             if (size == 0) {
-                // last chunk: skip trailer header lines to the final blank line.
+                // last chunk: trailer field lines up to the final empty line.
                 var j = data_start;
                 while (true) {
-                    const te = std.mem.indexOfPos(u8, buf, j, "\r\n") orelse return .incomplete;
-                    if (te == j) break :blk te + 2; // empty line → end of body
-                    j = te + 2;
+                    const tlf = std.mem.indexOfScalarPos(u8, buf, j, '\n') orelse return .incomplete;
+                    if (tlf == j or buf[tlf - 1] != '\r') return .malformed; // bare LF
+                    if (tlf - 1 == j) break :blk tlf + 1; // empty line → end of body
+                    if (!trailerLineValid(buf[j .. tlf - 1])) return .malformed;
+                    j = tlf + 1;
                 }
             }
             // Use subtraction to avoid usize overflow on attacker-supplied size.
@@ -129,9 +139,7 @@ pub fn decodeInPlace(buf: []u8, max: usize) DecodeResult {
     var w: usize = 0;
     while (true) {
         const line_end = std.mem.indexOfPos(u8, buf, ri, "\r\n").?;
-        var size_end = line_end;
-        if (std.mem.indexOfScalarPos(u8, buf[0..line_end], ri, ';')) |semi| size_end = semi;
-        const size = std.fmt.parseInt(usize, buf[ri..size_end], 16) catch unreachable;
+        const size = syntax.parseHex(buf[ri..hexEnd(buf, ri, line_end)]).?; // validated in pass 1
         const data_start = line_end + 2;
         if (size == 0) break;
         std.mem.copyForwards(u8, buf[w .. w + size], buf[data_start .. data_start + size]);
@@ -139,6 +147,21 @@ pub fn decodeInPlace(buf: []u8, max: usize) DecodeResult {
         ri = data_start + size + 2;
     }
     return .{ .done = .{ .body_len = w, .consumed = consumed } };
+}
+
+/// One past the run of HEXDIG starting at buf[start], bounded by `end`.
+fn hexEnd(buf: []const u8, start: usize, end: usize) usize {
+    var k = start;
+    while (k < end and std.ascii.isHex(buf[k])) k += 1;
+    return k;
+}
+
+/// A trailer line follows the request-header rules (R6/R7): token name
+/// immediately followed by ':', then a field value.
+fn trailerLineValid(line: []const u8) bool {
+    const colon = std.mem.indexOfScalar(u8, line, ':') orelse return false;
+    return syntax.isToken(line[0..colon]) and
+        syntax.isFieldValue(std.mem.trim(u8, line[colon + 1 ..], " \t"));
 }
 
 const testing = std.testing;
@@ -268,6 +291,61 @@ test "decodeInPlace: oversized chunk size does not overflow" {
     try std.testing.expect(r == .incomplete);
 }
 
+test "decodeInPlace: R13 strict framing table" {
+    const Row = struct { raw: []const u8, want: std.meta.Tag(DecodeResult) };
+    const rows = [_]Row{
+        .{ .raw = "5\r\nhello\r\n0\r\n\r\n", .want = .done },
+        .{ .raw = "5 ;a=b\r\nhello\r\n0\r\n\r\n", .want = .done },
+        .{ .raw = "5;a=\"q s\";b\r\nhello\r\n0;z\r\n\r\n", .want = .done },
+        .{ .raw = "5\r\nhello\r\n0\r\nX-T: 1\r\nY:\r\n\r\n", .want = .done },
+        .{ .raw = "A\r\n0123456789\r\n0\r\n\r\n", .want = .done },
+        // chunk-size: 1*HEXDIG only.
+        .{ .raw = "+5\r\nhello\r\n0\r\n\r\n", .want = .malformed },
+        .{ .raw = "0_5\r\nhello\r\n0\r\n\r\n", .want = .malformed },
+        .{ .raw = "0x5\r\nhello\r\n0\r\n\r\n", .want = .malformed },
+        .{ .raw = " 5\r\nhello\r\n0\r\n\r\n", .want = .malformed },
+        .{ .raw = "\r\nhello\r\n0\r\n\r\n", .want = .malformed },
+        .{ .raw = "FFFFFFFFFFFFFFFFF1\r\nhello\r\n0\r\n\r\n", .want = .malformed },
+        // chunk-ext grammar.
+        .{ .raw = "5 x\r\nhello\r\n0\r\n\r\n", .want = .malformed },
+        .{ .raw = "5;\r\nhello\r\n0\r\n\r\n", .want = .malformed },
+        .{ .raw = "5;a\nb\r\nhello\r\n0\r\n\r\n", .want = .malformed },
+        .{ .raw = "5;a=\"open\r\nhello\r\n0\r\n\r\n", .want = .malformed },
+        .{ .raw = "5;a\x00\r\nhello\r\n0\r\n\r\n", .want = .malformed },
+        // line endings.
+        .{ .raw = "5\nhello\n0\n\n", .want = .malformed },
+        .{ .raw = "5\r\nhello\r\n0\n\n", .want = .malformed },
+        .{ .raw = "5\r\nhello\r\n0\r\n\n", .want = .malformed },
+        .{ .raw = "5\r\nhello\n\n", .want = .malformed }, // missing CRLF after data
+        // trailers follow the header-field rules.
+        .{ .raw = "0\r\nX T: 1\r\n\r\n", .want = .malformed },
+        .{ .raw = "0\r\n: v\r\n\r\n", .want = .malformed },
+        .{ .raw = "0\r\nNoColon\r\n\r\n", .want = .malformed },
+        .{ .raw = "0\r\n folded: v\r\n\r\n", .want = .malformed },
+        .{ .raw = "0\r\nX: a\x01\r\n\r\n", .want = .malformed },
+        .{ .raw = "0\r\nX: a\rb\r\n\r\n", .want = .malformed },
+        // still incomplete (not yet decidable).
+        .{ .raw = "5", .want = .incomplete },
+        .{ .raw = "5\r", .want = .incomplete },
+        .{ .raw = "5\r\nhel", .want = .incomplete },
+        .{ .raw = "0\r\nX-T: 1\r\n", .want = .incomplete },
+    };
+    for (rows) |row| {
+        var buf: [128]u8 = undefined;
+        @memcpy(buf[0..row.raw.len], row.raw);
+        const got = decodeInPlace(buf[0..row.raw.len], 0);
+        if (got != row.want) {
+            std.debug.print("got {s}, want {s}: {f}\n", .{ @tagName(got), @tagName(row.want), std.ascii.hexEscape(row.raw, .lower) });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "decodeInPlace: a bare LF is malformed before the chunk line completes" {
+    var buf = "5\nhel".*;
+    try testing.expect(decodeInPlace(&buf, 0) == .malformed);
+}
+
 test "fuzz: decodeInPlace never panics on arbitrary input" {
     try std.testing.fuzz({}, struct {
         fn one(_: void, smith: *std.testing.Smith) anyerror!void {
@@ -277,12 +355,24 @@ test "fuzz: decodeInPlace never panics on arbitrary input" {
             const n2 = smith.sliceWithHash(&buf, 0x9003);
             _ = decodeInPlace(buf[0..n2], 0); // unbounded max
         }
-    }.one, .{ .corpus = &.{
-        "5\r\nhello\r\n0\r\n\r\n",
-        "5;ext=1\r\nhello\r\n0\r\nX-T: 1\r\n\r\n",
-        "0\r\n\r\n",
-        "zz\r\nbad\r\n",
-        "fffffffffffffffe\r\nhi\r\n0\r\n\r\n",
-        "",
-    } });
+    }.one, .{
+        .corpus = &.{
+            "5\r\nhello\r\n0\r\n\r\n",
+            "5;ext=1\r\nhello\r\n0\r\nX-T: 1\r\n\r\n",
+            "0\r\n\r\n",
+            "zz\r\nbad\r\n",
+            "fffffffffffffffe\r\nhi\r\n0\r\n\r\n",
+            "",
+            // Audit probe bodies (h11audit/probe.py).
+            "5;foo=bar\r\nhello\r\n0\r\n\r\n",
+            "5\r\nhello\r\n0\r\nX-T: 1\r\n\r\n",
+            "FFFFFFFFFFFFFFFFF1\r\nhello\r\n0\r\n\r\n",
+            "0_5\r\nhello\r\n0\r\n\r\n",
+            "+5\r\nhello\r\n0\r\n\r\n",
+            "0x5\r\nhello\r\n0\r\n\r\n",
+            "5\nhello\n0\n\n",
+            "5\r\nhelloXX0\r\n\r\n",
+            "5;a\nb\r\nhello\r\n0\r\n\r\n",
+        },
+    });
 }
