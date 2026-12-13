@@ -127,7 +127,7 @@ pub const WsSession = struct {
         var w = std.Io.Writer.fixed(self.out_buf[self.o_end..]);
         ws.writeFrame(&w, opcode, payload) catch {
             // out_buf overflow -> backpressure limit exceeded -> close.
-            self.closing = true;
+            self.conn.close();
             return error.WriteFailed;
         };
         self.o_end += w.end;
@@ -136,7 +136,7 @@ pub const WsSession = struct {
         if (self.cur_t) |t| {
             switch (self.drainOut(t)) {
                 .closed => {
-                    self.closing = true;
+                    self.conn.close();
                     return error.WriteFailed;
                 },
                 .blocked, .empty => {},
@@ -201,6 +201,28 @@ test "WsSession: a close frame yields done_close" {
     var sess = WsSession.init(&rbuf, &obuf, .{ .on_message = echoOnMessage }, @ptrCast(&st), arena.allocator(), 1 << 20);
     sess.bind();
     try testing.expectEqual(StepResult.done_close, sess.onReadable(ft.transport()));
+}
+
+test "WsSession: no on_message after a send has overflowed the buffer" {
+    const St = struct {
+        fn onMessage(conn: *ws.WsConn, _: ws.Frame) void {
+            conn.state(*usize).* += 1;
+            conn.send(.text, "longer than out_buf") catch {};
+        }
+    };
+    // Two messages in one read; answering the first one ends the connection.
+    const frames = [_]u8{ 0x81, 0x81, 0, 0, 0, 0, 'a' } ++ [_]u8{ 0x81, 0x81, 0, 0, 0, 0, 'b' };
+    var ft = transport_mod.FakeTransport.init(testing.allocator, &.{&frames});
+    defer ft.deinit();
+    var rbuf: [64]u8 = undefined;
+    var obuf: [8]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var count: usize = 0;
+    var sess = WsSession.init(&rbuf, &obuf, .{ .on_message = St.onMessage }, @ptrCast(&count), arena.allocator(), 1 << 20);
+    sess.bind();
+    try testing.expectEqual(StepResult.done_close, sess.onReadable(ft.transport()));
+    try testing.expectEqual(@as(usize, 1), count);
 }
 
 test "WsSession: seed handles a source that overlaps its own read buffer (pipelined frame)" {

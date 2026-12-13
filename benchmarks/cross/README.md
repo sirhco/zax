@@ -99,7 +99,9 @@ INFLIGHT=$(nproc) ./run.sh            # cap = core count; adds zax / zax-cap row
 INFLIGHT=8 ./run.sh                   # fixed cap of 8
 ```
 
-A good starting value is roughly the core count. The hypothesis: p99.9/max flatten
+For this benchmark, whose connections are always busy, a good starting value is
+roughly the core count (a real server needs more, see `max_in_flight` in the main
+README). The hypothesis: p99.9/max flatten
 toward axum/go while median + throughput hold (backpressure shifts work to the kernel
 backlog instead of burning threads). `INFLIGHT` and `AB` are **mutually exclusive for the zax passes — `AB=1` takes
 precedence** (INFLIGHT is ignored when AB=1 is set). Run them separately for a
@@ -109,10 +111,10 @@ clean single-knob result per section.
 
 `Options.max_in_flight` is the framework-level, `Io`-agnostic cap (works on any backend;
 zax owns it): at the cap, new connections wait in the kernel backlog. An app that
-constructs its own `std.Io.Threaded` can also limit its threads with
-`concurrent_limit`. Past it, zax serves the next connection on the accept loop, which
-accepts no others until that connection ends, so prefer `max_in_flight`. The
-`async_limit` of `Io.Threaded` has not limited connections since 0.25.1.
+constructs its own `std.Io.Threaded` can also limit its threads by setting both
+`async_limit` and `concurrent_limit`. Past both, zax serves the next connection on the
+accept loop, which accepts no others until that connection ends, so prefer
+`max_in_flight`. Since 0.25.1, `async_limit` alone does not limit connections.
 
 ### Off-box / true tail (confirm model vs oversubscription)
 

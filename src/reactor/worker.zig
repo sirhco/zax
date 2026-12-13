@@ -1715,6 +1715,7 @@ test "worker: a paused worker without connections accepts again" {
     }, .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } }, &shutdown);
     defer worker.deinit();
     worker.pauseAccept(.MFILE);
+    const t0 = monotonicNow();
 
     const cfd = try testConnect(testGetPort(worker.listen_fd));
     defer closeFd(cfd);
@@ -1729,10 +1730,13 @@ test "worker: a paused worker without connections accepts again" {
         if (n != -1) break;
         testSleep(10);
     }
+    const ms = @divTrunc(monotonicNow() - t0, std.time.ns_per_ms);
     shutdown.store(true, .release);
     worker.wake();
     thread.join();
     try testing.expect(n > 0);
+    // An idle worker polls for 1000 ms at a time unless the retry shortens it.
+    try testing.expect(ms < 900);
     try testing.expect(std.mem.startsWith(u8, buf[0..@intCast(n)], "HTTP/1.1 200 "));
     try testing.expect(!worker.accept_paused);
 }

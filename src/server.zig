@@ -178,8 +178,8 @@ pub const Options = struct {
     tcp_nodelay: bool = true,
     /// Cap concurrent in-flight connections (backpressure). When this many
     /// connections are being served, the accept loop stops accepting until one
-    /// finishes — new connections wait in the kernel accept backlog. Bounds the
-    /// live-thread count under `Io.Threaded` to tame CPU oversubscription and the
+    /// finishes — new connections wait in the kernel accept backlog. Limits the
+    /// busy threads under `Io.Threaded` to tame CPU oversubscription and the
     /// latency tail. 0 = unbounded (default): one thread per open connection,
     /// idle ones included. Idle connections count towards the cap too, so a cap
     /// near the core count lets a few idle clients hold up everyone else until

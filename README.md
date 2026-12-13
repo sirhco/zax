@@ -821,15 +821,19 @@ Configurable via `ServerOptions`:
 | `max_in_flight` | `0` (unbounded) | threaded backend: open connections served at once; further ones wait in the accept backlog |
 
 `serve` and `serveTls` use one thread per open connection, idle ones included, and
-set no limit of their own. `std.Io.Threaded` keeps its threads for reuse, so their
-number stays at the highest number of connections open at once. On a server that
-untrusted clients can reach, set `max_in_flight` to bound threads and memory. Idle connections count towards it, so
-choose a value well above the number of connections you expect; with a cap near the
-core count, a few idle clients hold up everyone else until `idle_timeout_ms`.
-Two settings of your own `Io.Threaded` matter here: `async_limit` does not limit
-connections, and past its `concurrent_limit` (unlimited by default), or when the
-system has no thread left, a connection is served on the accept loop, which accepts
-no others meanwhile.
+set no limit of their own. On a server that untrusted clients can reach, set
+`max_in_flight` to bound the open connections and their buffers. Idle connections
+count towards it, so choose a value well above the number of connections you expect;
+with a cap near the core count, a few idle clients hold up everyone else until
+`idle_timeout_ms`.
+
+`std.Io.Threaded` keeps its threads for reuse, so their number does not fall again
+when connections close. When connections open and close quickly it can reach a few
+times `max_in_flight`, because a permit is free slightly before its thread is. An
+`Io.Threaded` of your own limits threads strictly if you set both `async_limit` and
+`concurrent_limit`, but past both limits, or when the system has no thread left, a
+connection is served on the accept loop, which accepts no others meanwhile.
+`async_limit` alone does not limit connections.
 
 When accepting fails because the process is out of file descriptors or memory, both
 backends log a warning (at most one every 10 s, per worker on the evented backend)
@@ -936,8 +940,9 @@ control frames itself: it replies to pings with pongs and performs the close
 handshake; those never reach `on_message`. Reassembled messages are bounded by
 `ws_max_message_size` (default 1 MiB); a larger message is rejected with a `1009`
 close. `conn.send(opcode, payload)` writes a message back; `conn.state(T)` reaches
-app state; `conn.close()` ends the connection, and messages received but not yet
-delivered are dropped. WebSocket is feature-complete for the
+app state; `conn.close()` ends the connection: frames received but not yet handled
+are dropped, and no Close frame is sent (send one first with
+`conn.send(.close, "")`). WebSocket is feature-complete for the
 core protocol; cross-connection broadcast is a future addition.
 
 ## Status & limitations

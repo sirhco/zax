@@ -31,7 +31,7 @@
 #   ZAX_KEEPALIVE=0          E2 — disable HTTP keep-alive (each request uses a
 #                                 fresh connection); does the 35ms tail vanish?
 #   ZAX_THREADS=N            E4 — limit the Io to N worker threads
-#                                 instead of the default (cpu_count - 1); does
+#                                 instead of one per connection; does
 #                                 the tail move with fewer/more threads?
 #
 # Examples:
