@@ -660,7 +660,7 @@ pub const Worker = struct {
 
     fn closeWsSlot(self: *Worker, slot_idx: usize, fd: i32) void {
         const slot = &self.slots[slot_idx];
-        if (slot.ws) |*sess| sess.onClose();
+        if (slot.ws) |*sess| sess.onClose(sockTransport(fd));
         slot.ws = null;
         self.closeSlot(slot_idx, fd);
     }
@@ -721,7 +721,7 @@ pub const Worker = struct {
         for (self.slots, 0..) |*slot, i| {
             if (!slot.active) continue;
             if (slot.ws) |*sess| {
-                sess.onClose();
+                sess.onClose(sockTransport(slot.fd));
                 slot.ws = null;
             }
             self.poller.del(slot.fd);

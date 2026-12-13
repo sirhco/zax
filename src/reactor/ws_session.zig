@@ -54,7 +54,11 @@ pub const WsSession = struct {
     pub fn onOpen(self: *WsSession) void {
         if (self.handler.on_open) |f| f(&self.conn);
     }
-    pub fn onClose(self: *WsSession) void {
+    /// The connection is about to be closed. What `on_close` sends goes out as far
+    /// as the socket takes it at once.
+    pub fn onClose(self: *WsSession, t: Transport) void {
+        self.cur_t = t;
+        defer self.cur_t = null;
         if (self.handler.on_close) |f| f(&self.conn);
     }
 
@@ -127,7 +131,7 @@ pub const WsSession = struct {
         var w = std.Io.Writer.fixed(self.out_buf[self.o_end..]);
         ws.writeFrame(&w, opcode, payload) catch {
             // out_buf overflow -> backpressure limit exceeded -> close.
-            self.conn.close();
+            self.conn.abort();
             return error.WriteFailed;
         };
         self.o_end += w.end;
@@ -136,7 +140,7 @@ pub const WsSession = struct {
         if (self.cur_t) |t| {
             switch (self.drainOut(t)) {
                 .closed => {
-                    self.conn.close();
+                    self.conn.abort();
                     return error.WriteFailed;
                 },
                 .blocked, .empty => {},

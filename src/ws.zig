@@ -147,6 +147,8 @@ pub const WsConn = struct {
     arena: std.mem.Allocator,
     /// Set by `close`: `pump` handles no further frames.
     closed: bool = false,
+    /// A Close frame was sent: nothing may follow it (RFC 6455 §5.5.1).
+    close_sent: bool = false,
 
     pub const VTable = struct {
         send: *const fn (ctx: *anyopaque, opcode: Opcode, payload: []const u8) SendError!void,
@@ -154,11 +156,23 @@ pub const WsConn = struct {
     };
 
     pub fn send(self: *WsConn, opcode: Opcode, payload: []const u8) SendError!void {
+        if (self.close_sent) return error.WriteFailed;
+        if (opcode == .close) self.close_sent = true;
         return self.vtable.send(self.ctx, opcode, payload);
     }
-    /// End the connection once the current callback returns. Frames received but
-    /// not yet handled are dropped: `on_message` is not called again.
+    /// Send a Close frame (1000, normal closure) unless one was already sent, and
+    /// end the connection once the current callback returns, without waiting for
+    /// the client's reply. Frames received but not yet handled are dropped:
+    /// `on_message` is not called again. For another code, `send` a `.close` frame
+    /// first (2-byte big-endian code, then an optional UTF-8 reason).
     pub fn close(self: *WsConn) void {
+        if (self.closed) return;
+        self.closed = true;
+        sendCloseCode(self, 1000);
+        self.vtable.close(self.ctx);
+    }
+    /// End the connection without a Close frame: it can take no more bytes.
+    pub fn abort(self: *WsConn) void {
         self.closed = true;
         self.vtable.close(self.ctx);
     }
