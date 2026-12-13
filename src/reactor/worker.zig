@@ -1646,3 +1646,52 @@ test "worker: WebSocket frames that arrive with the handshake and a hup are answ
     try testing.expect(r.eof);
     try testing.expectEqual(@as(usize, 1), disp.closed);
 }
+
+// A worker whose listen fd is out of the poller, as after an accept that
+// failed for lack of fds, with no connection whose close could bring it back.
+test "worker: a paused worker without connections accepts again" {
+    if (!reactor_supported) return error.SkipZigTest;
+    const testing = std.testing;
+
+    const DispCtx = struct {
+        fn dispatch(_: *anyopaque, _: *const request.Request, _: *std.heap.ArenaAllocator) Response {
+            return Response.text("ok");
+        }
+    };
+    var dummy: u8 = 0;
+    var shutdown = std.atomic.Value(bool).init(false);
+    var worker = try Worker.init(testing.allocator, .{ .ctx = @ptrCast(&dummy), .dispatchFn = DispCtx.dispatch }, .{
+        .max_connections = 4,
+        .read_buffer_size = 4096,
+        .write_buffer_size = 4096,
+        .keep_alive = true,
+        .max_keep_alive_requests = 100,
+        .max_body_size = 0,
+        .read_timeout_ms = 5000,
+        .idle_timeout_ms = 5000,
+        .tcp_nodelay = true,
+    }, .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } }, &shutdown);
+    defer worker.deinit();
+    worker.poller.del(worker.listen_fd);
+    worker.accept_paused = true;
+
+    const cfd = try testConnect(testGetPort(worker.listen_fd));
+    defer closeFd(cfd);
+    try testWrite(cfd, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+
+    testSetNonblock(cfd);
+    var buf: [1024]u8 = undefined;
+    var n: isize = -1;
+    for (0..300) |_| {
+        n = testReadNonblock(cfd, &buf);
+        if (n != -1) break;
+        testSleep(10);
+    }
+    shutdown.store(true, .release);
+    worker.wake();
+    thread.join();
+    try testing.expect(n > 0);
+    try testing.expect(std.mem.startsWith(u8, buf[0..@intCast(n)], "HTTP/1.1 200 "));
+    try testing.expect(!worker.accept_paused);
+}
