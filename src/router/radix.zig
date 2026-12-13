@@ -11,11 +11,11 @@
 //! but not bare "/assets" or "/assets/").
 //!
 //! Empty segments in a path are not skipped: "//admin", "/admin//" and "/a//b"
-//! match no static or param route, so that a path check in front of the router
-//! cannot be evaded with them. One trailing slash is ignored ("/admin/" matches
-//! "/admin"). A catch-all keeps the slashes inside its tail, doubled ones too,
-//! but its tail never starts with one ("/assets//x" does not match). Empty
-//! segments in a pattern are ignored: "/api/" registers "/api".
+//! cannot reach a static or param route, but such a path may still match a
+//! catch-all. One trailing slash is ignored ("/admin/" matches "/admin"). A
+//! catch-all keeps the slashes inside its tail, doubled ones too, but its tail
+//! never starts with one ("/assets//x" does not match). Empty segments in a
+//! pattern are ignored: "/api/" registers "/api".
 //!
 //! Precedence at a node is static > param > wildcard: "/users/me" wins over
 //! "/users/:id" for the path "/users/me", and a static or single-segment param

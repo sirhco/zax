@@ -78,9 +78,15 @@ A client may send frames right behind the handshake without waiting for the 101:
 both backends process them directly after `on_open`. On the evented backend there
 are two limits. If the client's FIN arrived with the handshake, the server answers
 the frames it has and those that one more read returns, then closes: later frames,
-and any reply the socket does not take at once, are dropped. And when `on_open`
-itself closes the connection, what it sent goes out only as far as the socket takes
-it at once. Frames that came with the handshake are not delivered after such a close.
+and any reply the socket does not take at once, are dropped. If more input is still
+unread at that point, the close may reset the connection, and replies already written
+can be lost too. And when `on_open` itself closes the connection, what it sent goes
+out only as far as the socket takes it at once. Frames that came with the handshake
+are not delivered after such a close.
+
+On the evented backend messages go out as `on_open` sends them. What a blocked socket
+does not take waits in the write buffer (`write_buffer_size`); a message that does not
+fit in the rest of that buffer closes the connection.
 
 ## Date (R3)
 

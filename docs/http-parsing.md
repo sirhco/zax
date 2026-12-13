@@ -69,8 +69,9 @@ ever parsed as another request.
   route `/admin`.
 - The router matches `Request.path` segment by segment. One trailing slash is ignored;
   any other empty segment (`//admin`, `/admin//`, `/a//b`) matches no static or
-  `:param` route. A catch-all keeps the slashes inside its tail, doubled ones too, but
-  its tail never starts with one (see
+  `:param` route. A catch-all keeps the slashes inside its tail, doubled ones and a
+  trailing one too (`/assets/a/` captures `a/`), but its tail never starts with one.
+  So a path that starts with `//` matches no route at all, not even a catch-all (see
   [Wildcard routes](../README.md#wildcard-routes)).
 - `Connection`, `Upgrade`, `Accept-Encoding` and `If-None-Match` are lists that may be
   repeated over several lines (RFC 9110 §5.3); zax reads all of them. For

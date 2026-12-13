@@ -269,13 +269,15 @@ A group protects the routes registered through it, not every path under its pref
 Do not protect routes by comparing `Request.target` or `Request.path` in global
 middleware. `target` may be a full URL (`http://host/admin`), and one trailing slash
 is ignored when matching: `/admin/` runs the `/admin` route, so a check for exactly
-`/admin` misses it.
+`/admin` misses it. Only a [catch-all route](#wildcard-routes) keeps that slash, in
+its tail: with `/assets/*path`, `/assets/a/` captures `a/`.
 
 Paths with doubled slashes (`//admin`, `/admin//`, `/a//b`) match no static or
-`:param` route; they get the fallback or a 404, unless a
-[catch-all route](#wildcard-routes) matches. Before 0.25.0 the router skipped
-empty segments, so `//admin` ran the `/admin` route and evaded a check for the
-prefix `/admin`, in global middleware or in a proxy in front of zax.
+`:param` route; they get the fallback or a 404, unless a catch-all matches. A path
+that starts with `//` matches no route at all, not even a catch-all; a doubled slash
+later in the path can still match one. Before 0.25.0 the router skipped empty
+segments, so `//admin` ran the `/admin` route and evaded a check for the prefix
+`/admin`, in global middleware or in a proxy in front of zax.
 
 ### Built-in: CORS
 

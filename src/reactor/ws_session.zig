@@ -62,8 +62,10 @@ pub const WsSession = struct {
     /// handshake (see `seed`), which no readable event will announce. The result
     /// means the same as that of `onReadable`.
     pub fn start(self: *WsSession, t: Transport) StepResult {
+        self.cur_t = t;
+        defer self.cur_t = null;
         self.onOpen();
-        // on_open may have sent (buffered: there was no transport yet) or closed.
+        // on_open may have left bytes the socket did not take, or closed.
         if (self.drainOut(t) == .closed or self.closing) return .done_close;
         return self.onReadable(t);
     }
@@ -161,6 +163,7 @@ pub const WsSession = struct {
 };
 
 const testing = std.testing;
+const repeat = @import("../test_util.zig").repeat;
 
 fn echoOnMessage(conn: *ws.WsConn, frame: ws.Frame) void {
     conn.send(frame.opcode, frame.payload) catch {};
@@ -222,6 +225,10 @@ test "WsSession: start answers what came with the handshake and reports what to 
         fn greet(conn: *ws.WsConn) void {
             conn.send(.text, "yo") catch {};
         }
+        /// 126 bytes of frames in all: more than `obuf`, though each one fits.
+        fn greetAtLength(conn: *ws.WsConn) void {
+            inline for (.{ "a", "b", "c" }) |c| conn.send(.text, repeat(c, 40)) catch {};
+        }
         fn greetAndClose(conn: *ws.WsConn) void {
             greet(conn);
             conn.close();
@@ -243,6 +250,7 @@ test "WsSession: start answers what came with the handshake and reports what to 
         .{ .seed = "\x81\x02hi", .want = .done_close, .out = "\x88\x02\x03\xea" }, // unmasked: 1002
         .{ .seed = hi, .write_block_after = 2, .want = .want_write, .out = "\x81\x02" },
         .{ .seed = hi, .on_open = H.greet, .want = .want_read, .out = "\x81\x02yo\x81\x02hi" },
+        .{ .seed = hi, .on_open = H.greetAtLength, .want = .want_read, .out = "\x81\x28" ++ repeat("a", 40) ++ "\x81\x28" ++ repeat("b", 40) ++ "\x81\x28" ++ repeat("c", 40) ++ "\x81\x02hi" },
         // Closed by on_open: the greeting goes out, the frame is not delivered.
         .{ .seed = hi, .on_open = H.greetAndClose, .want = .done_close, .out = "\x81\x02yo" },
     };

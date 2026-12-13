@@ -6904,6 +6904,25 @@ fn wsGreetHandler(sock: @import("extract/websocket.zig").WebSocket) Response {
     return sock.onUpgrade(.{ .on_open = wsGreetOnOpen, .on_message = wsEchoOnMessage });
 }
 
+/// Six messages that together exceed the default write buffer (8 KB), though
+/// each one fits.
+const ws_burst_digits = "123456";
+const ws_burst_len = 3000;
+const ws_burst_frames = blk: {
+    var s: []const u8 = "";
+    for (0..ws_burst_digits.len) |i| s = s ++ "\x81\x7e\x0b\xb8" ++ repeat(ws_burst_digits[i..][0..1], ws_burst_len);
+    break :blk s;
+};
+fn wsBurstOnOpen(conn: *ws_mod.WsConn) void {
+    for (ws_burst_digits) |digit| {
+        const msg: [ws_burst_len]u8 = @splat(digit);
+        conn.send(.text, &msg) catch {};
+    }
+}
+fn wsBurstHandler(sock: @import("extract/websocket.zig").WebSocket) Response {
+    return sock.onUpgrade(.{ .on_open = wsBurstOnOpen, .on_message = wsEchoOnMessage });
+}
+
 /// A client frame with a short payload, masked with a nonzero key.
 fn wsMasked(comptime opcode: u8, comptime payload: []const u8) [6 + payload.len]u8 {
     comptime std.debug.assert(payload.len < 126);
@@ -6941,7 +6960,11 @@ const ws_piped_cases = [_]WsPipedCase{
     .{ .name = "text_session_goes_on", .first = ws_piped_head ++ wsMasked(1, ws_piped_text), .want = ws_piped_echo, .then = &(wsMasked(1, "again") ++ wsMasked(8, "")), .rest = "\x81\x05again\x88\x00" },
     .{ .name = "split_frame", .first = ws_piped_head ++ wsMasked(1, "one") ++ wsMasked(1, "two")[0..7], .want = "\x81\x03one", .then = wsMasked(1, "two")[7..] ++ wsMasked(8, ""), .rest = "\x81\x03two\x88\x00" },
     .{ .name = "greeting_on_open", .first = "GET /ws-greet HTTP/1.1\r\nHost: x\r\n" ++ proto_ws_headers ++ "\r\n", .want = "\x81\x05hello", .then = &wsMasked(8, ""), .rest = "\x88\x00" },
+    .{ .name = "burst_on_open", .first = "GET /ws-burst HTTP/1.1\r\nHost: x\r\n" ++ proto_ws_headers ++ "\r\n", .want = ws_burst_frames, .then = &wsMasked(8, ""), .rest = "\x88\x00" },
 };
+
+/// The client's buffer: the longest case and its 101 fit.
+const ws_piped_buf_len = 32 * 1024;
 
 /// The client's receive timeout, and the time a whole case may take: a server
 /// that waits for more input runs into the first, well past the second.
@@ -6967,8 +6990,8 @@ fn runWsPipedCase(port: u16, case: WsPipedCase, buf: []u8) []u8 {
 
 fn runWsPiped(port: u16, backend: []const u8) usize {
     var failures: usize = 0;
+    var buf: [ws_piped_buf_len]u8 = undefined;
     for (ws_piped_cases) |case| {
-        var buf: [1024]u8 = undefined;
         const t0 = conn_mod.monotonicNow();
         const got = runWsPipedCase(port, case, &buf);
         const ms = @divFloor(conn_mod.monotonicNow() - t0, std.time.ns_per_ms);
@@ -6976,11 +6999,10 @@ fn runWsPiped(port: u16, backend: []const u8) usize {
             std.mem.endsWith(u8, got, case.rest) and sem_last_eof and ms < ws_piped_max_ms;
         if (!ok) {
             failures += 1;
-            std.debug.print("ws piped e2e [{s}] {s}: eof={} {d} ms, after the 101: {f}\n", .{ backend, case.name, sem_last_eof, ms, std.ascii.hexEscape(got, .lower) });
+            std.debug.print("ws piped e2e [{s}] {s}: eof={} {d} ms, {d} bytes after the 101: {f}\n", .{ backend, case.name, sem_last_eof, ms, got.len, std.ascii.hexEscape(got[0..@min(got.len, 256)], .lower) });
         }
     }
     // Last, so that the observer's last record is this one's.
-    var buf: [1024]u8 = undefined;
     _ = runWsPipedCase(port, ws_piped_cases[0], &buf);
     return failures;
 }
@@ -6993,6 +7015,7 @@ fn wsPipedTest(port: u16, comptime evented: bool) !void {
     try app.observe(.{ .context = &obs, .func = WsObs.func });
     try app.get("/ws-piped", wsEchoHandler);
     try app.get("/ws-greet", wsGreetHandler);
+    try app.get("/ws-burst", wsBurstHandler);
     const failures = try runServed(&app, port, evented, runWsPiped);
     if (failures != 0) std.debug.print("ws piped e2e [port {d}] record: {f}\n", .{ port, std.ascii.hexEscape(obs.last(), .lower) });
     try testing.expectEqualStrings("/ws-piped|client-id-1|101", obs.last());

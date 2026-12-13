@@ -224,10 +224,12 @@ serving a static directory: `app.get("/assets/*path", handler)` with
 `Path(struct { path: []const u8 })`. Catch-all must be last and does not match
 the bare prefix.
 
-One trailing slash is ignored when matching (`/users/` runs `/users`). Other empty
-segments match no static or `:param` route: `//users` and `/users//` get the
-fallback or a 404, unless a catch-all matches. A catch-all keeps doubled slashes inside its tail, so check the
-tail before you forward it (see [Wildcard routes](../README.md#wildcard-routes)).
+One trailing slash is ignored when matching (`/users/` runs `/users`), but a
+catch-all keeps it in its tail (`/assets/a/` captures `a/`). Other empty segments
+match no static or `:param` route: `/users//` gets the fallback or a 404, unless a
+catch-all matches. A path that starts with `//` matches no route at all, not even a
+catch-all. A catch-all keeps doubled slashes inside its tail, so check the tail
+before you forward it (see [Wildcard routes](../README.md#wildcard-routes)).
 
 ### Responses
 
