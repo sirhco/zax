@@ -6584,8 +6584,6 @@ const ProtoRow = struct {
     responses: usize = 1,
     /// A terminal error: the client half-closes after reading it.
     fin: bool = false,
-    /// Sent once the first response's head has arrived.
-    then: []const u8 = "",
     /// Calls to `on_error`.
     errors: usize = 0,
 };
@@ -6623,7 +6621,7 @@ const proto_rows = [_]ProtoRow{
     .{ .name = "conn_ka_then_close", .raw = "GET /ping HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n", .status = "200", .has = &.{"connection: close"}, .body = "pong" },
     .{ .name = "conn_close_then_ka", .raw = "GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\nConnection: keep-alive\r\n\r\n", .status = "200", .has = &.{"connection: close"}, .body = "pong" },
     .{ .name = "conn_10_ka_second_line", .raw = "GET /ping HTTP/1.0\r\nConnection: x-hop\r\nConnection: keep-alive\r\n\r\nGET /ping HTTP/1.0\r\n\r\n", .status = "200", .has = &.{"connection: keep-alive"}, .responses = 2 },
-    .{ .name = "ws_tokens_on_second_lines", .raw = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: h2c\r\nConnection: keep-alive\r\n" ++ proto_ws_headers ++ "\r\n", .then = proto_ws_close, .status = "101", .has = &.{"Upgrade: websocket"} },
+    .{ .name = "ws_tokens_on_second_lines", .raw = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: h2c\r\nConnection: keep-alive\r\n" ++ proto_ws_headers ++ "\r\n" ++ proto_ws_close, .status = "101", .has = &.{"Upgrade: websocket"} },
     // R6: the key and the version may appear only once.
     .{ .name = "ws_two_keys", .raw = "GET /ws HTTP/1.1\r\nHost: x\r\n" ++ proto_ws_headers ++ "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nConnection: close\r\n\r\n", .status = "426", .errors = 1 },
     .{ .name = "ws_two_versions", .raw = "GET /ws HTTP/1.1\r\nHost: x\r\n" ++ proto_ws_headers ++ "Sec-WebSocket-Version: 13\r\nConnection: close\r\n\r\n", .status = "426", .errors = 1 },
@@ -6648,7 +6646,7 @@ const proto_rows = [_]ProtoRow{
     .{ .name = "ws_426_own_upgrade", .raw = "GET /ws-own" ++ proto_tail, .status = "426", .has = &.{"Upgrade: websocket, x/1"}, .count = &.{ .{ .name = "upgrade", .n = 1 }, .{ .name = "connection", .n = 1 } }, .errors = 1 },
     .{ .name = "ws_head_with_handshake", .raw = "HEAD /ws HTTP/1.1\r\nHost: x\r\n" ++ proto_ws_headers ++ "Connection: close\r\n\r\n", .status = "426", .has = &.{"upgrade: websocket"}, .body = "", .errors = 1 },
     .{ .name = "ws_rendered_as_400", .raw = "GET /ws-400" ++ proto_tail, .status = "400", .count = &.{ .{ .name = "upgrade", .n = 0 }, .{ .name = "connection", .n = 1 } }, .errors = 1 },
-    .{ .name = "ws_status_rewritten", .raw = "GET /ws-rewrite HTTP/1.1\r\nHost: x\r\nX-Rewrite: 1\r\n" ++ proto_ws_headers ++ "\r\n", .then = proto_ws_close, .status = "101" },
+    .{ .name = "ws_status_rewritten", .raw = "GET /ws-rewrite HTTP/1.1\r\nHost: x\r\nX-Rewrite: 1\r\n" ++ proto_ws_headers ++ "\r\n" ++ proto_ws_close, .status = "101" },
     // R11: malformed transfer-coding names and chunk-size lines.
     .{ .name = "te_name_not_token", .raw = "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: g@zip, chunked\r\n\r\n0\r\n\r\n", .status = "400", .has = &.{"connection: close"}, .fin = true },
     .{ .name = "chunk_ext_trailing_space", .raw = "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5;a \r\nhello\r\n0\r\n\r\n", .status = "400", .has = &.{"connection: close"}, .fin = true },
@@ -6673,28 +6671,12 @@ fn protoMismatch(row: ProtoRow, got: []const u8, errors: usize) ?[]const u8 {
     return null;
 }
 
-/// Connect, send `row.raw`, send `row.then` or a FIN after the first response when
-/// the row asks for it, and read to EOF.
-fn protoExchange(port: u16, row: ProtoRow, buf: []u8) []u8 {
-    if (row.fin) return semExchangeFin(port, row.raw, buf);
-    if (row.then.len == 0) return semExchange(port, row.raw, buf);
-    sem_last_eof = false;
-    const fd = sevSocket() catch return buf[0..0];
-    defer sevCloseFd(fd);
-    if (!sevConnect(fd, port)) return buf[0..0];
-    semNoSigpipe(fd);
-    sevWrite(fd, row.raw) catch {};
-    const first = sevRecvFull(fd, buf);
-    _ = semSendNoSig(fd, row.then);
-    return semFinish(fd, buf, first.len);
-}
-
 fn runProtoTable(rows: []const ProtoRow, port: u16, backend: []const u8) usize {
     var failures: usize = 0;
     for (rows) |row| {
         var buf: [4096]u8 = undefined;
         const before = proto_errors.load(.monotonic);
-        const got = protoExchange(port, row, &buf);
+        const got = if (row.fin) semExchangeFin(port, row.raw, &buf) else semExchange(port, row.raw, &buf);
         if (protoMismatch(row, got, proto_errors.load(.monotonic) - before)) |why| {
             failures += 1;
             std.debug.print("http-protocol e2e [{s}] {s}: wrong {s}: got {f}\n", .{ backend, row.name, why, std.ascii.hexEscape(got, .lower) });
@@ -6892,4 +6874,135 @@ test "router: doubled slashes do not evade a path check (threaded)" {
 test "router: doubled slashes do not evade a path check (evented)" {
     if (!evented_supported) return error.SkipZigTest;
     try slashTest(18468, true);
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket frames sent together with the handshake. Ports 18465 (threaded),
+// 18466 (evented).
+// ---------------------------------------------------------------------------
+
+/// Records the last request's path, id and status.
+const WsObs = struct {
+    buf: [256]u8 = undefined,
+    len: std.atomic.Value(usize) = .init(0),
+
+    fn func(ctx: *anyopaque, rec: observe_mod.AccessRecord) void {
+        const o: *WsObs = @ptrCast(@alignCast(ctx));
+        const s = std.fmt.bufPrint(&o.buf, "{s}|{s}|{d}", .{ rec.path, rec.request_id, rec.status }) catch "";
+        o.len.store(s.len, .release);
+    }
+    fn last(o: *const WsObs) []const u8 {
+        return o.buf[0..o.len.load(.acquire)];
+    }
+};
+
+fn wsGreetOnOpen(conn: *ws_mod.WsConn) void {
+    conn.send(.text, "hello") catch {};
+}
+fn wsGreetHandler(sock: @import("extract/websocket.zig").WebSocket) Response {
+    return sock.onUpgrade(.{ .on_open = wsGreetOnOpen, .on_message = wsEchoOnMessage });
+}
+
+/// A client frame with a short payload, masked with a nonzero key.
+fn wsMasked(comptime opcode: u8, comptime payload: []const u8) [6 + payload.len]u8 {
+    comptime std.debug.assert(payload.len < 126);
+    const key = [4]u8{ 0x37, 0xfa, 0x21, 0x3d };
+    var f: [6 + payload.len]u8 = undefined;
+    f[0] = 0x80 | opcode;
+    f[1] = 0x80 | @as(u8, payload.len);
+    f[2..6].* = key;
+    for (payload, 0..) |b, i| f[6 + i] = b ^ key[i % 4];
+    return f;
+}
+
+// Long enough that the frame covers the request line and the id below it once
+// it has been moved to the front of the read buffer.
+const ws_piped_text = repeat("m", 120);
+const ws_piped_head = "GET /ws-piped HTTP/1.1\r\nX-Request-Id: client-id-1\r\nHost: x\r\n" ++ proto_ws_headers ++ "\r\n";
+const ws_piped_echo = "\x81\x78" ++ ws_piped_text;
+
+const WsPipedCase = struct {
+    name: []const u8,
+    /// Sent in one write.
+    first: []const u8,
+    /// Shut down the sending side right after `first`.
+    fin: bool = false,
+    /// What follows the 101 before `then` is sent.
+    want: []const u8,
+    /// Sent once `want` has arrived; what must follow it, up to EOF.
+    then: []const u8 = "",
+    rest: []const u8 = "",
+};
+
+const ws_piped_cases = [_]WsPipedCase{
+    .{ .name = "text_and_close", .first = ws_piped_head ++ wsMasked(1, ws_piped_text) ++ wsMasked(8, ""), .want = ws_piped_echo ++ "\x88\x00" },
+    .{ .name = "text_then_fin", .first = ws_piped_head ++ wsMasked(1, ws_piped_text), .fin = true, .want = ws_piped_echo },
+    .{ .name = "text_session_goes_on", .first = ws_piped_head ++ wsMasked(1, ws_piped_text), .want = ws_piped_echo, .then = &(wsMasked(1, "again") ++ wsMasked(8, "")), .rest = "\x81\x05again\x88\x00" },
+    .{ .name = "split_frame", .first = ws_piped_head ++ wsMasked(1, "one") ++ wsMasked(1, "two")[0..7], .want = "\x81\x03one", .then = wsMasked(1, "two")[7..] ++ wsMasked(8, ""), .rest = "\x81\x03two\x88\x00" },
+    .{ .name = "greeting_on_open", .first = "GET /ws-greet HTTP/1.1\r\nHost: x\r\n" ++ proto_ws_headers ++ "\r\n", .want = "\x81\x05hello", .then = &wsMasked(8, ""), .rest = "\x88\x00" },
+};
+
+/// The client's receive timeout, and the time a whole case may take: a server
+/// that waits for more input runs into the first, well past the second.
+const ws_piped_recv_ms = 6000;
+const ws_piped_max_ms = 3000;
+
+fn runWsPipedCase(port: u16, case: WsPipedCase, buf: []u8) []u8 {
+    sem_last_eof = false;
+    const fd = sevSocket() catch return buf[0..0];
+    defer sevCloseFd(fd);
+    if (!sevConnect(fd, port)) return buf[0..0];
+    semRecvTimeoutMs(fd, ws_piped_recv_ms);
+    semNoSigpipe(fd);
+    if (!semSendNoSig(fd, case.first)) return buf[0..0];
+    if (case.fin) sevShutdownSend(fd);
+    const head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+    const n = semRecvAtLeast(fd, buf, head.len + case.want.len).len;
+    if (case.then.len != 0) _ = semSendNoSig(fd, case.then);
+    const got = semFinish(fd, buf, n);
+    if (!std.mem.startsWith(u8, got, head)) return buf[0..0];
+    return got[head.len..];
+}
+
+fn runWsPiped(port: u16, backend: []const u8) usize {
+    var failures: usize = 0;
+    for (ws_piped_cases) |case| {
+        var buf: [1024]u8 = undefined;
+        const t0 = conn_mod.monotonicNow();
+        const got = runWsPipedCase(port, case, &buf);
+        const ms = @divFloor(conn_mod.monotonicNow() - t0, std.time.ns_per_ms);
+        const ok = got.len == case.want.len + case.rest.len and std.mem.startsWith(u8, got, case.want) and
+            std.mem.endsWith(u8, got, case.rest) and sem_last_eof and ms < ws_piped_max_ms;
+        if (!ok) {
+            failures += 1;
+            std.debug.print("ws piped e2e [{s}] {s}: eof={} {d} ms, after the 101: {f}\n", .{ backend, case.name, sem_last_eof, ms, std.ascii.hexEscape(got, .lower) });
+        }
+    }
+    // Last, so that the observer's last record is this one's.
+    var buf: [1024]u8 = undefined;
+    _ = runWsPipedCase(port, ws_piped_cases[0], &buf);
+    return failures;
+}
+
+fn wsPipedTest(port: u16, comptime evented: bool) !void {
+    var db = Db{ .msg = "" };
+    var app = try TestApp.init(testing.allocator, &db, .{ .request_id = true });
+    defer app.deinit();
+    var obs = WsObs{};
+    try app.observe(.{ .context = &obs, .func = WsObs.func });
+    try app.get("/ws-piped", wsEchoHandler);
+    try app.get("/ws-greet", wsGreetHandler);
+    const failures = try runServed(&app, port, evented, runWsPiped);
+    if (failures != 0) std.debug.print("ws piped e2e [port {d}] record: {f}\n", .{ port, std.ascii.hexEscape(obs.last(), .lower) });
+    try testing.expectEqualStrings("/ws-piped|client-id-1|101", obs.last());
+    try testing.expectEqual(@as(usize, 0), failures);
+}
+
+test "ws: frames sent with the handshake are answered at once (threaded)" {
+    try wsPipedTest(18465, false);
+}
+
+test "ws: frames sent with the handshake are answered at once (evented)" {
+    if (!evented_supported) return error.SkipZigTest;
+    try wsPipedTest(18466, true);
 }
