@@ -3,9 +3,9 @@
 //!
 //! It names no concrete Io backend — `bind`/`acceptLoop` take a `std.Io`, so the
 //! same code runs on `Io.Threaded` today and a future `Io.Evented` unchanged.
-//! Each accepted connection is handled in an `Io.Group` task; under `Io.Threaded`
-//! that means the thread pool, under an evented Io it would be single-thread
-//! concurrency — identical framework code either way.
+//! Each accepted connection is handled in a concurrent `Io.Group` task; under
+//! `Io.Threaded` that means a pooled thread per open connection, under an evented
+//! Io it would be single-thread concurrency — identical framework code either way.
 //!
 //! Memory: one `ArenaAllocator` per connection, freed wholesale at end of
 //! request. The read buffer is stack-local; parsed request slices point into it
@@ -137,6 +137,9 @@ pub const max_params = 16;
 /// `Options.write_buffer_size` is raised to it.
 pub const min_write_buffer_size: usize = 512;
 
+/// Wait between accepts while they fail for lack of fds or memory. Both backends.
+const accept_retry_ms = worker_mod.accept_retry_ms;
+
 pub const Options = struct {
     read_buffer_size: usize = 16 * 1024,
     /// Response buffer per connection. At least 512 bytes
@@ -177,8 +180,10 @@ pub const Options = struct {
     /// connections are being served, the accept loop stops accepting until one
     /// finishes — new connections wait in the kernel accept backlog. Bounds the
     /// live-thread count under `Io.Threaded` to tame CPU oversubscription and the
-    /// latency tail. 0 = unbounded (default; unchanged behavior). A good starting
-    /// value is roughly the core count.
+    /// latency tail. 0 = unbounded (default): one thread per open connection,
+    /// idle ones included. Idle connections count towards the cap too, so a cap
+    /// near the core count lets a few idle clients hold up everyone else until
+    /// `idle_timeout_ms`; prefer a cap well above the connections you expect.
     max_in_flight: usize = 0,
     /// Sleep (ms) between re-polls of a not-ready (`chunk(0)`) pull-stream
     /// producer on the threaded backend; 0 = legacy busy-loop.
@@ -421,13 +426,15 @@ pub fn App(comptime AppState: type) type {
             self.server = try a.listen(io, .{ .reuse_address = true });
         }
 
-        /// Accept connections until shutdown, handling each in a Group task, then
-        /// drain in-flight connections. Returns when fully drained.
+        /// Accept connections until shutdown, handling each in a concurrent Group
+        /// task, then drain in-flight connections. Returns when fully drained.
+        /// A failed accept does not end the loop: it is logged and retried.
         pub fn acceptLoop(self: *Self, io: Io) void {
             var conn_group: Io.Group = .init;
             var sem: Io.Semaphore = .{ .permits = self.opts.max_in_flight };
             const cap = self.opts.max_in_flight != 0;
             const tls_pair: ?*tls_mod.CertKeyPair = if (self.tls_pair) |*p| p else null;
+            var warn_at: i96 = std.math.minInt(i96); // when the next warning may be logged
             while (!self.shutting_down.load(.acquire)) {
                 const srv = if (self.server) |*s| s else break;
                 if (cap) sem.waitUncancelable(io); // backpressure: block at cap
@@ -436,11 +443,33 @@ pub fn App(comptime AppState: type) type {
                     sem.post(io);
                     break;
                 }
-                const stream = srv.accept(io) catch {
+                const stream = srv.accept(io) catch |err| {
                     if (cap) sem.post(io); // release on accept error
-                    break;
+                    switch (err) {
+                        // The listening socket was shut down, or this task canceled.
+                        error.SocketNotListening, error.Canceled => break,
+                        // Only that one connection is lost.
+                        error.ConnectionAborted, error.ProtocolFailure => continue,
+                        // Out of fds or memory, usually: the connection stays in the
+                        // backlog, so accepting again at once would spin.
+                        else => {
+                            if (self.shutting_down.load(.acquire)) break;
+                            const now = nowNs(io);
+                            if (now >= warn_at) {
+                                std.log.warn("accept: {t}, retrying every {d} ms", .{ err, accept_retry_ms });
+                                warn_at = now + worker_mod.accept_warn_ms * std.time.ns_per_ms;
+                            }
+                            Io.sleep(io, .fromMilliseconds(accept_retry_ms), .awake) catch break;
+                            continue;
+                        },
+                    }
                 };
-                conn_group.async(io, handleConn, .{ self, io, stream, if (cap) &sem else null, tls_pair });
+                // `concurrent`, not `async`: past the Io's async limit (one less
+                // than the CPU count by default) `async` runs the task right here,
+                // and a few idle connections would stop the server from accepting.
+                // That is still the fallback when no thread is to be had.
+                const args = .{ self, io, stream, if (cap) &sem else null, tls_pair };
+                conn_group.concurrent(io, handleConn, args) catch conn_group.async(io, handleConn, args);
             }
             conn_group.await(io) catch {};
         }

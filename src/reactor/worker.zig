@@ -91,6 +91,12 @@ const reactor_supported = switch (builtin.os.tag) {
     else => false,
 };
 
+/// Wait between accepts while they fail for lack of fds or memory.
+pub const accept_retry_ms = 100;
+/// Least time between two warnings about failing accepts. At the fd limit, accepts
+/// succeed and fail in turn, so logging each run of failures would flood the log.
+pub const accept_warn_ms = 10_000;
+
 /// A self-contained epoll/kqueue worker: one listen socket, one self-pipe (wake),
 /// and a preallocated pool of connection slots each owning its own buffers + arena.
 pub const Worker = struct {
