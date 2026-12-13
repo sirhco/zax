@@ -6,6 +6,18 @@ All notable changes to zax are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-13
+
+### Changed
+
+- **Paths with doubled slashes no longer match routes.** The router skipped every empty path segment, so `//admin`, `/admin//` and `/a//b` ran the routes `/admin` and `/a/b`, and `//admin` evaded a check for the prefix `/admin` in global middleware or in a proxy in front of zax. They now match no static or `:param` route and get the fallback or a 404, for every method, unless a catch-all route matches. One trailing slash is still ignored (`/admin/` matches `/admin`). Clients that build URLs such as `base/` + `/path` must send a single slash. Route patterns, `Request.path` and `Request.target` are unchanged. See [Protecting routes](README.md#protecting-routes).
+- **Catch-all tails never start with a slash in the request:** `/assets//x` no longer matches `/assets/*path` (it captured `x`). Slashes inside the tail are kept as before. A path whose doubled slash now rules out a more specific route can reach a catch-all instead: with `/files/admin/x` and `/files/*path`, `/files/admin//x` runs the catch-all with `admin//x`. See [Wildcard routes](README.md#wildcard-routes).
+
+### Fixed
+
+- **WebSocket frames sent together with the handshake (evented).** They were not processed until the client sent something more; now they are answered right after `on_open`. Messages sent from `on_open` were held back the same way and now go out at once. If the client's FIN came with the handshake, the frames received so far are answered and the connection closes; [docs/http-semantics.md](docs/http-semantics.md#websocket-upgrades) describes the limits.
+- The threaded backend built the access record of a WebSocket upgrade after the request had been overwritten by frames sent with the handshake, so observers could see a garbled path or request id.
+
 ## [0.24.0] - 2026-12-12
 
 ### Added

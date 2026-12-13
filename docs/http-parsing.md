@@ -65,9 +65,13 @@ ever parsed as another request.
 - Protect routes with route or group middleware, which runs on the matched route (see
   [Protecting routes](../README.md#protecting-routes)). Do not rely on comparing
   `Request.target` or `Request.path` in global middleware: `target` may be a full URL
-  (`http://host/admin`), and `path` is as received while the router ignores empty
-  segments, so `//admin` and `/admin/` match `/admin`. This router behaviour is not
-  new in 0.24.0.
+  (`http://host/admin`), and `path` is as received, while `/admin/` also matches the
+  route `/admin`.
+- The router matches `Request.path` segment by segment. One trailing slash is ignored;
+  any other empty segment (`//admin`, `/admin//`, `/a//b`) matches no static or
+  `:param` route. A catch-all keeps the slashes inside its tail, doubled ones too, but
+  its tail never starts with one (see
+  [Wildcard routes](../README.md#wildcard-routes)).
 - `Connection`, `Upgrade`, `Accept-Encoding` and `If-None-Match` are lists that may be
   repeated over several lines (RFC 9110 §5.3); zax reads all of them. For
   `Connection`, `close` on any line wins, then `keep-alive` on any line, then the

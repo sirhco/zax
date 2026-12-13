@@ -267,10 +267,15 @@ try app.getWith("/reports", .{&requireAuth}, reports); // a single route
 A group protects the routes registered through it, not every path under its prefix.
 
 Do not protect routes by comparing `Request.target` or `Request.path` in global
-middleware. `target` may be a full URL (`http://host/admin`). `path` is as received,
-while the router ignores empty segments: `//admin` and `/admin/` also match the
-`/admin` route, so a check for the prefix `/admin` misses `//admin`. The router has
-always worked this way; it is not new in 0.24.0.
+middleware. `target` may be a full URL (`http://host/admin`), and one trailing slash
+is ignored when matching: `/admin/` runs the `/admin` route, so a check for exactly
+`/admin` misses it.
+
+Paths with doubled slashes (`//admin`, `/admin//`, `/a//b`) match no static or
+`:param` route; they get the fallback or a 404, unless a
+[catch-all route](#wildcard-routes) matches. Before 0.25.0 the router skipped
+empty segments, so `//admin` ran the `/admin` route and evaded a check for the
+prefix `/admin`, in global middleware or in a proxy in front of zax.
 
 ### Built-in: CORS
 
@@ -596,6 +601,15 @@ fn serveAsset(p: zax.Path(struct { path: []const u8 }), files: zax.Files) !zax.R
 try app.get("/assets/*path", serveAsset);
 // GET /assets/css/app.css -> path = "css/app.css"
 ```
+
+The tail never starts with a slash in the request (`/assets//x` does not match), but
+zax does not normalize it: with `/proxy/*url`, `/proxy/https://example.com` captures
+`https://example.com`. `zax.Path` percent-decodes it, so the handler can also see a
+leading `/` that was sent as `%2F`. Check the tail before you use it as a file path
+(`files.dir` does) or forward it. A path with a doubled slash can reach the
+catch-all instead of a more specific route: with `/files/admin/x` and `/files/*path`,
+`/files/admin//x` runs the catch-all with `admin//x`, without the middleware of the
+first route, and a server that merges slashes resolves that to `admin/x`.
 
 ## Design notes
 
