@@ -280,8 +280,9 @@ test "WsSession: start answers what came with the handshake and reports what to 
         .{ .seed = hi, .write_block_after = 2, .want = .want_write, .out = "\x81\x02" },
         .{ .seed = hi, .on_open = H.greet, .want = .want_read, .out = "\x81\x02yo\x81\x02hi" },
         .{ .seed = hi, .on_open = H.greetAtLength, .want = .want_read, .out = "\x81\x28" ++ repeat("a", 40) ++ "\x81\x28" ++ repeat("b", 40) ++ "\x81\x28" ++ repeat("c", 40) ++ "\x81\x02hi" },
-        // Closed by on_open: the greeting goes out, the frame is not delivered.
-        .{ .seed = hi, .on_open = H.greetAndClose, .want = .done_close, .out = "\x81\x02yo" },
+        // Closed by on_open: the greeting and a Close frame go out, the frame is
+        // not delivered.
+        .{ .seed = hi, .on_open = H.greetAndClose, .want = .done_close, .out = "\x81\x02yo\x88\x02\x03\xe8" },
     };
     for (rows) |row| {
         var ft = transport_mod.FakeTransport.init(testing.allocator, &.{});

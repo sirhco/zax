@@ -734,6 +734,7 @@ test "ws: pump stops after on_message closes the connection" {
         try std.testing.expectEqual(@as(usize, 1), MsgCapture.count);
         try std.testing.expectEqualStrings("bye", MsgCapture.last[0..MsgCapture.last_len]);
         try std.testing.expect(sink.closed);
-        try std.testing.expectEqual(@as(usize, 0), sink.sent.items.len);
+        // The server's own Close frame and nothing else.
+        try std.testing.expectEqualStrings("\x88\x02\x03\xe8", sink.sent.items);
     };
 }

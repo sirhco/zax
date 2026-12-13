@@ -7124,6 +7124,30 @@ fn wsGreetHandler(sock: @import("extract/websocket.zig").WebSocket) Response {
     return sock.onUpgrade(.{ .on_open = wsGreetOnOpen, .on_message = wsEchoOnMessage });
 }
 
+/// Closes on every message, after a Close frame of its own when told "own". What
+/// it sends after that must not reach the client.
+fn wsByeOnMessage(conn: *ws_mod.WsConn, f: ws_mod.Frame) void {
+    if (std.mem.eql(u8, f.payload, "own")) {
+        conn.send(.close, "\x0f\xa0") catch {};
+        conn.send(.text, "late") catch {};
+    }
+    conn.close();
+    conn.close();
+    conn.send(.text, "late") catch {};
+}
+fn wsByeHandler(sock: @import("extract/websocket.zig").WebSocket) Response {
+    return sock.onUpgrade(.{ .on_message = wsByeOnMessage });
+}
+fn wsCloseNow(conn: *ws_mod.WsConn) void {
+    conn.close();
+}
+fn wsByeLateHandler(sock: @import("extract/websocket.zig").WebSocket) Response {
+    return sock.onUpgrade(.{ .on_message = wsEchoOnMessage, .on_close = wsCloseNow });
+}
+fn wsByeNowHandler(sock: @import("extract/websocket.zig").WebSocket) Response {
+    return sock.onUpgrade(.{ .on_open = wsCloseNow, .on_message = wsByeOnMessage, .on_close = wsCloseNow });
+}
+
 /// Six messages that together exceed the default write buffer (8 KB), though
 /// each one fits.
 const ws_burst_digits = "123456";
@@ -7175,6 +7199,10 @@ const WsPipedCase = struct {
 };
 
 const ws_piped_cases = [_]WsPipedCase{
+    .{ .name = "server_close", .first = "GET /ws-bye HTTP/1.1\r\nHost: x\r\n" ++ proto_ws_headers ++ "\r\n" ++ wsMasked(1, "bye") ++ wsMasked(1, "x"), .want = "\x88\x02\x03\xe8" },
+    .{ .name = "server_close_own_frame", .first = "GET /ws-bye HTTP/1.1\r\nHost: x\r\n" ++ proto_ws_headers ++ "\r\n" ++ wsMasked(1, "own"), .want = "\x88\x02\x0f\xa0" },
+    .{ .name = "server_close_on_close", .first = "GET /ws-bye-late HTTP/1.1\r\nHost: x\r\n" ++ proto_ws_headers ++ "\r\n", .fin = true, .want = "\x88\x02\x03\xe8" },
+    .{ .name = "server_close_on_open", .first = "GET /ws-bye-now HTTP/1.1\r\nHost: x\r\n" ++ proto_ws_headers ++ "\r\n", .want = "\x88\x02\x03\xe8" },
     .{ .name = "text_and_close", .first = ws_piped_head ++ wsMasked(1, ws_piped_text) ++ wsMasked(8, ""), .want = ws_piped_echo ++ "\x88\x00" },
     .{ .name = "text_then_fin", .first = ws_piped_head ++ wsMasked(1, ws_piped_text), .fin = true, .want = ws_piped_echo },
     .{ .name = "text_session_goes_on", .first = ws_piped_head ++ wsMasked(1, ws_piped_text), .want = ws_piped_echo, .then = &(wsMasked(1, "again") ++ wsMasked(8, "")), .rest = "\x81\x05again\x88\x00" },
@@ -7223,7 +7251,9 @@ fn runWsPiped(port: u16, backend: []const u8) usize {
         }
     }
     // Last, so that the observer's last record is this one's.
-    _ = runWsPipedCase(port, ws_piped_cases[0], &buf);
+    for (ws_piped_cases) |case| {
+        if (std.mem.eql(u8, case.name, "text_and_close")) _ = runWsPipedCase(port, case, &buf);
+    }
     return failures;
 }
 
@@ -7236,6 +7266,9 @@ fn wsPipedTest(port: u16, comptime evented: bool) !void {
     try app.get("/ws-piped", wsEchoHandler);
     try app.get("/ws-greet", wsGreetHandler);
     try app.get("/ws-burst", wsBurstHandler);
+    try app.get("/ws-bye", wsByeHandler);
+    try app.get("/ws-bye-now", wsByeNowHandler);
+    try app.get("/ws-bye-late", wsByeLateHandler);
     const failures = try runServed(&app, port, evented, runWsPiped);
     if (failures != 0) std.debug.print("ws piped e2e [port {d}] record: {f}\n", .{ port, std.ascii.hexEscape(obs.last(), .lower) });
     try testing.expectEqualStrings("/ws-piped|client-id-1|101", obs.last());
