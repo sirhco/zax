@@ -1140,13 +1140,29 @@ fn msTimeout(ms_val: u32) Io.Timeout {
 /// immediately rather than held waiting for an ACK the peer may delay (~40 ms).
 /// Standard for HTTP servers. Best-effort: a socket-option failure must never
 /// break the connection.
+///
+/// The raw call, not `std.posix.setsockopt`: that one treats EINVAL as
+/// `unreachable`, and macOS returns EINVAL when the peer has already reset the
+/// connection, so any client could crash the process.
 fn setNoDelay(handle: net.Socket.Handle) void {
-    std.posix.setsockopt(
-        handle,
-        std.posix.IPPROTO.TCP,
-        std.posix.TCP.NODELAY,
-        &std.mem.toBytes(@as(c_int, 1)),
-    ) catch {};
+    const one: c_int = 1;
+    if (builtin.os.tag == .linux) {
+        _ = std.os.linux.setsockopt(
+            handle,
+            std.posix.IPPROTO.TCP,
+            @intCast(std.posix.TCP.NODELAY),
+            @ptrCast(&one),
+            @sizeOf(c_int),
+        );
+    } else {
+        _ = std.c.setsockopt(
+            handle,
+            std.posix.IPPROTO.TCP,
+            std.posix.TCP.NODELAY,
+            &one,
+            @sizeOf(c_int),
+        );
+    }
 }
 
 /// Arm a generous `SO_RCVTIMEO` on a TEST client socket so a server that never
@@ -2869,6 +2885,42 @@ test "setNoDelay enables TCP_NODELAY on a socket" {
         try testing.expect(rc == 0);
         try testing.expect(val != 0);
     }
+}
+
+test "setNoDelay: a connection the peer has already reset is harmless" {
+    var threaded = Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const addr: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var srv = try addr.listen(io, .{});
+    defer srv.socket.close(io);
+
+    const client = try sevSocket();
+    var client_open = true;
+    defer if (client_open) sevCloseFd(client);
+    try testing.expect(sevConnect(client, srv.socket.address.getPort()));
+    const conn = try srv.accept(io);
+    defer conn.close(io);
+
+    // Zero linger: close sends a RST instead of a FIN.
+    const linger = std.posix.linger{ .onoff = 1, .linger = 0 };
+    try std.posix.setsockopt(client, std.posix.SOL.SOCKET, std.posix.SO.LINGER, std.mem.asBytes(&linger));
+    sevCloseFd(client);
+    client_open = false;
+
+    // The client sent no data, so the socket turns readable when the RST arrives.
+    var pfd = [_]std.posix.pollfd{.{ .fd = conn.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(usize, 1), try std.posix.poll(&pfd, 5000));
+
+    // macOS refuses the option on such a socket; without this errno the call
+    // below would prove nothing.
+    if (builtin.os.tag == .macos) {
+        const one: c_int = 1;
+        const rc = std.c.setsockopt(conn.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &one, @sizeOf(c_int));
+        try testing.expectEqual(std.posix.E.INVAL, std.posix.errno(rc));
+    }
+    setNoDelay(conn.socket.handle);
 }
 
 test "Options: tcp_nodelay defaults on (opt-out)" {

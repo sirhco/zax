@@ -15,7 +15,8 @@ All notable changes to zax are documented here. The format is based on
 
 ### Fixed
 
-- **WebSocket frames sent together with the handshake (evented).** They were not processed until the client sent something more; now they are answered right after `on_open`. Messages sent from `on_open` were held back the same way and now go out at once. If the client's FIN came with the handshake, the frames received so far are answered and the connection closes; [docs/http-semantics.md](docs/http-semantics.md#websocket-upgrades) describes the limits.
+- **A client could crash the threaded server on macOS** by resetting a connection right after opening it (`serve` and `serveTls`): setting `TCP_NODELAY` on the reset socket hit `unreachable`, a panic in Debug and ReleaseSafe builds and undefined behavior in ReleaseFast. The evented backend was not affected, and Linux did not crash in testing.
+- **WebSocket frames sent together with the handshake (evented).** They were not processed until the client sent something more; now they are answered right after `on_open`. Messages sent from `on_open` were held back the same way, and were lost along with the connection when together they exceeded `write_buffer_size`; now they go out at once. If the client's FIN came with the handshake, the frames received so far are answered and the connection closes; [docs/http-semantics.md](docs/http-semantics.md#websocket-upgrades) describes the limits.
 - The threaded backend built the access record of a WebSocket upgrade after the request had been overwritten by frames sent with the handshake, so observers could see a garbled path or request id.
 
 ## [0.24.0] - 2026-12-12

@@ -22,7 +22,7 @@ pub const WsSession = struct {
     handler: ws.Handler,
     reasm: ws.Reassembler,
     conn: ws.WsConn,
-    cur_t: ?Transport = null, // set for the duration of onReadable/onWritable so send() can write
+    cur_t: ?Transport = null, // set for the duration of start/onReadable/onWritable so send() can write
     closing: bool = false,
 
     const vtable = ws.WsConn.VTable{ .send = sendFn, .close = closeFn };
@@ -131,7 +131,8 @@ pub const WsSession = struct {
             return error.WriteFailed;
         };
         self.o_end += w.end;
-        // Try to drain immediately if we have a transport (we do, inside onReadable).
+        // Try to drain immediately if we have a transport (we do, inside start,
+        // which runs on_open, and inside onReadable).
         if (self.cur_t) |t| {
             switch (self.drainOut(t)) {
                 .closed => {
