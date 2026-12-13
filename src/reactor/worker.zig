@@ -119,10 +119,15 @@ pub const Worker = struct {
     /// the loop drains wake_rd.  Both are CLOEXEC | NONBLOCK.
     wake_rd: i32,
     wake_wr: i32,
-    /// Set when accept4 returns EMFILE/ENFILE (fd exhaustion).  The listen fd
-    /// is removed from epoll to stop busy-spinning; it is re-added in closeSlot
-    /// once a slot + fd frees up.
+    /// Set when accept fails for a reason that lasts, such as fd exhaustion.
+    /// The listen fd is removed from the poller to stop busy-spinning; it is
+    /// re-added in closeSlot once a slot + fd frees up, and by `run` at
+    /// `accept_retry_at`: the fds may have been held by another worker or the
+    /// application, so this worker may have no connection to close.
     accept_paused: bool = false,
+    accept_retry_at: i96 = 0,
+    /// When the next warning about a failing accept may be logged.
+    accept_warn_at: i96 = std.math.minInt(i96),
     /// R3: one formatted Date per second for every connection on this worker.
     date_cache: @import("../http/response.zig").DateCache = .{},
 
@@ -302,8 +307,12 @@ pub const Worker = struct {
                 const t = self.timer.nextDeadlineMs(now);
                 // -1 from nextDeadlineMs means no timers; cap to a maximum
                 // so shutdown checks happen periodically.
-                if (t < 0) break :blk @as(i32, 1000);
-                break :blk t;
+                const wait_ms = if (t < 0) 1000 else t;
+                if (!self.accept_paused) break :blk wait_ms;
+                // Rounded up, so that the retry is due when the wait ends.
+                const left_ns = @max(0, self.accept_retry_at - now);
+                const left_ms: i32 = @intCast(@min(1000, @divTrunc(left_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
+                break :blk @min(wait_ms, left_ms);
             };
 
             const n = self.poller.wait(events[0..], timeout_ms);
@@ -384,6 +393,7 @@ pub const Worker = struct {
             // Advance timer wheel after draining all events.
             const now2 = monotonicNow();
             self.timer.advance(now2, expiredCb);
+            if (self.accept_paused and now2 >= self.accept_retry_at) self.resumeAccept();
 
             // Check shutdown after processing events + timers.
             if (self.shutdown.load(.acquire)) break;
@@ -411,32 +421,28 @@ pub const Worker = struct {
                     std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC,
                 );
                 const e = linux.errno(rc);
-                if (e == .AGAIN) break; // EAGAIN == EWOULDBLOCK
-                if (e == .MFILE or e == .NFILE) {
-                    std.log.warn("accept4: fd exhaustion ({}), pausing accept", .{e});
-                    self.poller.del(self.listen_fd);
-                    self.accept_paused = true;
-                    break;
-                }
-                if (e != .SUCCESS) {
-                    std.log.warn("accept4: unexpected errno {}, stopping accept loop", .{e});
-                    break;
-                }
+                if (e != .SUCCESS) switch (acceptFailure(e)) {
+                    .skip => continue,
+                    .drained => break,
+                    .pause => {
+                        self.pauseAccept(e);
+                        break;
+                    },
+                };
                 break :blk @as(i32, @intCast(rc));
             } else blk: {
                 // macOS/BSD: no accept4 — use accept + fcntl.
                 const rc = std.c.accept(self.listen_fd, @ptrCast(&ss), &salen);
                 if (rc < 0) {
                     const e = std.posix.errno(rc);
-                    if (e == .AGAIN) break; // EAGAIN == EWOULDBLOCK on Darwin
-                    if (e == .MFILE or e == .NFILE) {
-                        std.log.warn("accept: fd exhaustion ({}), pausing accept", .{e});
-                        self.poller.del(self.listen_fd);
-                        self.accept_paused = true;
-                        break;
+                    switch (acceptFailure(e)) {
+                        .skip => continue,
+                        .drained => break,
+                        .pause => {
+                            self.pauseAccept(e);
+                            break;
+                        },
                     }
-                    std.log.warn("accept: unexpected errno {}, stopping accept loop", .{e});
-                    break;
                 }
                 setFdFlags(rc, std.c.O{ .NONBLOCK = true, .CLOEXEC = true });
                 break :blk rc;
@@ -675,10 +681,29 @@ pub const Worker = struct {
         self.freeSlot(slot_idx);
         // If accept was paused due to fd exhaustion, re-register the listen fd
         // now that a slot + fd have been freed.
-        if (self.accept_paused) {
-            self.poller.add(self.listen_fd, LISTEN_TOKEN, true, false) catch {};
-            self.accept_paused = false;
+        if (self.accept_paused) self.resumeAccept();
+    }
+
+    /// Stop listening for `accept_retry_ms`, or until a connection closes.
+    fn pauseAccept(self: *Worker, e: std.posix.E) void {
+        const now = monotonicNow();
+        if (now >= self.accept_warn_at) {
+            std.log.warn("accept: {}, retrying every {d} ms", .{ e, accept_retry_ms });
+            self.accept_warn_at = now + accept_warn_ms * std.time.ns_per_ms;
         }
+        self.poller.del(self.listen_fd);
+        self.accept_paused = true;
+        self.accept_retry_at = now + accept_retry_ms * std.time.ns_per_ms;
+    }
+
+    /// The poller is level-triggered, so connections already waiting are
+    /// reported at once. If the poller refuses, stay paused and retry.
+    fn resumeAccept(self: *Worker) void {
+        self.poller.add(self.listen_fd, LISTEN_TOKEN, true, false) catch {
+            self.accept_retry_at = monotonicNow() + accept_retry_ms * std.time.ns_per_ms;
+            return;
+        };
+        self.accept_paused = false;
     }
 
     fn freeSlot(self: *Worker, slot_idx: usize) void {
@@ -912,6 +937,23 @@ fn applyConnConfig(conn: *Conn, opts: WorkerOpts) void {
     conn.idle_timeout_ms = opts.idle_timeout_ms;
     conn.stream_repoll_ms = opts.stream_repoll_ms;
     conn.stream_idle_timeout_ms = opts.stream_idle_timeout_ms;
+}
+
+const AcceptFailure = enum {
+    /// Only that one connection is lost, or a signal came in: accept the next.
+    skip,
+    /// No connection is waiting.
+    drained,
+    /// Out of fds or memory, usually: accepting again at once would spin.
+    pause,
+};
+
+fn acceptFailure(e: std.posix.E) AcceptFailure {
+    return switch (e) {
+        .INTR, .CONNABORTED, .PROTO => .skip,
+        .AGAIN => .drained, // EAGAIN == EWOULDBLOCK on Linux and Darwin
+        else => .pause,
+    };
 }
 
 /// Set O_NONBLOCK + O_CLOEXEC on `fd` via fcntl.  macOS/BSD only.
@@ -1672,8 +1714,7 @@ test "worker: a paused worker without connections accepts again" {
         .tcp_nodelay = true,
     }, .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } }, &shutdown);
     defer worker.deinit();
-    worker.poller.del(worker.listen_fd);
-    worker.accept_paused = true;
+    worker.pauseAccept(.MFILE);
 
     const cfd = try testConnect(testGetPort(worker.listen_fd));
     defer closeFd(cfd);
@@ -1694,4 +1735,11 @@ test "worker: a paused worker without connections accepts again" {
     try testing.expect(n > 0);
     try testing.expect(std.mem.startsWith(u8, buf[0..@intCast(n)], "HTTP/1.1 200 "));
     try testing.expect(!worker.accept_paused);
+}
+
+test "worker: acceptFailure" {
+    const expectEqual = std.testing.expectEqual;
+    for ([_]std.posix.E{ .INTR, .CONNABORTED, .PROTO }) |e| try expectEqual(AcceptFailure.skip, acceptFailure(e));
+    try expectEqual(AcceptFailure.drained, acceptFailure(.AGAIN));
+    for ([_]std.posix.E{ .MFILE, .NFILE, .NOBUFS, .NOMEM, .PERM, .NETDOWN, .BADF }) |e| try expectEqual(AcceptFailure.pause, acceptFailure(e));
 }
