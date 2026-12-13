@@ -695,3 +695,38 @@ test "ws: WsConn.state returns the app-state pointer" {
     var conn = WsConn{ .ctx = &sink, .vtable = &TestSink.vt, .state_ptr = @ptrCast(&db), .arena = std.testing.allocator };
     try std.testing.expectEqual(@as(*Db, &db), conn.state(*Db));
 }
+
+fn closeOnMsg(conn: *WsConn, f: Frame) void {
+    MsgCapture.onMsg(conn, f);
+    conn.close();
+}
+
+test "ws: pump stops after on_message closes the connection" {
+    // The frame behind the closing one: a message, a ping, a peer close. None may
+    // be handled. Both message paths (single frame, reassembled) are covered.
+    const key = [4]u8{ 1, 2, 3, 4 };
+    for ([_]Opcode{ .text, .ping, .close }) |next| for ([_]bool{ false, true }) |fragmented| {
+        MsgCapture.reset();
+        var buf: [128]u8 = undefined;
+        var end: usize = 0;
+        if (fragmented) {
+            end += buildMaskedFrame(buf[end..], false, .text, key, "by").len;
+            end += buildMaskedFrame(buf[end..], true, .continuation, key, "e").len;
+        } else {
+            end += buildMaskedFrame(buf[end..], true, .text, key, "bye").len;
+        }
+        end += buildMaskedFrame(buf[end..], true, next, key, "").len;
+        var sink = TestSink{ .gpa = std.testing.allocator };
+        defer sink.sent.deinit(std.testing.allocator);
+        var conn = makeConn(&sink);
+        var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer ar.deinit();
+        var r = makeReasm(ar.allocator(), 1 << 20);
+        var start: usize = 0;
+        try std.testing.expectEqual(PumpResult.closed, pump(&buf, &start, &end, &conn, .{ .on_message = closeOnMsg }, &r));
+        try std.testing.expectEqual(@as(usize, 1), MsgCapture.count);
+        try std.testing.expectEqualStrings("bye", MsgCapture.last[0..MsgCapture.last_len]);
+        try std.testing.expect(sink.closed);
+        try std.testing.expectEqual(@as(usize, 0), sink.sent.items.len);
+    };
+}

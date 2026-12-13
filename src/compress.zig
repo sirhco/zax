@@ -343,3 +343,22 @@ test "mergeVary: table" {
     try testing.expectEqualStrings("origin, accept-encoding", out.headers[0].value);
     try testing.expectEqualStrings("cookie", out.headers[1].value);
 }
+
+test "compress: a content-type in headers decides, as it does on the wire" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const req = fakeReq(&.{.{ .name = "Accept-Encoding", .value = "gzip" }});
+    const Row = struct { field: []const u8, headers: []const Header, gz: bool };
+    const rows = [_]Row{
+        .{ .field = "text/plain", .headers = &.{.{ .name = "Content-Type", .value = "image/png" }}, .gz = false },
+        .{ .field = "application/octet-stream", .headers = &.{.{ .name = "content-type", .value = "application/json" }}, .gz = true },
+        // The server sends the first one.
+        .{ .field = "text/plain", .headers = &.{ .{ .name = "content-type", .value = "image/png" }, .{ .name = "content-type", .value = "text/html" } }, .gz = false },
+    };
+    for (rows) |row| {
+        const r = try runCompress(a, .{}, &req, .{ .content_type = row.field, .headers = row.headers, .body = repeat("x", 2000) });
+        try testing.expectEqual(row.gz, hdr(r, "content-encoding") != null);
+        try testing.expectEqual(row.gz, hdr(r, "vary") != null);
+    }
+}
