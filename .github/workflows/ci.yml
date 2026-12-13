@@ -31,6 +31,8 @@ jobs:
         with:
           version: 0.17.1
       - run: zig build bench-build
+      - name: Test without TLS
+        run: zig build test -Dtls=false --summary all
       - name: Build examples
         run: |
           set -e

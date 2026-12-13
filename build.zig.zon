@@ -35,6 +35,7 @@
         .tls = .{
             .url = "https://github.com/ianic/tls.zig/archive/99a8cd402414f3e42759007d121a08b57e563fbb.tar.gz",
             .hash = "tls-0.1.0-ER2e0n2qBgAlljr_7Ws2Ne4sQtZRpeuC7PcW1jXXQ0Mh",
+            .lazy = true,
         },
     },
     .paths = .{

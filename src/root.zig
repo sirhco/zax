@@ -94,8 +94,9 @@ pub const WsHandler = ws.Handler;
 pub const WebSocket = @import("extract/websocket.zig").WebSocket;
 
 // --- Native TLS (threaded backend: App.serveTls) ---
-pub const Tls = @import("tls.zig").Tls;
-pub const TlsSource = @import("tls.zig").TlsSource;
+const tls_mod = if (@import("build_options").tls) @import("tls.zig") else @import("no_tls.zig");
+pub const Tls = tls_mod.Tls;
+pub const TlsSource = tls_mod.TlsSource;
 
 // --- Server (Phase 4) ---
 pub const server = @import("server.zig");
@@ -123,5 +124,6 @@ test {
     // Pull every module into analysis so their `test` blocks run under
     // `zig build test`.
     std.testing.refAllDecls(@This());
+    _ = tls_mod;
     _ = @import("test_util.zig");
 }

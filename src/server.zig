@@ -41,7 +41,7 @@ const middleware = @import("middleware.zig");
 const err_mod = @import("error.zig");
 const observe_mod = @import("observe.zig");
 const ws_mod = @import("ws.zig");
-const tls_mod = @import("tls.zig");
+const tls_mod = if (build_options.tls) @import("tls.zig") else @import("no_tls.zig");
 
 // ---------------------------------------------------------------------------
 // Compile-time-gated latency tracer.
@@ -491,17 +491,24 @@ pub fn App(comptime AppState: type) type {
         /// Calling `serveTls` (or `serve`) again while this App is serving
         /// is unsupported.
         pub fn serveTls(self: *Self, io: Io, addr: net.IpAddress, cfg: tls_mod.Tls) !void {
+            try self.bindTls(io, addr, cfg);
+            self.acceptLoop(io);
+        }
+
+        /// The HTTPS counterpart of `bind`: load the cert/key pair, then bind and
+        /// listen, with the same errors as `serveTls`. Call `acceptLoop` to serve.
+        pub fn bindTls(self: *Self, io: Io, addr: net.IpAddress, cfg: tls_mod.Tls) !void {
+            if (!build_options.tls) @compileError("zax was built with -Dtls=false: serveTls and bindTls are not available");
             try self.loadTls(io, cfg);
             errdefer if (self.tls_pair) |*p| {
                 p.deinit(self.gpa);
                 self.tls_pair = null;
             };
             try self.bind(io, addr);
-            self.acceptLoop(io);
         }
 
         /// Load (and validate) the TLS pair; subsequent `acceptLoop` connections
-        /// use TLS. Split from `serveTls` so tests can `loadTls` + `bind` + spawn.
+        /// use TLS.
         fn loadTls(self: *Self, io: Io, cfg: tls_mod.Tls) !void {
             const pair = try tls_mod.loadCertKeyPair(self.gpa, io, cfg);
             if (self.tls_pair) |*old| old.deinit(self.gpa);
@@ -4783,6 +4790,7 @@ fn waitServerClose(io: Io, sock: net.Socket, got: []u8) !struct { ms: i96, n: us
 }
 
 test "tls: GET over TLS (EC, path) + POST" {
+    if (!build_options.tls) return error.SkipZigTest;
     var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
     defer threaded.deinit();
     const io = threaded.io();
@@ -4812,6 +4820,7 @@ test "tls: GET over TLS (EC, path) + POST" {
 }
 
 test "tls: GET over TLS (RSA, pem)" {
+    if (!build_options.tls) return error.SkipZigTest;
     var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
     defer threaded.deinit();
     const io = threaded.io();
@@ -4835,6 +4844,7 @@ test "tls: GET over TLS (RSA, pem)" {
 }
 
 test "tls: keep-alive — two requests on one TLS connection" {
+    if (!build_options.tls) return error.SkipZigTest;
     var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
     defer threaded.deinit();
     const io = threaded.io();
@@ -4872,6 +4882,7 @@ test "tls: keep-alive — two requests on one TLS connection" {
 }
 
 test "tls: 64 KiB request and response bodies round-trip across many records" {
+    if (!build_options.tls) return error.SkipZigTest;
     var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
     defer threaded.deinit();
     const io = threaded.io();
@@ -4912,6 +4923,7 @@ test "tls: 64 KiB request and response bodies round-trip across many records" {
 }
 
 test "tls: push, pull, and SSE streaming use chunked framing over TLS" {
+    if (!build_options.tls) return error.SkipZigTest;
     var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
     defer threaded.deinit();
     const io = threaded.io();
@@ -4962,6 +4974,7 @@ test "tls: push, pull, and SSE streaming use chunked framing over TLS" {
 }
 
 test "tls: wss — WebSocket handshake and echo over TLS" {
+    if (!build_options.tls) return error.SkipZigTest;
     var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
     defer threaded.deinit();
     const io = threaded.io();
@@ -5019,6 +5032,7 @@ test "tls: wss — WebSocket handshake and echo over TLS" {
 }
 
 test "tls: Context.secure + Forwarded report https (untrusted)" {
+    if (!build_options.tls) return error.SkipZigTest;
     var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
     defer threaded.deinit();
     const io = threaded.io();
@@ -5042,6 +5056,7 @@ test "tls: Context.secure + Forwarded report https (untrusted)" {
 }
 
 test "tls: trusted Forwarded — missing header falls back to https, header wins" {
+    if (!build_options.tls) return error.SkipZigTest;
     var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
     defer threaded.deinit();
     const io = threaded.io();
@@ -5067,6 +5082,7 @@ test "tls: trusted Forwarded — missing header falls back to https, header wins
 }
 
 test "tls: ALPN negotiates http/1.1; a client without ALPN still connects" {
+    if (!build_options.tls) return error.SkipZigTest;
     var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
     defer threaded.deinit();
     const io = threaded.io();
@@ -5102,6 +5118,7 @@ test "tls: ALPN negotiates http/1.1; a client without ALPN still connects" {
 }
 
 test "tls: handshake deadline closes a silent TCP client (no observers)" {
+    if (!build_options.tls) return error.SkipZigTest;
     var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
     defer threaded.deinit();
     const io = threaded.io();
@@ -5131,6 +5148,7 @@ test "tls: handshake deadline closes a silent TCP client (no observers)" {
 }
 
 test "tls: handshake deadline is absolute — a trickled ClientHello is cut off" {
+    if (!build_options.tls) return error.SkipZigTest;
     var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
     defer threaded.deinit();
     const io = threaded.io();
@@ -5200,6 +5218,7 @@ test "tls: handshake deadline is absolute — a trickled ClientHello is cut off"
 }
 
 test "tls: plaintext HTTP to a TLS port gets no HTTP response, closed by the deadline" {
+    if (!build_options.tls) return error.SkipZigTest;
     var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
     defer threaded.deinit();
     const io = threaded.io();
@@ -5233,6 +5252,7 @@ test "tls: plaintext HTTP to a TLS port gets no HTTP response, closed by the dea
 }
 
 test "tls: oversized head -> 431 through the TLS writer, then close_notify" {
+    if (!build_options.tls) return error.SkipZigTest;
     var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
     defer threaded.deinit();
     const io = threaded.io();
@@ -5265,6 +5285,7 @@ test "tls: oversized head -> 431 through the TLS writer, then close_notify" {
 }
 
 test "tls: post-handshake read timeout -> 408 through the TLS writer, then close_notify" {
+    if (!build_options.tls) return error.SkipZigTest;
     var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
     defer threaded.deinit();
     const io = threaded.io();
@@ -5299,6 +5320,7 @@ test "tls: post-handshake read timeout -> 408 through the TLS writer, then close
 }
 
 test "tls: serveTls fails before binding on a bad pair; no leaks" {
+    if (!build_options.tls) return error.SkipZigTest;
     var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
     defer threaded.deinit();
     const io = threaded.io();
@@ -5338,6 +5360,7 @@ test "tls: serveTls fails before binding on a bad pair; no leaks" {
 }
 
 test "tls: serveTls bind failure clears the loaded pair (later serve stays plaintext)" {
+    if (!build_options.tls) return error.SkipZigTest;
     var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
     defer threaded.deinit();
     const io = threaded.io();
@@ -7033,6 +7056,7 @@ fn tlsLingerCase(io: Io, port: u16) !void {
 }
 
 test "tls: lingering close, 413 mid-upload is read in full, then a clean EOF" {
+    if (!build_options.tls) return error.SkipZigTest;
     var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
     defer threaded.deinit();
     const io = threaded.io();
@@ -7617,4 +7641,39 @@ test "files: conditions, ranges and large bodies (threaded)" {
 test "files: conditions, ranges and large bodies (evented)" {
     if (!evented_supported) return error.SkipZigTest;
     try filesTest(18481, true);
+}
+
+test "tls: bindTls + acceptLoop serve a large file" {
+    if (!build_options.tls) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const big = try testing.allocator.alloc(u8, files_big_len);
+    defer testing.allocator.free(big);
+    for (big, 0..) |*b, i| b.* = filesByte(i);
+    try filesPut(io, tmp.dir, "big.bin", big);
+    var root: [64]u8 = undefined;
+    var db = Db{ .msg = try std.fmt.bufPrint(&root, ".zig-cache/tmp/{s}", .{tmp.sub_path}) };
+    var app = try TestApp.init(testing.allocator, &db, .{});
+    defer app.deinit();
+    try app.get("/f/:name", filesHandler);
+
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const sio = threaded.io();
+    try app.bindTls(sio, .{ .ip4 = .loopback(18482) }, tls_fx.ec_path);
+    var loop = sio.async(TestApp.acceptLoop, .{ &app, sio });
+    defer {
+        app.requestShutdown(sio);
+        loop.await(sio);
+    }
+    const out = try testing.allocator.alloc(u8, files_big_len + 4096);
+    defer testing.allocator.free(out);
+    const c = try TlsTestClient.connect(sio, 18482, .{});
+    defer c.deinit(sio);
+    try c.send("GET /f/big.bin HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    const n = try c.reader().readSliceShort(out);
+    const head = semHead(out[0..n]);
+    try testing.expect(semHas(head, "content-length: 3145805\r\n"));
+    try testing.expect(filesBodyOk(files_whole, out[head.len..n]));
 }
