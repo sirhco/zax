@@ -537,7 +537,7 @@ try app.observe(metrics.observer());
 It tracks (thread-safely, from the post-response hook):
 
 - **Total requests** and **per-status-class counters** (`1xx`–`5xx`)
-- **Total response bytes** (buffered; `0` for streamed responses)
+- **Total response bytes** (`content-length`; `0` for streams of unknown length)
 - **Request-latency histogram** using the Prometheus default buckets
   (0.005 s, 0.01 s, 0.025 s … 10 s)
 

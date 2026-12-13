@@ -1078,7 +1078,7 @@ pub const Conn = struct {
                                 // Let other connections in: to a fast reader a large
                                 // file would otherwise be sent in one go. The poller
                                 // is level-triggered and reports the fd again at once.
-                                if (ps.length != null and pulls == max_pulls_per_step) {
+                                if (ps.length != null and pulls >= max_pulls_per_step) {
                                     self.w_off = 0;
                                     self.w_len = 0;
                                     return .want_write;
@@ -4131,4 +4131,45 @@ test "conn: a client that stops reading where a new turn starts still has a writ
     ft.write_block_after_bytes = ft.write_bytes_total;
     try testing.expectEqual(StepResult.want_write, c.step(ft.transport(), d));
     try testing.expect(c.deadline_ns != no_deadline);
+}
+
+test "conn: a chunked response before a large body does not lift the limit per turn" {
+    const Body = struct {
+        chunks: usize = 0,
+        sized: usize = 0,
+        fn next(ctx: *anyopaque, buf: []u8) response_mod.PullResult {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            if (s.chunks == max_pulls_per_step + 4) return .done;
+            s.chunks += 1;
+            buf[0] = 'x';
+            return .{ .chunk = 1 };
+        }
+        fn nextSized(ctx: *anyopaque, buf: []u8) response_mod.PullResult {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.sized += 1;
+            @memset(buf, 'x');
+            return .{ .chunk = buf.len };
+        }
+        fn dispatch(ctx: *anyopaque, req: *const request.Request, _: *std.heap.ArenaAllocator) Response {
+            if (std.mem.eql(u8, req.path, "/chunked")) return .{ .pull_streamer = .{ .context = ctx, .nextFn = next } };
+            return .{ .pull_streamer = .{ .context = ctx, .nextFn = nextSized, .length = 8 * 1024 * 1024 } };
+        }
+    };
+    var ft = FakeTransport.init(testing.allocator, &.{"GET /chunked HTTP/1.1\r\nHost: x\r\n\r\nGET /sized HTTP/1.1\r\nHost: x\r\n\r\n"});
+    defer ft.deinit();
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [512]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var body = Body{};
+    const d = Dispatcher{ .ctx = &body, .dispatchFn = Body.dispatch };
+    var c = Conn.init(&rbuf, &wbuf, &arena);
+    var last: usize = 0;
+    for (0..4) |_| {
+        try testing.expectEqual(StepResult.want_write, c.step(ft.transport(), d));
+        try testing.expect(body.sized - last <= max_pulls_per_step);
+        last = body.sized;
+    }
+    try testing.expectEqual(@as(usize, max_pulls_per_step + 4), body.chunks);
+    try testing.expect(body.sized > max_pulls_per_step);
 }

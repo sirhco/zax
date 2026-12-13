@@ -190,7 +190,7 @@ try app.observe(logger.observer());
 // -> GET /health 200 0.121ms 3b
 ```
 
-`bytes` is 0 for streamed responses and for responses without a body (HEAD, 1xx/204/304).
+`bytes` is 0 for streams of unknown length and for responses without a body (HEAD, 1xx/204/304).
 
 Enable per-request correlation IDs with `.{ .request_id = true }` in `init`. Each
 request then gets a validated incoming `x-request-id` header or a generated

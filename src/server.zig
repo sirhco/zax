@@ -7333,7 +7333,7 @@ test "ws: frames sent with the handshake are answered at once (evented)" {
 }
 
 // ---------------------------------------------------------------------------
-// Files: conditional requests, ranges and bodies sent from disk. Ports 18480-18483.
+// Files: conditional requests, ranges and bodies sent from disk. Ports 18480-18482.
 // ---------------------------------------------------------------------------
 
 const files_big_len = 3 * 1024 * 1024 + 77;

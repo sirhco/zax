@@ -1,6 +1,5 @@
 //! Conditional requests and byte ranges (RFC 9110 §13 and §14) as pure functions:
-//! no I/O, no allocation. `Files` uses all of it, the `etag` middleware the
-//! entity-tag comparison.
+//! no I/O, no allocation. Used by `Files`.
 
 const std = @import("std");
 

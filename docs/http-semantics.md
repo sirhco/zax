@@ -126,9 +126,10 @@ have the same tag.
 
 `compress` never gzips a 206. When it gzips a response that has a strong `etag`, it
 sends the tag as a weak one (`W/"..."`), because the bytes differ, and drops
-`accept-ranges`; such a tag still gives 304 but never resumes a download. A 304 or
-206 of a compressible type gets the same `vary` as the 200, and a 304 the weak tag if
-that is the one the client sent.
+`accept-ranges`; such a tag still gives 304 but never resumes a download. A 304
+with an `etag`, or a 206, of a compressible type always gets `vary: accept-encoding`,
+even if the 200 was too small to gzip and has none; the 304 has the weak tag if that is
+the one the client sent.
 
 ## Date (R3)
 
