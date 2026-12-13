@@ -10,6 +10,13 @@
 //! tail is not matched ("/assets/*path" matches "/assets/x" and "/assets/a/b"
 //! but not bare "/assets" or "/assets/").
 //!
+//! Empty segments in a path are not skipped: "//admin", "/admin//" and "/a//b"
+//! match no static or param route, so that a path check in front of the router
+//! cannot be evaded with them. One trailing slash is ignored ("/admin/" matches
+//! "/admin"). A catch-all keeps the slashes inside its tail, doubled ones too,
+//! but its tail never starts with one ("/assets//x" does not match). Empty
+//! segments in a pattern are ignored: "/api/" registers "/api".
+//!
 //! Precedence at a node is static > param > wildcard: "/users/me" wins over
 //! "/users/:id" for the path "/users/me", and a static or single-segment param
 //! match wins over a catch-all at the same node. If a higher-precedence subtree
@@ -107,50 +114,49 @@ pub fn Tree(comptime T: type) type {
         /// Match `path`, filling captured params into `params_buf`. Returns null
         /// when no route's terminal payload is set for the path.
         pub fn match(self: *Self, path: []const u8, params_buf: []Param) MatchError!?Match {
-            const segs = std.mem.splitScalar(u8, path, '/');
-            return matchNode(self.root, path, segs, params_buf, 0);
+            if (path.len == 0 or path[0] != '/') return null;
+            return matchNode(self.root, path, 1, params_buf, 0);
         }
 
         /// Recursive matcher. Tries children in precedence order static > param >
         /// wildcard, falling back to the next kind when a chosen subtree
-        /// dead-ends. `n` is the number of params captured so far in
-        /// `params_buf`. The segment iterator is passed by value so each branch
-        /// resumes from the same position independently.
+        /// dead-ends. `start` is the offset in `path` just past the slash before
+        /// the segment to match, `n` the number of params captured so far in
+        /// `params_buf`.
         fn matchNode(
             node: *Node,
             path: []const u8,
-            segs: std.mem.SplitIterator(u8, .scalar),
+            start: usize,
             params_buf: []Param,
             n: usize,
         ) MatchError!?Match {
-            // Advance to the next non-empty segment.
-            var it = segs;
-            const seg = while (it.next()) |s| {
-                if (s.len != 0) break s;
-            } else {
-                // No more segments: this node is the terminal for the path.
+            if (start >= path.len) {
+                // Nothing left, or only the one trailing slash: this node is the
+                // terminal for the path.
                 const value = node.slot orelse return null;
                 return .{ .value = value, .params = params_buf[0..n] };
-            };
+            }
+            const end = std.mem.indexOfScalarPos(u8, path, start, '/') orelse path.len;
+            if (end == start) return null; // a doubled slash
+            const seg = path[start..end];
 
             // 1. Static child (exact literal) wins first.
             if (node.static.get(seg)) |child| {
-                if (try matchNode(child, path, it, params_buf, n)) |m| return m;
+                if (try matchNode(child, path, end + 1, params_buf, n)) |m| return m;
             }
 
             // 2. Param child (single segment capture) next.
             if (node.param_child) |child| {
                 if (n == params_buf.len) return error.TooManyParams;
                 params_buf[n] = .{ .name = child.param_name, .value = seg };
-                if (try matchNode(child, path, it, params_buf, n + 1)) |m| return m;
+                if (try matchNode(child, path, end + 1, params_buf, n + 1)) |m| return m;
             }
 
             // 3. Wildcard child (catch-all) last: captures the rest of the path.
             if (node.wildcard_child) |child| {
                 if (child.slot) |value| {
                     if (n == params_buf.len) return error.TooManyParams;
-                    const offset = @intFromPtr(seg.ptr) - @intFromPtr(path.ptr);
-                    params_buf[n] = .{ .name = child.param_name, .value = path[offset..] };
+                    params_buf[n] = .{ .name = child.param_name, .value = path[start..] };
                     return .{ .value = value, .params = params_buf[0 .. n + 1] };
                 }
             }
