@@ -89,7 +89,7 @@ numbers. For absolute numbers, run `oha` from a separate machine.
 
 `ZAX_MAX_INFLIGHT=N` caps concurrent in-flight connections at N via backpressure: when N
 connections are being served, the accept loop stops accepting (new connections wait in the
-kernel accept backlog). This bounds the live-thread count under `Io.Threaded`, reducing
+kernel accept backlog). This bounds the number of busy threads under `Io.Threaded`, reducing
 CPU oversubscription. `INFLIGHT=N` in `run.sh` runs zax **twice** — once uncapped
 (`ZAX_MAX_INFLIGHT=0`, label `zax`) and once capped (`ZAX_MAX_INFLIGHT=N`, label
 `zax-cap`) — so p99.9/max can be compared directly. axum/go run once as usual.

@@ -239,6 +239,7 @@ pub fn pump(buf: []u8, start: *usize, end: *usize, conn: *WsConn, handler: Handl
                     return .closed;
                 },
             }
+            if (conn.closed) return .closed; // the pong could not be sent
             continue;
         }
 

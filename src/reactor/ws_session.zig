@@ -210,19 +210,25 @@ test "WsSession: no on_message after a send has overflowed the buffer" {
             conn.send(.text, "longer than out_buf") catch {};
         }
     };
-    // Two messages in one read; answering the first one ends the connection.
-    const frames = [_]u8{ 0x81, 0x81, 0, 0, 0, 0, 'a' } ++ [_]u8{ 0x81, 0x81, 0, 0, 0, 0, 'b' };
-    var ft = transport_mod.FakeTransport.init(testing.allocator, &.{&frames});
-    defer ft.deinit();
-    var rbuf: [64]u8 = undefined;
-    var obuf: [8]u8 = undefined;
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    var count: usize = 0;
-    var sess = WsSession.init(&rbuf, &obuf, .{ .on_message = St.onMessage }, @ptrCast(&count), arena.allocator(), 1 << 20);
-    sess.bind();
-    try testing.expectEqual(StepResult.done_close, sess.onReadable(ft.transport()));
-    try testing.expectEqual(@as(usize, 1), count);
+    const message = [_]u8{ 0x81, 0x81, 0, 0, 0, 0, 'a' };
+    const ping = [_]u8{ 0x89, 0x88, 0, 0, 0, 0 } ++ "12345678".*; // its pong does not fit either
+    const Row = struct { frames: []const u8, calls: usize };
+    for ([_]Row{
+        .{ .frames = &(message ++ message), .calls = 1 },
+        .{ .frames = &(ping ++ message), .calls = 0 },
+    }) |row| {
+        var ft = transport_mod.FakeTransport.init(testing.allocator, &.{row.frames});
+        defer ft.deinit();
+        var rbuf: [64]u8 = undefined;
+        var obuf: [8]u8 = undefined;
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var count: usize = 0;
+        var sess = WsSession.init(&rbuf, &obuf, .{ .on_message = St.onMessage }, @ptrCast(&count), arena.allocator(), 1 << 20);
+        sess.bind();
+        try testing.expectEqual(StepResult.done_close, sess.onReadable(ft.transport()));
+        try testing.expectEqual(row.calls, count);
+    }
 }
 
 test "WsSession: seed handles a source that overlaps its own read buffer (pipelined frame)" {
