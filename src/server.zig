@@ -6821,3 +6821,75 @@ test "tls: lingering close, 413 mid-upload is read in full, then a clean EOF" {
     loop_fut.await(io);
     try result;
 }
+
+// ---------------------------------------------------------------------------
+// Doubled slashes do not reach a route, so they cannot evade a path check in
+// global middleware. Ports 18467 (threaded) and 18468 (evented), each used by an
+// app without a fallback and then by one with it.
+// ---------------------------------------------------------------------------
+
+var slash_admin_calls = std.atomic.Value(usize).init(0);
+
+/// The check the README advises against: by prefix, in global middleware.
+fn slashGuard(ctx: *const TestApp.Context, next: *TestApp.Next) anyerror!Response {
+    if (std.mem.startsWith(u8, ctx.req.path, "/admin")) return Response.fromStatus(.forbidden);
+    return next.run();
+}
+fn slashAdmin() Response {
+    _ = slash_admin_calls.fetchAdd(1, .monotonic);
+    return Response.text("admin");
+}
+fn slashProxy(p: Path(struct { url: []const u8 })) Response {
+    return Response.text(p.value.url);
+}
+
+const slash_rows = [_]ProtoRow{
+    .{ .name = "admin", .raw = "GET /admin" ++ proto_tail, .status = "403" },
+    .{ .name = "admin_trailing", .raw = "GET /admin/" ++ proto_tail, .status = "403" },
+    .{ .name = "doubled_get", .raw = "GET //admin" ++ proto_tail, .status = "404" },
+    .{ .name = "doubled_options", .raw = "OPTIONS //admin" ++ proto_tail, .status = "404", .count = proto_no_allow },
+    .{ .name = "doubled_post", .raw = "POST //admin" ++ proto_tail, .status = "404", .count = proto_no_allow },
+    .{ .name = "doubled_absolute_form", .raw = "GET http://x//admin" ++ proto_tail, .status = "404" },
+    .{ .name = "other_trailing", .raw = "GET /other/" ++ proto_tail, .status = "200", .body = "pong" },
+    .{ .name = "other_trailing_twice", .raw = "GET /other//" ++ proto_tail, .status = "404" },
+    .{ .name = "tail_keeps_slashes", .raw = "GET /proxy/https://example.com" ++ proto_tail, .status = "200", .body = "https://example.com" },
+    .{ .name = "tail_is_decoded_by_path", .raw = "GET /proxy/%2Fa" ++ proto_tail, .status = "200", .body = "/a" },
+};
+const slash_fallback_rows = [_]ProtoRow{
+    .{ .name = "fallback_doubled_get", .raw = "GET //admin" ++ proto_tail, .status = "404", .body = "fallback" },
+    .{ .name = "fallback_doubled_options", .raw = "OPTIONS //admin" ++ proto_tail, .status = "404", .body = "fallback", .count = proto_no_allow },
+};
+
+fn runSlashRows(port: u16, backend: []const u8) usize {
+    return runProtoTable(&slash_rows, port, backend);
+}
+fn runSlashFallbackRows(port: u16, backend: []const u8) usize {
+    return runProtoTable(&slash_fallback_rows, port, backend);
+}
+
+fn slashTest(port: u16, comptime evented: bool) !void {
+    slash_admin_calls.store(0, .monotonic);
+    var failures: usize = 0;
+    for ([_]bool{ false, true }) |with_fallback| {
+        var db = Db{ .msg = "pong" };
+        var app = try TestApp.init(testing.allocator, &db, .{});
+        defer app.deinit();
+        try app.use(slashGuard);
+        try app.get("/admin", slashAdmin);
+        try app.get("/other", pingHandler);
+        try app.get("/proxy/*url", slashProxy);
+        if (with_fallback) try app.fallback(protoFallback);
+        failures += try runServed(&app, port, evented, if (with_fallback) runSlashFallbackRows else runSlashRows);
+    }
+    try testing.expectEqual(@as(usize, 0), failures);
+    try testing.expectEqual(@as(usize, 0), slash_admin_calls.load(.monotonic));
+}
+
+test "router: doubled slashes do not evade a path check (threaded)" {
+    try slashTest(18467, false);
+}
+
+test "router: doubled slashes do not evade a path check (evented)" {
+    if (!evented_supported) return error.SkipZigTest;
+    try slashTest(18468, true);
+}

@@ -331,3 +331,77 @@ test "TooManyParams when a catch-all overflows the buffer" {
     var pb: [1]Param = undefined; // room for :a only; the wildcard needs a 2nd slot
     try testing.expectError(error.TooManyParams, tree.match("/1/x", &pb));
 }
+
+test "empty segments match nothing, apart from one trailing slash" {
+    var tree = try Tree(usize).init(testing.allocator);
+    defer tree.deinit();
+    const routes = [_][]const u8{ "/", "/admin", "/a/b", "/users/:id", "/assets/*path", "/proxy/*url", "/files/admin/x", "/files/*path" };
+    for (routes, 0..) |pattern, i| try put(&tree, pattern, i);
+
+    const Row = struct {
+        path: []const u8,
+        /// The route's pattern, or null for no match.
+        route: ?[]const u8 = null,
+        /// The value of the route's one param.
+        param: ?[]const u8 = null,
+    };
+    const rows = [_]Row{
+        .{ .path = "" },
+        .{ .path = "admin" },
+        .{ .path = "//" },
+        .{ .path = "//admin" },
+        .{ .path = "///admin" },
+        .{ .path = "//admin/" },
+        .{ .path = "/admin//" },
+        .{ .path = "/a//b" },
+        .{ .path = "/users//" },
+        .{ .path = "/users//42" },
+        .{ .path = "/users/42//" },
+        .{ .path = "/assets//" },
+        .{ .path = "/assets//etc/passwd" },
+        .{ .path = "//assets/x" },
+        // One trailing slash.
+        .{ .path = "/", .route = "/" },
+        .{ .path = "/admin/", .route = "/admin" },
+        .{ .path = "/a/b/", .route = "/a/b" },
+        .{ .path = "/users/42/", .route = "/users/:id", .param = "42" },
+        // A catch-all's tail is kept byte for byte.
+        .{ .path = "/proxy/https://example.com", .route = "/proxy/*url", .param = "https://example.com" },
+        .{ .path = "/assets/a/", .route = "/assets/*path", .param = "a/" },
+        .{ .path = "/assets/a//", .route = "/assets/*path", .param = "a//" },
+        // The doubled slash rules out the static route, not the catch-all.
+        .{ .path = "/files/admin/x", .route = "/files/admin/x" },
+        .{ .path = "/files/admin//x", .route = "/files/*path", .param = "admin//x" },
+    };
+    for (rows) |row| {
+        errdefer std.debug.print("path: {s}\n", .{row.path});
+        var pb: [8]Param = undefined;
+        const m = try tree.match(row.path, &pb);
+        const route = row.route orelse {
+            try testing.expect(m == null);
+            continue;
+        };
+        try testing.expect(m != null);
+        try testing.expectEqualStrings(route, routes[m.?.value]);
+        try testing.expectEqual(@as(usize, if (row.param == null) 0 else 1), m.?.params.len);
+        if (row.param) |want| try testing.expectEqualStrings(want, m.?.params[0].value);
+    }
+}
+
+test "a root catch-all does not take a path that starts with a doubled slash" {
+    var tree = try Tree(usize).init(testing.allocator);
+    defer tree.deinit();
+    try put(&tree, "/*rest", 1);
+    var pb: [8]Param = undefined;
+    try testing.expect((try tree.match("//admin", &pb)) == null);
+    try testing.expect((try tree.match("//", &pb)) == null);
+}
+
+test "empty segments in a pattern are ignored" {
+    var tree = try Tree(usize).init(testing.allocator);
+    defer tree.deinit();
+    try put(&tree, "/api/", 1); // what group("/api").get("/", ...) registers
+    var pb: [8]Param = undefined;
+    try testing.expectEqual(@as(usize, 1), (try tree.match("/api", &pb)).?.value);
+    try testing.expectEqual(@as(usize, 1), (try tree.match("/api/", &pb)).?.value);
+}
