@@ -2923,6 +2923,145 @@ test "setNoDelay: a connection the peer has already reset is harmless" {
     setNoDelay(conn.socket.handle);
 }
 
+/// An `Io` whose first `fail_left` accepts fail with `err`, then behave.
+const FailingAccept = struct {
+    inner: Io,
+    vtable: Io.VTable,
+    fail_left: std.atomic.Value(usize),
+    calls: std.atomic.Value(usize) = .init(0),
+    sleeps: std.atomic.Value(usize) = .init(0),
+    err: net.Server.AcceptError,
+
+    fn init(inner: Io, n: usize, err: net.Server.AcceptError) FailingAccept {
+        var vt = inner.vtable.*;
+        vt.netAccept = accept;
+        vt.sleep = sleep;
+        return .{ .inner = inner, .vtable = vt, .fail_left = .init(n), .err = err };
+    }
+    /// `self` must stay put while the returned `Io` is in use. The userdata has to
+    /// be the inner one for all other calls, so ours is found through `current`.
+    fn io(self: *FailingAccept) Io {
+        current = self;
+        return .{ .userdata = self.inner.userdata, .vtable = &self.vtable };
+    }
+    var current: *FailingAccept = undefined;
+    fn accept(userdata: ?*anyopaque, fd: net.Socket.Handle, options: net.Server.AcceptOptions) net.Server.AcceptError!net.Socket {
+        const self = current;
+        _ = self.calls.fetchAdd(1, .acq_rel);
+        const left = self.fail_left.load(.acquire);
+        if (left > 0) {
+            self.fail_left.store(left - 1, .release);
+            return self.err;
+        }
+        return self.inner.vtable.netAccept(userdata, fd, options);
+    }
+    fn sleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
+        _ = current.sleeps.fetchAdd(1, .acq_rel);
+        return current.inner.vtable.sleep(userdata, timeout);
+    }
+};
+
+test "acceptLoop: accept errors do not stop the server" {
+    const Row = struct { err: net.Server.AcceptError, waits: bool };
+    // Every member of the set except the two that end the loop (next test).
+    const rows = [_]Row{
+        .{ .err = error.ProcessFdQuotaExceeded, .waits = true },
+        .{ .err = error.SystemFdQuotaExceeded, .waits = true },
+        .{ .err = error.SystemResources, .waits = true },
+        .{ .err = error.NetworkDown, .waits = true },
+        .{ .err = error.WouldBlock, .waits = true },
+        .{ .err = error.BlockedByFirewall, .waits = true },
+        .{ .err = error.Unexpected, .waits = true },
+        .{ .err = error.ConnectionAborted, .waits = false },
+        .{ .err = error.ProtocolFailure, .waits = false },
+    };
+    for (rows) |row| for ([_]usize{ 0, 1 }) |cap| {
+        var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+        defer threaded.deinit();
+        var failing = FailingAccept.init(threaded.io(), 2, row.err);
+        const io = failing.io();
+
+        var db = Db{ .msg = "pong" };
+        // max_in_flight = 1: a permit lost on the error path would block for good.
+        var app = try TestApp.init(testing.allocator, &db, .{ .max_in_flight = cap });
+        defer app.deinit();
+        try app.get("/ping", pingHandler);
+        const port: u16 = 18469;
+        var loop_fut = startTestApp(io, &app, port);
+        defer {
+            app.requestShutdown(io);
+            loop_fut.await(io);
+        }
+        var rb: [2048]u8 = undefined;
+        const r = doRequest(io, port, "GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &rb);
+        try testing.expect(std.mem.endsWith(u8, r, "pong"));
+        try testing.expect(failing.calls.load(.acquire) >= 3);
+        try testing.expectEqual(@as(usize, if (row.waits) 2 else 0), failing.sleeps.load(.acquire));
+    };
+}
+
+test "acceptLoop: a listening socket shut down elsewhere, or a cancelation, ends it" {
+    for ([_]net.Server.AcceptError{ error.SocketNotListening, error.Canceled }) |err| {
+        var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+        defer threaded.deinit();
+        var failing = FailingAccept.init(threaded.io(), 1, err);
+        const io = failing.io();
+
+        var db = Db{ .msg = "pong" };
+        var app = try TestApp.init(testing.allocator, &db, .{});
+        defer app.deinit();
+        try app.bind(io, .{ .ip4 = .loopback(18470) });
+        defer app.server.?.socket.close(io);
+        app.acceptLoop(io); // returns
+        try testing.expectEqual(@as(usize, 1), failing.calls.load(.acquire));
+    }
+}
+
+/// Open `n` connections that send nothing, then time one request.
+fn timeRequestBehindIdle(comptime n: usize, opts: Io.Threaded.InitOptions, port: u16) !u64 {
+    var threaded = Io.Threaded.init(testing.allocator, opts);
+    defer threaded.deinit();
+    const io = threaded.io();
+    // The client side must not share the server's task limit.
+    var client_threaded = Io.Threaded.init(testing.allocator, .{});
+    defer client_threaded.deinit();
+    const cio = client_threaded.io();
+
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, .{ .idle_timeout_ms = 3000 });
+    defer app.deinit();
+    try app.get("/ping", pingHandler);
+    try app.bind(io, .{ .ip4 = .loopback(port) });
+    const loop = try std.Thread.spawn(.{}, TestApp.acceptLoop, .{ &app, io });
+    defer {
+        app.requestShutdown(io);
+        loop.join();
+    }
+
+    var idle: [n]net.Stream = undefined;
+    for (&idle) |*s| {
+        var addr: net.IpAddress = .{ .ip4 = .loopback(port) };
+        s.* = try addr.connect(cio, .{ .mode = .stream });
+    }
+    defer for (idle) |s| s.close(cio);
+
+    const t0 = nowNs(cio);
+    var rb: [2048]u8 = undefined;
+    const r = doRequest(cio, port, "GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &rb);
+    const ms: u64 = @intCast(@divTrunc(nowNs(cio) - t0, std.time.ns_per_ms));
+    try testing.expect(std.mem.endsWith(u8, r, "pong"));
+    return ms;
+}
+
+test "acceptLoop: idle connections beyond the Io's async limit do not hold up others" {
+    // .limited(1) is what a two-core machine gets by default.
+    try testing.expect(try timeRequestBehindIdle(4, .{ .async_limit = .limited(1) }, 18471) < 2000);
+}
+
+test "acceptLoop: an Io without concurrency still serves" {
+    _ = try timeRequestBehindIdle(0, .{ .async_limit = .nothing, .concurrent_limit = .nothing }, 18472);
+}
+
 test "Options: tcp_nodelay defaults on (opt-out)" {
     try testing.expect((Options{}).tcp_nodelay);
     try testing.expect(!(Options{ .tcp_nodelay = false }).tcp_nodelay);
