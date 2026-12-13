@@ -165,6 +165,14 @@ pub const PullResult = union(enum) {
 pub const PullStreamer = struct {
     context: *anyopaque,
     nextFn: *const fn (context: *anyopaque, buf: []u8) PullResult,
+    /// Total number of body bytes, when known: the response then has a
+    /// `content-length` and the connection can persist. `next` is called until
+    /// that many bytes were produced, never with room for more; `.done` before
+    /// that closes the connection, like `.err`.
+    length: ?u64 = null,
+
+    /// Buffer size for a streamer of known length.
+    pub const sized_chunk: usize = 64 * 1024;
 
     pub fn next(self: PullStreamer, buf: []u8) PullResult {
         return self.nextFn(self.context, buf);
@@ -203,9 +211,9 @@ pub const Response = struct {
     /// framing); `body`/`content-length` are not used.
     streamer: ?Streamer = null,
     /// When set, the body is produced by calling `pull_streamer.next(buf)` repeatedly
-    /// (connection-close framing). The evented reactor uses this for true non-blocking
-    /// streaming; the threaded backend loops next()+write(). `body`/`content-length`
-    /// are not used. Mutually exclusive with `streamer` (set one or the other).
+    /// (connection-close framing unless `pull_streamer.length` is set). The evented
+    /// reactor uses this for true non-blocking streaming; the threaded backend loops
+    /// next()+write(). `body` is not used. Mutually exclusive with `streamer` (set one or the other).
     pull_streamer: ?PullStreamer = null,
     /// Set by the `WebSocket` extractor's `onUpgrade` to signal a protocol
     /// takeover. When present, the threaded server writes the 101 handshake and
@@ -392,6 +400,13 @@ pub const Response = struct {
         return self.content_type;
     }
 
+    /// Body size in bytes if it is known before sending: 0 for a stream of
+    /// unknown length.
+    pub fn bodyLen(self: Response) u64 {
+        if (self.pull_streamer) |ps| return ps.length orelse 0;
+        return self.body.len;
+    }
+
     /// Return a copy of `self` with `(name, value)` appended to its headers,
     /// using `arena` for the (re)allocated header slice. Borrowed name/value
     /// must outlive the response (request-scoped).
@@ -505,7 +520,7 @@ pub const BodyMode = enum {
 pub const Plan = struct {
     mode: BodyMode,
     /// Non-null: a `content-length: <n>` header is written.
-    content_length: ?usize,
+    content_length: ?u64,
     /// Buffered body bytes are written after the head.
     write_body: bool,
     /// The streamer / pull_streamer is run.
@@ -531,7 +546,8 @@ fn noContentStatus(status: Status) bool {
 /// R1: the only place either backend decides response framing. First match
 /// wins: 1xx/204/304 → no body, no length/type; HEAD → no body (buffered keeps
 /// `content-length`); streamed + persistent HTTP/1.1 → chunked; streamed
-/// otherwise → close-delimited; buffered → content-length.
+/// otherwise → close-delimited; buffered, or streamed with a known length →
+/// content-length.
 pub fn plan(resp: Response, method: Method, version_minor: u8, persistent: bool) Plan {
     if (noContentStatus(resp.status)) return .{
         .mode = .none,
@@ -541,10 +557,11 @@ pub fn plan(resp: Response, method: Method, version_minor: u8, persistent: bool)
         .content_type = false,
         .keep_alive = persistent,
     };
-    const streamed = resp.streamer != null or resp.pull_streamer != null;
+    const sized = if (resp.pull_streamer) |ps| ps.length != null else false;
+    const streamed = !sized and (resp.streamer != null or resp.pull_streamer != null);
     if (method == .HEAD) return .{
         .mode = .none,
-        .content_length = if (streamed) null else resp.body.len,
+        .content_length = if (streamed) null else resp.bodyLen(),
         .write_body = false,
         .run_producer = false,
         .content_type = true,
@@ -570,9 +587,9 @@ pub fn plan(resp: Response, method: Method, version_minor: u8, persistent: bool)
     }
     return .{
         .mode = .length,
-        .content_length = resp.body.len,
-        .write_body = true,
-        .run_producer = false,
+        .content_length = resp.bodyLen(),
+        .write_body = !sized,
+        .run_producer = sized and resp.bodyLen() != 0,
         .content_type = true,
         .keep_alive = persistent,
     };

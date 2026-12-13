@@ -30,6 +30,8 @@ pub fn compress(comptime Ctx: type, comptime config: Compress) middleware.Chain(
     const Impl = struct {
         fn mw(ctx: *const Ctx, next: *Next) anyerror!Response {
             var r = try next.run();
+            if (r.status == .partial_content or (r.status == .not_modified and hasHeader(r, "etag")))
+                return partOrUnchanged(ctx, r);
             if (r.streamer != null or r.pull_streamer != null) return r;
             if (r.body.len < config.min_length) return r;
             if (hasHeader(r, "content-encoding")) return r;
@@ -42,8 +44,24 @@ pub fn compress(comptime Ctx: type, comptime config: Compress) middleware.Chain(
 
             const gz = gzip(ctx.arena, r.body, comptime config.options()) catch return r;
             if (gz.len >= r.body.len) return r; // no gain
+            r.headers = try headersForGzip(ctx.arena, r.headers);
             r.body = gz;
             r = try r.withHeader(ctx.arena, "content-encoding", "gzip");
+            return r;
+        }
+
+        /// A 206 (always of the uncompressed bytes) or a 304: no body to gzip, but
+        /// the headers have to agree with those of the 200 it stands for.
+        fn partOrUnchanged(ctx: *const Ctx, resp: Response) !Response {
+            if (hasHeader(resp, "content-encoding") or !isCompressible(resp.contentType())) return resp;
+            var r = try mergeVary(ctx.arena, resp, "accept-encoding");
+            if (r.status != .not_modified or !acceptsGzip(try ctx.req.headerCombined(ctx.arena, "accept-encoding"))) return r;
+            // Weak if the client named it so: then it holds the gzipped form.
+            const asked = try ctx.req.headerCombined(ctx.arena, "if-none-match") orelse return r;
+            const headers = try headersForGzip(ctx.arena, r.headers);
+            for (headers) |h| {
+                if (std.ascii.eqlIgnoreCase(h.name, "etag") and std.mem.indexOf(u8, asked, h.value) != null) r.headers = headers;
+            }
             return r;
         }
     };
@@ -84,7 +102,7 @@ fn acceptsGzip(header: ?[]const u8) bool {
 }
 
 /// True for text-like media types worth compressing.
-fn isCompressible(content_type: []const u8) bool {
+pub fn isCompressible(content_type: []const u8) bool {
     const semi = std.mem.indexOfScalar(u8, content_type, ';') orelse content_type.len;
     const mt = std.mem.trim(u8, content_type[0..semi], " \t");
     if (std.ascii.startsWithIgnoreCase(mt, "text/")) return true;
@@ -123,6 +141,21 @@ fn mergeVary(arena: std.mem.Allocator, r: Response, token: []const u8) std.mem.A
     var out = r;
     out.headers = list;
     return out;
+}
+
+/// A copy of `headers` for the gzipped body: a strong `etag` names the exact bytes,
+/// so it becomes weak, and `accept-ranges` goes, because ranges are of the
+/// uncompressed bytes.
+fn headersForGzip(arena: std.mem.Allocator, headers: []const Header) std.mem.Allocator.Error![]const Header {
+    var list = try std.ArrayList(Header).initCapacity(arena, headers.len);
+    for (headers) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "accept-ranges")) continue;
+        var out = h;
+        if (std.ascii.eqlIgnoreCase(h.name, "etag") and !std.mem.startsWith(u8, h.value, "W/"))
+            out.value = try std.mem.concat(arena, u8, &.{ "W/", h.value });
+        list.appendAssumeCapacity(out);
+    }
+    return list.items;
 }
 
 fn hasHeader(r: Response, name: []const u8) bool {

@@ -678,6 +678,7 @@ pub const Worker = struct {
         self.poller.del(fd);
         closeFd(fd);
         self.timer.remove(slot_idx);
+        self.slots[slot_idx].conn.cleanup.run();
         self.freeSlot(slot_idx);
         // If accept was paused due to fd exhaustion, re-register the listen fd
         // now that a slot + fd have been freed.
@@ -727,6 +728,7 @@ pub const Worker = struct {
             self.poller.del(slot.fd);
             closeFd(slot.fd);
             self.timer.remove(i);
+            slot.conn.cleanup.run();
             _ = slot.arena.reset(.retain_capacity);
             slot.active = false;
         }

@@ -75,6 +75,7 @@ pub fn etag(comptime Ctx: type, comptime config: Etag) middleware.Chain(Ctx).Mid
                 if (matches(inm, tag)) {
                     var nm = Response.fromStatus(.not_modified);
                     nm.keep_alive = r.keep_alive;
+                    nm.content_type = r.contentType(); // not sent; `compress` looks at it
                     nm = try nm.withHeader(ctx.arena, "etag", tag);
                     if (hdr(r, "cache-control")) |v| nm = try nm.withHeader(ctx.arena, "cache-control", v);
                     if (hdr(r, "vary")) |v| nm = try nm.withHeader(ctx.arena, "vary", v);

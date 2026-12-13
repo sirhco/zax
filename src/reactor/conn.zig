@@ -23,6 +23,7 @@ const Response = response_mod.Response;
 
 const Transport = transport_mod.Transport;
 const Header = request.Header;
+const Cleanup = @import("../http/cleanup.zig").Cleanup;
 
 // ---------------------------------------------------------------------------
 // Dispatcher — decouples Conn from App (Task 4)
@@ -133,6 +134,9 @@ const default_max_body_size: usize = 0;
 pub const linger_timeout_ms: u32 = 2000;
 pub const linger_max_bytes: usize = 65536;
 
+/// Pieces of a body of known length that one `step` sends (64 KiB each).
+const max_pulls_per_step: usize = 16;
+
 /// Sentinel deadline_ns meaning "no deadline set / deadline disabled".
 const no_deadline: i96 = std.math.maxInt(i96);
 
@@ -229,10 +233,14 @@ pub const Conn = struct {
     /// behavior; only `pull_streamer` gets true non-blocking streaming.
     pull_streamer: ?response_mod.PullStreamer = null,
 
-    /// Byte count of the current pull-stream chunk loaded into write_buf.
-    /// Together with w_off (offset within the chunk), tracks partial writes mid-chunk.
-    /// reserved — not yet wired to any read site; w_off/w_len serve this role currently.
-    stream_chunk_len: usize = 0,
+    /// Pull streamer of known length: body bytes still to produce.
+    stream_left: u64 = 0,
+    /// Its buffer, from the arena. Each piece is sent from here as `pending_body`.
+    stream_buf: []u8 = &.{},
+
+    /// What the current request left to do; its nodes live in the arena, so run
+    /// it before every arena reset (the worker does when it frees the slot).
+    cleanup: Cleanup = .{},
 
     /// Observer hook: called once per dispatched request after its response is
     /// serialized, before writing, with the response actually sent (R10: the
@@ -618,6 +626,11 @@ pub const Conn = struct {
                 // Head won't fit (extremely small write_buf) — 500 + close.
                 _ = self.serializeHeadPlanned(sent, pl) catch return self.replaceWith500();
                 self.stream_chunked = pl.mode == .chunked;
+                if (ps.length) |n| {
+                    self.stream_left = n;
+                    const size: usize = @intCast(@min(n, response_mod.PullStreamer.sized_chunk));
+                    self.stream_buf = self.arena.allocator().alloc(u8, size) catch &.{};
+                }
                 self.pull_streamer = ps; // `.writing` pumps the head first
                 self.last_produce_ns = monotonicNow();
             } else {
@@ -795,6 +808,97 @@ pub const Conn = struct {
         self.deadline_ns = no_deadline;
     }
 
+    /// What `pull` did with the producer's answer.
+    const Pulled = union(enum) {
+        /// Bytes are ready for `pumpWrite`.
+        loaded,
+        /// Nothing to send yet: return this from `step`.
+        park: StepResult,
+        /// A close-delimited stream is complete.
+        end,
+        /// The response cannot be completed: close.
+        fail,
+    };
+
+    /// Ask the pull streamer for the next bytes and load them for `pumpWrite`.
+    fn pull(self: *Conn, ps: response_mod.PullStreamer) Pulled {
+        const dst = if (ps.length != null) self.sizedDst() else self.pullDst();
+        switch (ps.next(dst)) {
+            .chunk => |n| {
+                self.w_off = 0;
+                self.w_len = 0;
+                if (n == 0) {
+                    // R7: no hup can follow to reap it, so do not wait.
+                    if (self.peer_eof) return self.failStream();
+                    const now = monotonicNow();
+                    // Whole-stream idle cap: no data for too long → hard close (truncate).
+                    if (self.stream_idle_timeout_ms != 0 and
+                        now - self.last_produce_ns > @as(i96, self.stream_idle_timeout_ms) * 1_000_000)
+                        return self.failStream();
+                    // Producer not ready yet (sparse stream, e.g. SSE).
+                    if (self.stream_repoll_ms == 0) {
+                        self.deadline_ns = no_deadline; // escape hatch: busy re-poll
+                        return .{ .park = .want_write };
+                    }
+                    self.state = .streaming; // parked marker: re-drive on timer fire
+                    self.deadline_ns = now + @as(i96, self.stream_repoll_ms) * 1_000_000;
+                    return .{ .park = .want_stream_repoll };
+                }
+                self.last_produce_ns = monotonicNow();
+                self.deadline_ns = no_deadline; // re-arm per-chunk stall deadline
+                if (ps.length != null) {
+                    self.stream_left -= n;
+                    self.pending_body = dst[0..n];
+                    self.body_phase = true;
+                    self.w_len = n;
+                    // The last bytes: what follows is the end of a normal response.
+                    if (self.stream_left == 0) self.pull_streamer = null;
+                } else if (self.stream_chunked) {
+                    self.frameChunk(n);
+                } else {
+                    self.w_len = n;
+                }
+                return .loaded;
+            },
+            .done => {
+                // Fewer bytes than announced: only closing tells the client.
+                if (ps.length != null) return self.failStream();
+                if (self.stream_chunked) {
+                    // Once it is written, the wrote_all path (pull_streamer now
+                    // null) does served++ + keep-alive.
+                    self.loadChunkedTerminator();
+                    return .loaded;
+                }
+                self.pull_streamer = null;
+                return .end;
+            },
+            .err => return self.failStream(),
+        }
+    }
+
+    fn failStream(self: *Conn) Pulled {
+        self.pull_streamer = null;
+        return .fail;
+    }
+
+    /// A close-delimited stream is complete: close, or linger first (null).
+    fn finishStream(self: *Conn, t: Transport) ?StepResult {
+        self.served += 1;
+        if (self.shouldLinger()) {
+            self.startLinger(t);
+            return null;
+        }
+        self.state = .closing;
+        return .done_close;
+    }
+
+    /// Where a streamer of known length writes its next bytes: the arena buffer,
+    /// or `write_buf` if that could not be allocated.
+    fn sizedDst(self: *Conn) []u8 {
+        const buf = if (self.stream_buf.len != 0) self.stream_buf else self.write_buf;
+        return buf[0..@intCast(@min(buf.len, self.stream_left))];
+    }
+
     // -----------------------------------------------------------------------
     // Task 4: compact + full step() state machine
     // -----------------------------------------------------------------------
@@ -820,6 +924,7 @@ pub const Conn = struct {
     /// The machine loops internally when it can make synchronous progress
     /// (e.g. pipelined request already buffered after a write completes).
     pub fn step(self: *Conn, t: Transport, d: Dispatcher) StepResult {
+        var pulls: usize = 0;
         while (true) {
             switch (self.state) {
                 .reading_head, .reading_body => {
@@ -870,7 +975,9 @@ pub const Conn = struct {
                             self.state = .writing;
                             // fall through to writing on the next iteration
                         },
-                        .parsed => |p| {
+                        .parsed => |parsed| {
+                            var p = parsed;
+                            p.request.cleanup = &self.cleanup;
                             // Clear deadline — we successfully parsed.
                             self.deadline_ns = no_deadline;
                             self.sent_continue = false;
@@ -911,7 +1018,7 @@ pub const Conn = struct {
                             // handler returned. Nothing has been sent, compacted or
                             // reset yet, so the request's slices are still valid.
                             const sent = self.prepareResponse(&p.request, resp, persistent);
-                            d.finish(sent.status, if (response_mod.writesBody(sent.status, p.request.method)) sent.body.len else 0);
+                            d.finish(sent.status, if (response_mod.writesBody(sent.status, p.request.method)) std.math.lossyCast(usize, sent.bodyLen()) else 0);
                             if (self.ws_upgrade == null) {
                                 if (self.on_response) |hook| hook(&p.request, &sent);
                             }
@@ -923,78 +1030,19 @@ pub const Conn = struct {
                 },
 
                 .writing => {
-                    // Arm write-stall deadline on first entry.  A peer that
-                    // advertises a zero/tiny receive window and never reads
-                    // would hold the fd+slot indefinitely without this guard.
-                    // We set it once (set-once: reuse read_timeout_ms — a
-                    // stalled write is a stalled peer); 0 → no deadline.
-                    if (self.deadline_ns == no_deadline and self.read_timeout_ms != 0) {
-                        self.deadline_ns = monotonicNow() +
-                            @as(i96, self.read_timeout_ms) * 1_000_000;
-                    }
                     // Guard: if w_len == 0 and we have a pull streamer, call next()
                     // immediately (empty chunk — producer signalled 0 bytes this call).
                     if (self.w_len == 0) {
                         if (self.pull_streamer) |ps| {
-                            switch (ps.next(self.pullDst())) {
-                                .chunk => |n| {
-                                    if (n == 0) {
-                                        // R7: no hup can follow to reap it, so do not wait.
-                                        if (self.peer_eof) {
-                                            self.pull_streamer = null;
-                                            self.state = .closing;
-                                            return .done_close;
-                                        }
-                                        // Whole-stream idle cap: no data for too long → hard close (truncate).
-                                        if (self.stream_idle_timeout_ms != 0) {
-                                            const now = monotonicNow();
-                                            if (now - self.last_produce_ns >
-                                                @as(i96, self.stream_idle_timeout_ms) * 1_000_000)
-                                            {
-                                                self.pull_streamer = null;
-                                                self.state = .closing;
-                                                return .done_close;
-                                            }
-                                        }
-                                        // Producer not ready yet (sparse stream, e.g. SSE).
-                                        if (self.stream_repoll_ms == 0) {
-                                            self.deadline_ns = no_deadline; // escape hatch: preserve old behavior
-                                            return .want_write;
-                                        }
-                                        self.w_off = 0;
-                                        self.w_len = 0;
-                                        self.state = .streaming; // parked marker: re-drive on timer fire
-                                        self.deadline_ns = monotonicNow() + @as(i96, self.stream_repoll_ms) * 1_000_000;
-                                        return .want_stream_repoll;
-                                    }
-                                    self.last_produce_ns = monotonicNow();
-                                    if (self.stream_chunked) {
-                                        self.frameChunk(n);
-                                    } else {
-                                        self.w_off = 0;
-                                        self.w_len = n;
-                                    }
-                                    self.deadline_ns = no_deadline; // re-arm per-chunk stall deadline
+                            pulls += 1;
+                            switch (self.pull(ps)) {
+                                .loaded => {},
+                                .park => |r| return r,
+                                .end => {
+                                    if (self.finishStream(t)) |r| return r;
+                                    continue;
                                 },
-                                .done => {
-                                    if (self.stream_chunked) {
-                                        // Load terminator; fall through to pumpWrite. Once it
-                                        // writes, the wrote_all path (pull_streamer now null)
-                                        // does served++ + keep-alive.
-                                        self.loadChunkedTerminator();
-                                    } else {
-                                        self.pull_streamer = null;
-                                        self.served += 1;
-                                        if (self.shouldLinger()) {
-                                            self.startLinger(t);
-                                            continue;
-                                        }
-                                        self.state = .closing;
-                                        return .done_close;
-                                    }
-                                },
-                                .err => {
-                                    self.pull_streamer = null;
+                                .fail => {
                                     self.state = .closing;
                                     return .done_close;
                                 },
@@ -1007,6 +1055,16 @@ pub const Conn = struct {
                             return .done_close;
                         }
                     }
+                    // Arm write-stall deadline on first entry.  A peer that
+                    // advertises a zero/tiny receive window and never reads
+                    // would hold the fd+slot indefinitely without this guard.
+                    // We set it once (set-once: reuse read_timeout_ms — a
+                    // stalled write is a stalled peer); 0 → no deadline.
+                    // After the pull above, which clears it for each new piece.
+                    if (self.deadline_ns == no_deadline and self.read_timeout_ms != 0) {
+                        self.deadline_ns = monotonicNow() +
+                            @as(i96, self.read_timeout_ms) * 1_000_000;
+                    }
                     switch (self.pumpWrite(t)) {
                         .want_write => return .want_write,
                         .closed => {
@@ -1017,68 +1075,23 @@ pub const Conn = struct {
                             // Pull-streaming: head (or last chunk) fully written.
                             // Load the next chunk into write_buf and keep pumping.
                             if (self.pull_streamer) |ps| {
-                                switch (ps.next(self.pullDst())) {
-                                    .chunk => |n| {
-                                        if (n == 0) {
-                                            // R7: no hup can follow to reap it, so do not wait.
-                                            if (self.peer_eof) {
-                                                self.pull_streamer = null;
-                                                self.state = .closing;
-                                                return .done_close;
-                                            }
-                                            if (self.stream_idle_timeout_ms != 0) {
-                                                const now = monotonicNow();
-                                                if (now - self.last_produce_ns >
-                                                    @as(i96, self.stream_idle_timeout_ms) * 1_000_000)
-                                                {
-                                                    self.pull_streamer = null;
-                                                    self.state = .closing;
-                                                    return .done_close;
-                                                }
-                                            }
-                                            // Producer not ready yet (sparse stream, e.g. SSE).
-                                            if (self.stream_repoll_ms == 0) {
-                                                // Escape hatch: old busy-spin behavior.
-                                                self.w_off = 0;
-                                                self.w_len = 0;
-                                                return .want_write;
-                                            }
-                                            self.w_off = 0;
-                                            self.w_len = 0;
-                                            self.state = .streaming; // parked marker: re-drive on timer fire
-                                            self.deadline_ns = monotonicNow() + @as(i96, self.stream_repoll_ms) * 1_000_000;
-                                            return .want_stream_repoll;
-                                        }
-                                        self.last_produce_ns = monotonicNow();
-                                        if (self.stream_chunked) {
-                                            self.frameChunk(n);
-                                        } else {
-                                            self.w_off = 0;
-                                            self.w_len = n;
-                                        }
-                                        self.deadline_ns = no_deadline; // re-arm per-chunk stall deadline
-                                        // Stay in .writing; loop calls pumpWrite for this chunk.
+                                // Let other connections in: to a fast reader a large
+                                // file would otherwise be sent in one go. The poller
+                                // is level-triggered and reports the fd again at once.
+                                if (ps.length != null and pulls == max_pulls_per_step) {
+                                    self.w_off = 0;
+                                    self.w_len = 0;
+                                    return .want_write;
+                                }
+                                pulls += 1;
+                                switch (self.pull(ps)) {
+                                    .loaded => continue,
+                                    .park => |r| return r,
+                                    .end => {
+                                        if (self.finishStream(t)) |r| return r;
                                         continue;
                                     },
-                                    .done => {
-                                        if (self.stream_chunked) {
-                                            // Pump terminator; wrote_all (streamer null) → served++ + keep-alive.
-                                            self.loadChunkedTerminator();
-                                            continue;
-                                        }
-                                        // Stream finished — close (close-delimited end).
-                                        self.pull_streamer = null;
-                                        self.served += 1;
-                                        if (self.shouldLinger()) {
-                                            self.startLinger(t);
-                                            continue;
-                                        }
-                                        self.state = .closing;
-                                        return .done_close;
-                                    },
-                                    .err => {
-                                        // Stream error — close without incrementing served.
-                                        self.pull_streamer = null;
+                                    .fail => {
                                         self.state = .closing;
                                         return .done_close;
                                     },
@@ -1115,6 +1128,8 @@ pub const Conn = struct {
                             self.body_phase = false;
                             // Drop the write deadline: the next request gets its own.
                             self.deadline_ns = no_deadline;
+                            self.stream_buf = &.{};
+                            self.cleanup.run();
                             _ = self.arena.reset(.retain_capacity);
                             self.compact();
                             self.state = .reading_head;
@@ -4032,4 +4047,88 @@ test "conn: R10 a terminal parse error is not dispatched, so it is not reported"
     _ = p.run(&ft, &wbuf);
     try testing.expect(std.mem.startsWith(u8, ft.written.items, "HTTP/1.1 400 "));
     try testing.expectEqual(@as(usize, 0), p.dispatched + p.finished + ReportProbe.hook_calls);
+}
+
+test "conn: a large body of known length is sent in turns, then the connection goes on" {
+    const Body = struct {
+        sent: usize = 0,
+        largest: usize = 0,
+        node: Cleanup.Node = .{ .func = over },
+        cleaned: bool = false,
+        fn next(ctx: *anyopaque, buf: []u8) response_mod.PullResult {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            for (buf, s.sent..) |*b, i| b.* = @truncate(i / 1000);
+            s.sent += buf.len;
+            s.largest = @max(s.largest, buf.len);
+            return .{ .chunk = buf.len };
+        }
+        const len = 2 * 1024 * 1024 + 5;
+        fn over(node: *Cleanup.Node) void {
+            const s: *@This() = @alignCast(@fieldParentPtr("node", node));
+            s.cleaned = s.sent == len;
+        }
+        fn dispatch(ctx: *anyopaque, req: *const request.Request, _: *std.heap.ArenaAllocator) Response {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            // Cleaned up before the next request, not just when the connection ends.
+            if (std.mem.eql(u8, req.path, "/next")) return Response.text(if (s.cleaned) "next" else "not cleaned up");
+            req.cleanup.?.add(&s.node);
+            return .{ .pull_streamer = .{ .context = ctx, .nextFn = next, .length = len } };
+        }
+    };
+    var ft = FakeTransport.init(testing.allocator, &.{"GET / HTTP/1.1\r\nHost: x\r\n\r\nGET /next HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"});
+    defer ft.deinit();
+    ft.write_block_after_bytes = 100_000; // and one full socket on the way
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [512]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var body = Body{};
+    const d = Dispatcher{ .ctx = &body, .dispatchFn = Body.dispatch };
+    var c = Conn.init(&rbuf, &wbuf, &arena);
+
+    var turns: usize = 0;
+    while (true) {
+        const before = ft.written.items.len;
+        const r = c.step(ft.transport(), d);
+        if (r == .done_close) break;
+        // A turn's pieces, after the rest of one that a full socket interrupted.
+        try testing.expect(ft.written.items.len - before <= (max_pulls_per_step + 1) * response_mod.PullStreamer.sized_chunk);
+        try testing.expectEqual(StepResult.want_write, r);
+        turns += 1;
+    }
+    try testing.expectEqual(@as(usize, 3), turns); // the full socket, then two turns of 1 MiB
+    try testing.expectEqual(@as(usize, response_mod.PullStreamer.sized_chunk), body.largest);
+    try testing.expectEqual(@as(usize, Body.len), body.sent);
+    const out = ft.written.items;
+    const head_end = std.mem.indexOf(u8, out, "\r\n\r\n").? + 4;
+    try testing.expect(std.mem.indexOf(u8, out[0..head_end], "content-length: 2097157\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out[0..head_end], "connection: keep-alive\r\n") != null);
+    for (out[head_end..][0..Body.len], 0..) |b, i| try testing.expectEqual(@as(u8, @truncate(i / 1000)), b);
+    try testing.expect(std.mem.startsWith(u8, out[head_end + Body.len ..], "HTTP/1.1 200 OK\r\n"));
+    try testing.expect(std.mem.endsWith(u8, out, "\r\n\r\nnext"));
+}
+
+test "conn: a client that stops reading where a new turn starts still has a write deadline" {
+    const Body = struct {
+        fn next(_: *anyopaque, buf: []u8) response_mod.PullResult {
+            @memset(buf, 'x');
+            return .{ .chunk = buf.len };
+        }
+        fn dispatch(ctx: *anyopaque, _: *const request.Request, _: *std.heap.ArenaAllocator) Response {
+            return .{ .pull_streamer = .{ .context = ctx, .nextFn = next, .length = 8 * 1024 * 1024 } };
+        }
+    };
+    var ft = FakeTransport.init(testing.allocator, &.{"GET / HTTP/1.1\r\nHost: x\r\n\r\n"});
+    defer ft.deinit();
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [512]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var unused: u8 = 0;
+    const d = Dispatcher{ .ctx = &unused, .dispatchFn = Body.dispatch };
+    var c = Conn.init(&rbuf, &wbuf, &arena);
+    try testing.expectEqual(StepResult.want_write, c.step(ft.transport(), d));
+    ft.write_block_after_bytes = ft.write_bytes_total;
+    try testing.expectEqual(StepResult.want_write, c.step(ft.transport(), d));
+    try testing.expect(c.deadline_ns != no_deadline);
 }

@@ -28,6 +28,7 @@ const conn_mod = @import("reactor/conn.zig");
 
 const request = @import("http/request.zig");
 const Header = request.Header;
+const Cleanup = @import("http/cleanup.zig").Cleanup;
 const response = @import("http/response.zig");
 const Response = response.Response;
 const chunked_mod = @import("http/chunked.zig");
@@ -514,9 +515,9 @@ pub fn App(comptime AppState: type) type {
         /// exit (triggered by `requestShutdown`).
         ///
         /// The `io` parameter is passed to each handler's context (it is stored
-        /// in `Ctx.io`). Handlers that call blocking-IO extractors (e.g. `Files`)
-        /// will stall their worker's entire event loop — use only non-blocking
-        /// extractors (Path, Query, Json, State, …).
+        /// in `Ctx.io`). A handler that blocks stalls its worker's entire event
+        /// loop. `Files` blocks for each disk read, also while the file is sent
+        /// (at most 64 KiB per read, up to 1 MiB for a text file read whole).
         pub fn serveEvented(self: *Self, io: Io, addr: net.IpAddress, opts: EventedOptions) error{
             EventedUnsupported,
             SystemResources,
@@ -743,6 +744,9 @@ pub fn App(comptime AppState: type) type {
 
             var arena = std.heap.ArenaAllocator.init(self.gpa);
             defer arena.deinit();
+            // What the current request left to do; its nodes live in the arena.
+            var cleanup: Cleanup = .{};
+            defer cleanup.run();
 
             var cr = ConnReader{ .src = .{ .plain = stream.socket }, .io = io, .buf = read_buf };
             var sw = stream.writer(io, write_buf);
@@ -792,6 +796,7 @@ pub fn App(comptime AppState: type) type {
 
             var served: usize = 0;
             while (true) {
+                cleanup.run();
                 _ = arena.reset(.retain_capacity);
                 cr.compact(); // request boundary: move pipelined leftover to front (start=0)
 
@@ -826,6 +831,7 @@ pub fn App(comptime AppState: type) type {
                 const rid: []const u8 = if (self.opts.request_id) self.computeRid(&parsed.request, arena.allocator()) else "";
 
                 const t0: i96 = if (self.observers.items.len > 0) nowNs(io) else 0;
+                parsed.request.cleanup = &cleanup;
                 var resp = self.dispatch(io, &parsed.request, &arena, rid, secure);
 
                 const t_disp: i96 = if (comptime build_options.trace_latency) nowNs(io) else 0;
@@ -915,7 +921,7 @@ pub fn App(comptime AppState: type) type {
                 const p = response.plan(resp, parsed.request.method, parsed.request.version_minor, persistent);
                 persistent = p.keep_alive;
                 resp.keep_alive = p.keep_alive;
-                if (!writeResponse(w, resp, p, dateNow(io, &date_cache), io, self.opts.stream_repoll_ms, self.opts.stream_idle_timeout_ms)) break;
+                if (!writeResponse(w, resp, p, dateNow(io, &date_cache), io, arena.allocator(), self.opts.stream_repoll_ms, self.opts.stream_idle_timeout_ms)) break;
 
                 if (comptime build_options.trace_latency) {
                     const t_write = nowNs(io);
@@ -934,7 +940,7 @@ pub fn App(comptime AppState: type) type {
                         .status = resp.status.code(),
                         .duration_ns = dur,
                         // R10: 0 when no body bytes were written (1xx/204/304, HEAD).
-                        .bytes = if (response.writesBody(resp.status, parsed.request.method)) resp.body.len else 0,
+                        .bytes = if (response.writesBody(resp.status, parsed.request.method)) std.math.lossyCast(usize, resp.bodyLen()) else 0,
                         .request_id = rid,
                     };
                     for (self.observers.items) |obs| obs.func(obs.context, rec);
@@ -1040,7 +1046,7 @@ pub fn App(comptime AppState: type) type {
 /// `p.write_body`, or the producer's output (chunk-framed when `p.mode ==
 /// .chunked`) when `p.run_producer`. Returns false on a write error (caller
 /// closes).
-fn writeResponse(w: *Io.Writer, resp: Response, p: response.Plan, date: []const u8, io: Io, repoll_ms: u32, idle_ms: u32) bool {
+fn writeResponse(w: *Io.Writer, resp: Response, p: response.Plan, date: []const u8, io: Io, arena: std.mem.Allocator, repoll_ms: u32, idle_ms: u32) bool {
     resp.writeHeadPlanned(w, p, date) catch return false;
     const chunked = p.mode == .chunked;
     if (!p.run_producer) {
@@ -1050,10 +1056,18 @@ fn writeResponse(w: *Io.Writer, resp: Response, p: response.Plan, date: []const 
     }
     // Pull-streamed response: loop next(buf) writing chunks to the blocking writer.
     if (resp.pull_streamer) |ps| {
-        var chunk_buf: [4096]u8 = undefined;
+        var small_buf: [4096]u8 = undefined;
+        var chunk_buf: []u8 = &small_buf;
+        var left: u64 = std.math.maxInt(u64);
+        if (ps.length) |n| {
+            left = n;
+            const size: usize = @intCast(@min(n, response.PullStreamer.sized_chunk));
+            if (size > small_buf.len) chunk_buf = arena.alloc(u8, size) catch &small_buf;
+        }
         var last_produce: i96 = nowNs(io); // idle window starts at stream start
-        while (true) {
-            switch (ps.next(&chunk_buf)) {
+        while (left != 0) {
+            const pulled = ps.next(chunk_buf[0..@intCast(@min(chunk_buf.len, left))]);
+            switch (pulled) {
                 .chunk => |n| {
                     if (n == 0) {
                         // Whole-stream idle cap: no data for too long → hard close (truncate).
@@ -1071,9 +1085,18 @@ fn writeResponse(w: *Io.Writer, resp: Response, p: response.Plan, date: []const 
                     } else {
                         w.writeAll(chunk_buf[0..n]) catch return false;
                     }
+                    if (ps.length != null) left -= n;
                 },
-                .done => break,
-                .err => return false,
+                .done, .err => {
+                    if (ps.length != null) {
+                        // Fewer bytes than announced: the client gets what there
+                        // is, and only closing tells it that the rest is missing.
+                        w.flush() catch {};
+                        return false;
+                    }
+                    if (pulled == .err) return false;
+                    break;
+                },
             }
         }
         if (chunked) chunked_mod.writeTerminator(w) catch return false;
@@ -1392,7 +1415,8 @@ fn terminalResponse(io: Io, w: *Io.Writer, e: RequestError, date: []const u8) vo
         inline else => |pe| parser.statusFor(pe),
     };
     const resp = Response.fromStatus(status);
-    _ = writeResponse(w, resp, response.plan(resp, .GET, 1, false), date, io, 0, 0);
+    // No producer, so nothing is allocated.
+    _ = writeResponse(w, resp, response.plan(resp, .GET, 1, false), date, io, std.mem.Allocator.failing, 0, 0);
 }
 
 // ----------------------------------------------------------------------------
@@ -7282,4 +7306,315 @@ test "ws: frames sent with the handshake are answered at once (threaded)" {
 test "ws: frames sent with the handshake are answered at once (evented)" {
     if (!evented_supported) return error.SkipZigTest;
     try wsPipedTest(18466, true);
+}
+
+// ---------------------------------------------------------------------------
+// Files: conditional requests, ranges and bodies sent from disk. Ports 18480-18483.
+// ---------------------------------------------------------------------------
+
+const files_big_len = 3 * 1024 * 1024 + 77;
+const files_html = repeat("<p>zax</p>\n", 200);
+const files_note = repeat("0123456789", 7000); // text above 64 KiB, below 1 MiB
+const files_mtime: i64 = 784111777;
+const files_date = "Sun, 06 Nov 1994 08:49:37 GMT";
+const files_date_before = "Sun, 06 Nov 1994 08:49:36 GMT";
+
+fn filesByte(i: usize) u8 {
+    return @truncate(i *% 31 +% (i >> 8) *% 7);
+}
+
+/// The entity-tag `Files` gives a file of `len` bytes modified at `files_mtime`.
+fn filesTag(comptime len: usize) []const u8 {
+    return std.fmt.comptimePrint("\"{x}-{x}\"", .{ @as(u96, files_mtime * std.time.ns_per_s), len });
+}
+const files_big_tag = filesTag(files_big_len);
+const files_html_tag = filesTag(files_html.len);
+
+fn filesPut(io: Io, dir: Io.Dir, name: []const u8, data: []const u8) !void {
+    var f = try dir.createFile(io, name, .{});
+    defer f.close(io);
+    try f.writeStreamingAll(io, data);
+    try f.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = files_mtime * std.time.ns_per_s } } });
+}
+
+/// The state's `msg` is the directory.
+fn filesHandler(f: Files, s: State(*const Db), name: Path([]const u8)) !Response {
+    return f.dir(s.value.msg, name.value);
+}
+/// A page whose status the handler sets.
+fn filesErrorPage(f: Files, s: State(*const Db), a: Alloc) !Response {
+    var r = try f.whole(try std.fmt.allocPrint(a.value, "{s}/page.html", .{s.value.msg}));
+    r.status = .not_found;
+    return r;
+}
+/// Opens a large file, then fails.
+fn filesDropped(f: Files, s: State(*const Db)) !Response {
+    _ = try f.dir(s.value.msg, "big.bin");
+    return error.Conflict;
+}
+
+/// Says it has ten bytes: pauses once, then gives `give` of them.
+const ShortBody = struct {
+    give: usize,
+    calls: usize = 0,
+    fn next(ctx: *anyopaque, buf: []u8) response.PullResult {
+        const s: *ShortBody = @ptrCast(@alignCast(ctx));
+        s.calls += 1;
+        if (s.calls == 1) return .{ .chunk = 0 };
+        if (s.give == 0) return .done;
+        // Never asked for more than is left of the ten.
+        const n = @min(buf.len, 4, s.give);
+        @memset(buf[0..n], 'x');
+        s.give -= n;
+        return .{ .chunk = n };
+    }
+};
+fn filesSized(a: Alloc, q: ProtoReq) !Response {
+    const b = try a.value.create(ShortBody);
+    b.* = .{ .give = if (std.mem.eql(u8, q.req.query, "short")) 5 else 1000 };
+    return .{ .pull_streamer = .{ .context = b, .nextFn = &ShortBody.next, .length = if (std.mem.eql(u8, q.req.query, "zero")) 0 else 10 } };
+}
+
+const FilesBody = union(enum) {
+    text: []const u8,
+    /// Bytes [start, end) of big.bin.
+    big: [2]usize,
+    /// gzip of this text.
+    gzip: []const u8,
+};
+
+const FilesRow = struct {
+    name: []const u8,
+    method: []const u8 = "GET",
+    path: []const u8,
+    headers: []const u8 = "",
+    status: []const u8 = "200",
+    has: []const []const u8 = &.{},
+    /// Headers the response must not have.
+    not: []const []const u8 = &.{},
+    body: FilesBody,
+};
+
+const files_whole: FilesBody = .{ .big = .{ 0, files_big_len } };
+const files_validators = [_][]const u8{ "etag", "last-modified", "accept-ranges", "content-range" };
+
+const files_rows = [_]FilesRow{
+    .{ .name = "big", .path = "/f/big.bin", .has = &.{ "content-length: 3145805", "etag: " ++ files_big_tag, "last-modified: " ++ files_date, "accept-ranges: bytes", "content-type: application/octet-stream" }, .not = &.{ "transfer-encoding", "content-range" }, .body = files_whole },
+    .{ .name = "big_head", .method = "HEAD", .path = "/f/big.bin", .has = &.{ "content-length: 3145805", "etag: " ++ files_big_tag, "accept-ranges: bytes" }, .body = .{ .text = "" } },
+    .{ .name = "big_post", .method = "POST", .path = "/f/big.bin", .headers = "Content-Length: 0\r\nRange: bytes=0-1\r\nIf-None-Match: *\r\n", .has = &.{"content-length: 3145805"}, .not = &files_validators, .body = files_whole },
+    .{ .name = "page", .path = "/f/page.html", .has = &.{ "content-length: 2200", "etag: " ++ files_html_tag, "content-type: text/html; charset=utf-8" }, .body = .{ .text = files_html } },
+    .{ .name = "empty", .path = "/f/empty", .headers = "Range: bytes=0-\r\n", .has = &.{"content-length: 0"}, .body = .{ .text = "" } },
+    .{ .name = "fifo", .path = "/f/pipe", .status = "404", .body = .{ .text = "not found" } },
+    .{ .name = "directory", .path = "/f/sub", .status = "404", .not = &files_validators, .body = .{ .text = "not found" } },
+    // Conditions.
+    .{ .name = "inm_hit", .path = "/f/big.bin", .headers = "If-None-Match: \"x\", W/" ++ files_big_tag ++ "\r\n", .status = "304", .has = &.{ "etag: " ++ files_big_tag, "last-modified: " ++ files_date }, .not = &.{ "content-length", "content-type", "accept-ranges" }, .body = .{ .text = "" } },
+    .{ .name = "inm_hit_second_line", .path = "/f/page.html", .headers = "If-None-Match: \"x\"\r\nIf-None-Match: " ++ files_html_tag ++ "\r\n", .status = "304", .body = .{ .text = "" } },
+    .{ .name = "inm_hit_head", .method = "HEAD", .path = "/f/page.html", .headers = "If-None-Match: *\r\n", .status = "304", .body = .{ .text = "" } },
+    .{ .name = "inm_miss_beats_ims", .path = "/f/page.html", .headers = "If-None-Match: \"x\"\r\nIf-Modified-Since: " ++ files_date ++ "\r\n", .body = .{ .text = files_html } },
+    .{ .name = "ims_hit", .path = "/f/page.html", .headers = "If-Modified-Since: " ++ files_date ++ "\r\n", .status = "304", .body = .{ .text = "" } },
+    .{ .name = "ims_miss", .path = "/f/page.html", .headers = "If-Modified-Since: " ++ files_date_before ++ "\r\n", .body = .{ .text = files_html } },
+    .{ .name = "ims_twice", .path = "/f/page.html", .headers = "If-Modified-Since: " ++ files_date ++ "\r\nIf-Modified-Since: " ++ files_date ++ "\r\n", .body = .{ .text = files_html } },
+    .{ .name = "im_miss", .path = "/f/page.html", .headers = "If-Match: \"x\"\r\nRange: bytes=0-0\r\n", .status = "412", .not = &files_validators, .body = .{ .text = "precondition failed" } },
+    .{ .name = "im_hit", .path = "/f/page.html", .headers = "If-Match: " ++ files_html_tag ++ "\r\n", .body = .{ .text = files_html } },
+    .{ .name = "ius_miss", .path = "/f/page.html", .headers = "If-Unmodified-Since: " ++ files_date_before ++ "\r\n", .status = "412", .body = .{ .text = "precondition failed" } },
+    .{ .name = "whole_ignores_conditions", .path = "/missing-page", .headers = "If-None-Match: *\r\nRange: bytes=0-1\r\n", .status = "404", .not = &files_validators, .body = .{ .text = files_html } },
+    // Ranges.
+    .{ .name = "range_small", .path = "/f/big.bin", .headers = "Range: bytes=1000-1099\r\n", .status = "206", .has = &.{ "content-length: 100", "content-range: bytes 1000-1099/3145805", "etag: " ++ files_big_tag, "accept-ranges: bytes" }, .body = .{ .big = .{ 1000, 1100 } } },
+    .{ .name = "range_large", .path = "/f/big.bin", .headers = "Range: bytes=500000-\r\n", .status = "206", .has = &.{ "content-length: 2645805", "content-range: bytes 500000-3145804/3145805" }, .body = .{ .big = .{ 500000, files_big_len } } },
+    .{ .name = "range_suffix", .path = "/f/big.bin", .headers = "Range: bytes=-7\r\n", .status = "206", .has = &.{"content-range: bytes 3145798-3145804/3145805"}, .body = .{ .big = .{ files_big_len - 7, files_big_len } } },
+    .{ .name = "range_text", .path = "/f/page.html", .headers = "Range: bytes=3-5\r\n", .status = "206", .has = &.{ "content-type: text/html; charset=utf-8", "content-range: bytes 3-5/2200" }, .body = .{ .text = "zax" } },
+    .{ .name = "range_outside", .path = "/f/big.bin", .headers = "Range: bytes=3145805-\r\n", .status = "416", .has = &.{ "content-range: bytes */3145805", "content-length: 0" }, .not = &.{"etag"}, .body = .{ .text = "" } },
+    .{ .name = "range_several", .path = "/f/page.html", .headers = "Range: bytes=0-1,4-5\r\n", .not = &.{"content-range"}, .body = .{ .text = files_html } },
+    .{ .name = "range_two_lines", .path = "/f/page.html", .headers = "Range: bytes=0-1\r\nRange: bytes=4-5\r\n", .not = &.{"content-range"}, .body = .{ .text = files_html } },
+    .{ .name = "range_head", .method = "HEAD", .path = "/f/page.html", .headers = "Range: bytes=0-1\r\n", .has = &.{"content-length: 2200"}, .not = &.{"content-range"}, .body = .{ .text = "" } },
+    .{ .name = "range_not_modified", .path = "/f/page.html", .headers = "Range: bytes=0-1\r\nIf-None-Match: *\r\n", .status = "304", .body = .{ .text = "" } },
+    .{ .name = "if_range_tag", .path = "/f/page.html", .headers = "Range: bytes=3-5\r\nIf-Range: " ++ files_html_tag ++ "\r\n", .status = "206", .body = .{ .text = "zax" } },
+    .{ .name = "if_range_date", .path = "/f/page.html", .headers = "Range: bytes=3-5\r\nIf-Range: " ++ files_date ++ "\r\n", .status = "206", .body = .{ .text = "zax" } },
+    .{ .name = "if_range_changed", .path = "/f/page.html", .headers = "Range: bytes=3-5\r\nIf-Range: \"x\"\r\n", .not = &.{"content-range"}, .body = .{ .text = files_html } },
+    .{ .name = "if_range_weak", .path = "/f/page.html", .headers = "Range: bytes=9999-\r\nIf-Range: W/" ++ files_html_tag ++ "\r\n", .body = .{ .text = files_html } },
+    // With compress.
+    .{ .name = "gzip", .path = "/z/page.html", .headers = "Accept-Encoding: gzip\r\n", .has = &.{ "content-encoding: gzip", "etag: W/" ++ files_html_tag, "vary: accept-encoding" }, .not = &.{"accept-ranges"}, .body = .{ .gzip = files_html } },
+    .{ .name = "gzip_text_over_64k", .path = "/z/note.txt", .headers = "Accept-Encoding: gzip\r\n", .has = &.{"content-encoding: gzip"}, .body = .{ .gzip = files_note } },
+    .{ .name = "gzip_revalidated", .path = "/z/page.html", .headers = "Accept-Encoding: gzip\r\nIf-None-Match: W/" ++ files_html_tag ++ "\r\n", .status = "304", .has = &.{ "etag: W/" ++ files_html_tag, "vary: accept-encoding" }, .body = .{ .text = "" } },
+    .{ .name = "gzip_revalidated_plain", .path = "/z/page.html", .headers = "Accept-Encoding: gzip\r\nIf-None-Match: " ++ files_html_tag ++ "\r\n", .status = "304", .has = &.{ "etag: " ++ files_html_tag, "vary: accept-encoding" }, .body = .{ .text = "" } },
+    .{ .name = "gzip_binary_revalidated", .path = "/z/big.bin", .headers = "Accept-Encoding: gzip\r\nIf-None-Match: *\r\n", .status = "304", .not = &.{"vary"}, .body = .{ .text = "" } },
+    .{ .name = "gzip_not_asked", .path = "/z/page.html", .has = &.{ "etag: " ++ files_html_tag, "vary: accept-encoding" }, .not = &.{"content-encoding"}, .body = .{ .text = files_html } },
+    .{ .name = "gzip_not_for_ranges", .path = "/z/note.txt", .headers = "Accept-Encoding: gzip\r\nRange: bytes=0-2999\r\n", .status = "206", .has = &.{ "content-length: 3000", "content-range: bytes 0-2999/70000", "vary: accept-encoding" }, .not = &.{"content-encoding"}, .body = .{ .text = files_note[0..3000] } },
+    // A body of known length from any producer.
+    .{ .name = "sized", .path = "/sized", .has = &.{"content-length: 10"}, .not = &.{"transfer-encoding"}, .body = .{ .text = "xxxxxxxxxx" } },
+    .{ .name = "sized_zero", .path = "/sized?zero", .has = &.{"content-length: 0"}, .body = .{ .text = "" } },
+    .{ .name = "dropped_by_handler", .path = "/dropped", .status = "409", .body = .{ .text = "conflict" } },
+};
+
+fn filesBodyOk(want: FilesBody, got: []const u8) bool {
+    switch (want) {
+        .text => |t| return std.mem.eql(u8, t, got),
+        .big => |r| {
+            if (got.len != r[1] - r[0]) return false;
+            for (got, r[0]..) |b, i| if (b != filesByte(i)) return false;
+            return true;
+        },
+        .gzip => |t| {
+            var in: Io.Reader = .fixed(got);
+            var window: [std.compress.flate.max_window_len]u8 = undefined;
+            var d: std.compress.flate.Decompress = .init(&in, .gzip, &window);
+            var out = Io.Writer.Allocating.init(testing.allocator);
+            defer out.deinit();
+            _ = d.reader.streamRemaining(&out.writer) catch return false;
+            return std.mem.eql(u8, t, out.written());
+        },
+    }
+}
+
+/// What is wrong with the single response `got`, or null.
+fn filesMismatch(row: FilesRow, got: []const u8) ?[]const u8 {
+    const head = semHead(got);
+    if (got.len < 13 or !std.mem.eql(u8, got[9..12], row.status)) return "status";
+    for (row.has) |line| {
+        var it = std.mem.splitSequence(u8, head, "\r\n");
+        while (it.next()) |l| {
+            if (std.mem.eql(u8, l, line)) break;
+        } else return line;
+    }
+    for (row.not) |name| if (semCount(head, name) != 0) return name;
+    if (!filesBodyOk(row.body, got[head.len..])) return "body";
+    if (!sem_last_eof) return "end (no EOF)";
+    return null;
+}
+
+fn runFiles(port: u16, backend: []const u8) usize {
+    const buf = testing.allocator.alloc(u8, files_big_len + 4096) catch return 1;
+    defer testing.allocator.free(buf);
+    var failures: usize = 0;
+    for (files_rows) |row| {
+        var raw: [512]u8 = undefined;
+        // Two requests on one connection: the second proves that the first left
+        // the connection usable.
+        const req = std.fmt.bufPrint(&raw, "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n{s} {s} HTTP/1.1\r\nHost: x\r\n{s}Connection: close\r\n\r\n", .{ row.method, row.path, row.headers }) catch return 1;
+        const got = semExchange(port, req, buf);
+        const ping = std.mem.indexOf(u8, got, "pong") orelse got.len -| 4;
+        if (filesMismatch(row, got[ping + 4 ..])) |why| {
+            failures += 1;
+            std.debug.print("files e2e [{s}] {s}: wrong {s}: got {f}\n", .{ backend, row.name, why, std.ascii.hexEscape(semHead(got[ping + 4 ..]), .lower) });
+        }
+    }
+    const fail = struct {
+        fn f(b: []const u8, what: []const u8, got: []const u8) usize {
+            std.debug.print("files e2e [{s}] {s}: got {f}\n", .{ b, what, std.ascii.hexEscape(got[0..@min(got.len, 300)], .lower) });
+            return 1;
+        }
+    }.f;
+
+    // A whole large file, then another request on the same connection.
+    var got: []const u8 = semExchange(port, "GET /f/big.bin HTTP/1.1\r\nHost: x\r\n\r\nGET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", buf);
+    const head = semHead(got);
+    if (got.len < head.len + files_big_len or !semHas(head, "connection: keep-alive\r\n") or
+        !filesBodyOk(files_whole, got[head.len..][0..files_big_len]) or
+        !std.mem.endsWith(u8, got[head.len + files_big_len ..], "\r\n\r\npong")) failures += fail(backend, "keep_alive", got);
+
+    // HTTP/1.0: a length, not close-delimited.
+    got = semExchange(port, "GET /f/big.bin HTTP/1.0\r\n\r\n", buf);
+    if (!semHas(semHead(got), "content-length: 3145805\r\n") or !filesBodyOk(files_whole, got[semHead(got).len..])) failures += fail(backend, "http_10", got);
+
+    // Fewer bytes than announced: the connection ends early, though persistent.
+    got = semExchange(port, "GET /sized?short HTTP/1.1\r\nHost: x\r\n\r\n", buf);
+    if (!sem_last_eof or !std.mem.eql(u8, got[semHead(got).len..], "xxxxx") or !semHas(semHead(got), "content-length: 10\r\n")) failures += fail(backend, "short", got);
+
+    // The client goes away in the middle of a file.
+    for (0..3) |_| {
+        const fd = sevSocket() catch return failures + 1;
+        defer sevCloseFd(fd);
+        if (!sevConnect(fd, port)) return failures + 1;
+        semNoSigpipe(fd);
+        _ = semSendNoSig(fd, "GET /f/big.bin HTTP/1.1\r\nHost: x\r\n\r\n");
+        if (semRecvAtLeast(fd, buf[0..2000], 2000).len != 2000) failures += fail(backend, "disconnect", "");
+    }
+    // The server stops in the middle of a file. (The threaded one would wait for
+    // the client.)
+    if (std.mem.eql(u8, backend, "evented")) {
+        files_parked = sevSocket() catch return failures + 1;
+        if (!sevConnect(files_parked.?, port)) return failures + 1;
+        _ = semSendNoSig(files_parked.?, "GET /f/big.bin HTTP/1.1\r\nHost: x\r\n\r\n");
+        if (semRecvAtLeast(files_parked.?, buf[0..2000], 2000).len != 2000) failures += fail(backend, "shutdown", "");
+    }
+    return failures;
+}
+
+fn filesMkfifo(path: [:0]const u8) !void {
+    const ok = if (builtin.os.tag == .linux)
+        std.os.linux.errno(std.os.linux.mknodat(std.os.linux.AT.FDCWD, path, std.os.linux.S.IFIFO | 0o600, 0)) == .SUCCESS
+    else
+        struct {
+            extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+        }.mkfifo(path, 0o600) == 0;
+    if (!ok) return error.MkfifoFailed;
+}
+
+/// A client that is still downloading when the server is stopped.
+var files_parked: ?i32 = null;
+
+/// How many descriptors below 1024 are open.
+fn filesOpenFds() usize {
+    var n: usize = 0;
+    for (0..1024) |fd| {
+        const open = if (builtin.os.tag == .linux)
+            std.os.linux.errno(std.os.linux.fcntl(@intCast(fd), std.os.linux.F.GETFD, 0)) == .SUCCESS
+        else
+            std.c.fcntl(@intCast(fd), std.c.F.GETFD) != -1;
+        n += @intFromBool(open);
+    }
+    return n;
+}
+
+fn filesTest(port: u16, comptime evented: bool) !void {
+    const io = testing.io;
+    const open_before = filesOpenFds();
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const big = try testing.allocator.alloc(u8, files_big_len);
+        defer testing.allocator.free(big);
+        for (big, 0..) |*b, i| b.* = filesByte(i);
+        try filesPut(io, tmp.dir, "big.bin", big);
+        try filesPut(io, tmp.dir, "page.html", files_html);
+        try filesPut(io, tmp.dir, "note.txt", files_note);
+        try filesPut(io, tmp.dir, "empty", "");
+        try tmp.dir.createDir(io, "sub", .default_dir);
+        var root: [64]u8 = undefined;
+        var fifo: [80]u8 = undefined;
+        try filesMkfifo(try std.fmt.bufPrintSentinel(&fifo, ".zig-cache/tmp/{s}/pipe", .{tmp.sub_path}, 0));
+
+        var db = Db{ .msg = try std.fmt.bufPrint(&root, ".zig-cache/tmp/{s}", .{tmp.sub_path}) };
+        var app = try TestApp.init(testing.allocator, &db, .{});
+        defer app.deinit();
+        var obs = SemObs{};
+        try app.observe(.{ .context = &obs, .func = SemObs.func });
+        try app.get("/ping", filesPong);
+        try app.get("/f/:name", filesHandler);
+        try app.post("/f/:name", filesHandler);
+        try app.getWith("/z/:name", .{compress_mod.compress(TestApp.Context, .{})}, filesHandler);
+        try app.get("/missing-page", filesErrorPage);
+        try app.get("/dropped", filesDropped);
+        try app.get("/sized", filesSized);
+        const failures = try runServed(&app, port, evented, runFiles);
+        if (files_parked) |fd| sevCloseFd(fd);
+        files_parked = null;
+        try testing.expectEqual(@as(usize, 0), failures);
+        try testing.expectEqual(@as(usize, files_big_len), obs.find(.GET, "/f/big.bin").?.bytes);
+        try testing.expectEqual(@as(usize, 0), obs.find(.HEAD, "/f/big.bin").?.bytes);
+    }
+    try testing.expectEqual(open_before, filesOpenFds());
+}
+
+fn filesPong() Response {
+    return Response.text("pong");
+}
+
+test "files: conditions, ranges and large bodies (threaded)" {
+    try filesTest(18480, false);
+}
+
+test "files: conditions, ranges and large bodies (evented)" {
+    if (!evented_supported) return error.SkipZigTest;
+    try filesTest(18481, true);
 }

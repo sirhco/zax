@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const syntax = @import("syntax.zig");
+const Cleanup = @import("cleanup.zig").Cleanup;
 
 pub const Method = enum {
     GET,
@@ -198,6 +199,9 @@ pub const Request = struct {
     /// Request body. May be empty. Slice into the buffer; only valid once the
     /// full body has been read into it.
     body: []const u8,
+    /// Work the server does when this request is over (e.g. close a file that was
+    /// being sent). Null when the request does not come from a server.
+    cleanup: ?*Cleanup = null,
 
     /// Case-insensitive header lookup. Returns the first matching value.
     pub fn header(self: *const Request, name: []const u8) ?[]const u8 {
