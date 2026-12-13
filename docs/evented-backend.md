@@ -109,6 +109,15 @@ incomplete stream. This composes with `stream_repoll_ms` — the re-poll cadence
 granularity. Both backends support these knobs (on threaded via base `Options`, on evented
 via `EventedOptions`).
 
+### Bodies of known length and files
+
+A pull streamer with `length` set is sent with a `content-length` in pieces of up to
+64 KiB. `Files` uses this for files over 64 KiB (text: over 1 MiB). A worker sends at
+most 1 MiB of such a body before it turns to its other connections. Disk reads do
+block the worker: they take microseconds from the page cache, but can take much longer
+from a slow or network disk. Serve large files that are rarely in memory with the
+threaded backend or a proxy.
+
 ### Server-Sent Events on the evented backend
 
 The push `sse()` helper only streams on the threaded backend (it writes to a blocking writer;

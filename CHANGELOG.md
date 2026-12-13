@@ -6,6 +6,33 @@ All notable changes to zax are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-13
+
+### Added
+
+- **Conditional requests for files.** GET and HEAD responses of `Files.file` and `Files.dir` have a strong `etag` (modification time and size) and `last-modified`; `If-None-Match` and `If-Modified-Since` are answered with 304, and a failed `If-Match` or `If-Unmodified-Since` is `error.PreconditionFailed` (412). See [docs/http-semantics.md](docs/http-semantics.md#files-conditional-requests-and-ranges).
+- **Byte ranges for files**, so downloads can resume and media players can seek: a GET with one `Range` gets 206 or 416, and `If-Range` is honored. Several ranges in one request get the whole file.
+- `Files.whole(path)`: the whole file whatever the request asks for, for responses whose status you set.
+- `PullStreamer.length`: a pull-streamed body of known length gets a `content-length` and keeps the connection open. `Response.bodyLen()`.
+- `App.bindTls(io, addr, tls)`: the HTTPS counterpart of `bind`; serve with `acceptLoop`.
+- **TLS can be left out:** with `.tls = false` in `b.dependency("zax", ...)` (or `-Dtls=false`) the tls.zig package is neither fetched nor compiled, and `serveTls` and `bindTls` are compile errors. The default is unchanged.
+- `zax.conditional` (HTTP dates, entity-tag lists, preconditions, `Range`), and `Request.cleanup` with `zax.Cleanup` for work to do when a request is over.
+
+### Changed
+
+- **Large files are sent from disk** in pieces of at most 64 KiB instead of being read into memory, so there is no size limit: files over 16 MiB used to fail with `error.PayloadTooLarge`. This applies to files over 64 KiB, and to text files over 1 MiB, which `compress` therefore no longer gzips. For these files `Response.body` is empty and `pull_streamer` is set, and the `etag` middleware leaves them alone: **middleware that reads `response.body` must expect that.**
+- **`Files.file` and `Files.dir` can now return 206, 304 and 416, and `error.PreconditionFailed`.** A handler that changes the status or the body of such a response, for example for a 404 page or a template, must use `Files.whole`; so must one that adds an `etag`, `last-modified` or `accept-ranges` of its own, which would otherwise be sent twice. A `Files` value you build yourself with only `io` and `arena` behaves as before.
+- **`conn.close()` sends a WebSocket Close frame** with code 1000 before it ends the connection, on both backends, unless the handler already sent a Close frame. After a Close frame, `conn.send` fails with `error.WriteFailed`, and a client's own Close frame is no longer answered a second time.
+- `compress` never gzips a 206. When it gzips a response with a strong `etag`, it sends the tag as a weak one and drops `accept-ranges`. It now also adds `vary: accept-encoding` to 206 responses and to 304 responses with an `etag`.
+- `AccessRecord.bytes` is the `content-length` for streamed bodies of known length.
+- **The tls.zig package is now a lazy dependency:** to prepare an offline build run `zig build --fetch=all`; plain `--fetch` no longer downloads it.
+
+### Fixed
+
+- **Requesting a named pipe through `Files` hung** until something wrote to the pipe, and on the evented backend took the worker with it. Anything but a regular file is now `error.NotFound`.
+- Messages sent from `on_close` were silently dropped on the evented backend; they now go out if the client is still there.
+- On the evented backend, a client that stopped reading right after a pull stream had paused was not subject to `read_timeout_ms` and could hold its connection open.
+
 ## [0.25.1] - 2026-12-13
 
 ### Fixed

@@ -89,7 +89,7 @@ extractor must come last** (enforced at compile time).
 | `Bytes` | the raw request body (`[]const u8`, must be last) |
 | `Multipart` | parse `multipart/form-data` request bodies (file uploads) → a zero-copy parts list; `mp.field(name)` (text), `mp.file(name)` (file), `mp.part(name)` (either); must be last |
 | `Headers` | access all request headers — `.get(name)` (first match, case-insensitive), `.has(name)`, `.getAll(arena, name)` (all matches), `.getCombined(arena, name)` (all matches joined with `", "`), `.all()`, `.count()` |
-| `Files` | serve files: `files.file(path)` / `files.dir(root, requested)` (traversal-safe) |
+| `Files` | serve files: `files.file(path)` / `files.dir(root, requested)` (traversal-safe), with `ETag`, conditions and ranges |
 | `RequestId` | the request's correlation id (validated incoming `X-Request-Id` or generated) — opt-in via `Options.request_id`; see [Request IDs](#request-ids) |
 | `WebSocket` | upgrade a connection to WebSocket via `.onUpgrade(handler)`; see [WebSocket](#websocket) |
 
@@ -437,6 +437,8 @@ try app.use(zax.etag(App.Context, .{}));
 - **Handler-set ETag respected:** if the handler already set an `etag` response
   header, that value is used for both the `ETag` response header and the
   `If-None-Match` comparison — the body is not re-hashed.
+- **Files need no middleware:** the `Files` extractor sets its own `ETag` and
+  answers conditional requests itself (see [Static files](#static-files)).
 - **Registration order:** register `etag` **before** `compress` so the hash
   covers the compressed bytes.  (`compress` sets `Vary: Accept-Encoding`,
   ensuring each encoding gets its own cache entry.)
@@ -461,7 +463,7 @@ Each observer receives a `zax.AccessRecord`:
 | `path` | `[]const u8` | request path (slice into the read buffer) |
 | `status` | `u16` | response status code |
 | `duration_ns` | `u64` | dispatch + write time in nanoseconds |
-| `bytes` | `usize` | buffered response body length (0 for streamed responses and when no body is written: HEAD, 1xx/204/304) |
+| `bytes` | `usize` | response body length as announced (0 for streams of unknown length and when no body is written: HEAD, 1xx/204/304) |
 
 On the evented backend observers run once the response is prepared, before it is
 sent: `status` is what the client is sent (e.g. the 500 that replaces a push
@@ -486,9 +488,10 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
-> **Streamed-bytes caveat:** `bytes` is the buffered response body length; it is
-> `0` for streamed responses (`Response.stream` / `Response.sse`) because the
-> streamed body bytes are not counted.
+> **Streamed-bytes caveat:** `bytes` is the length the response announces, not a
+> count of what was sent: it is `0` for streams of unknown length
+> (`Response.stream` / `Response.sse` / `streamPull`), and the full length for a
+> file, which on the evented backend is recorded before it is sent.
 
 ### Request IDs
 
@@ -651,6 +654,10 @@ try app.serveTls(io, .{ .ip4 = .unspecified(8443) }, .{
 // or embedded: .{ .cert = .{ .pem = @embedFile("cert.pem") }, .key = .{ .pem = key_bytes } }
 ```
 
+`bindTls` is the HTTPS counterpart of `bind`, for binding first and calling
+`acceptLoop` yourself. An app that doesn't need TLS can leave it out of the build
+with `.tls = false` ([details](docs/deploy-https.md#leaving-tls-out)).
+
 `serveTls` fails before binding if the files can't be read/parsed or the key
 doesn't match the certificate. Handlers see `ctx.secure == true` and
 `zax.Forwarded` reports `https`. Limits: threaded backend only (not
@@ -803,10 +810,53 @@ Set `stream_idle_timeout_ms` (default `0` = off) to hard-close a stream that
 produces no data for that long (truncated — no chunked terminator). These knobs
 live on `Options` (threaded) and `EventedOptions` (evented).
 
-Serve static files with the `Files` extractor — `files.file("static/index.html")`
-for an explicit path, or `files.dir("static", requested)` to safely serve a
-request-derived path under a root (rejects `..`/absolute → 404). Files are
-buffered (Content-Length set), content-type inferred by extension.
+When the size is known up front, set `length` on the pull streamer: the response
+gets a `content-length` instead of chunked framing, HEAD reports it, and the
+connection can stay open on HTTP/1.0 too. A producer that ends early closes the
+connection, which tells the client that the body is incomplete:
+
+```zig
+var r = zax.Response.streamPull(Feed, f, next, "application/octet-stream");
+r.pull_streamer.?.length = total_bytes;
+return r;
+```
+
+### Static files
+
+Serve files with the `Files` extractor: `files.file("static/index.html")` for an
+explicit path, or `files.dir("static", requested)` to safely serve a
+request-derived path under a root (rejects `..`/absolute → 404; symlinks are
+followed). The content type is inferred from the extension.
+
+- **Any size:** files over 64 KiB (text: over 1 MiB) are sent from disk, at most
+  64 KiB in memory at a time. Smaller ones are read whole, so `compress` can gzip
+  them; larger ones are sent as they are. For a file sent from disk
+  `response.body` is empty and `response.pull_streamer` is set, which matters to
+  middleware that reads bodies.
+- **Conditional requests:** GET and HEAD responses have an `etag` (from the
+  modification time and size) and `last-modified`. `If-None-Match` and
+  `If-Modified-Since` are answered with 304. If `If-Match` or
+  `If-Unmodified-Since` fails, `file` returns `error.PreconditionFailed` (412).
+- **Ranges:** a GET with a single `Range` gets 206, or 416 when it lies outside
+  the file. Several ranges or a malformed value get the whole file. `If-Range` is
+  supported, so an interrupted download resumes only if the file is unchanged.
+- **Responses you change:** use `files.whole(path)` when you set the status, replace
+  the body (a template) or add an `etag` of your own. It always returns the whole
+  file, without those headers. With `file`, a conditional request could turn your
+  404 page into an empty response:
+
+```zig
+fn notFound(files: zax.Files) !zax.Response {
+    var r = try files.whole("static/404.html");
+    r.status = .not_found;
+    return r;
+}
+```
+
+Replace files by renaming a new one into place. Overwriting a file that is being
+downloaded mixes old and new bytes; if it gets shorter, the download is cut off. A
+new version must differ in modification time or size, or clients keep the old one:
+mind tools that preserve or fix timestamps (`cp -p`, `rsync -t`, some build systems).
 
 ## Limits & timeouts
 
@@ -940,9 +990,11 @@ control frames itself: it replies to pings with pongs and performs the close
 handshake; those never reach `on_message`. Reassembled messages are bounded by
 `ws_max_message_size` (default 1 MiB); a larger message is rejected with a `1009`
 close. `conn.send(opcode, payload)` writes a message back; `conn.state(T)` reaches
-app state; `conn.close()` ends the connection: frames received but not yet handled
-are dropped, and no Close frame is sent (send one first with
-`conn.send(.close, "")`). WebSocket is feature-complete for the
+app state; `conn.close()` sends a Close frame (code 1000) and ends the connection
+without waiting for the client's reply; frames received but not yet handled are
+dropped. To close with another code, first
+`conn.send(.close, "\x0f\xa0")` (the code as two big-endian bytes, here 4000, then an
+optional reason); nothing can be sent after a Close frame. WebSocket is feature-complete for the
 core protocol; cross-connection broadcast is a future addition.
 
 ## Status & limitations

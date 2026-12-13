@@ -18,11 +18,11 @@ framing; the first matching rule wins:
 | Rule | Applies to | On the wire |
 |---|---|---|
 | 1 | Status 1xx, 204 or 304 (any method) | No `content-length`, no `transfer-encoding`, no `content-type`, no body; every other header (`etag`, `vary`, `cache-control`, `location`, ...) is kept. The producer of a stream never runs. |
-| 2 | `HEAD`, buffered response | `content-length: <body length>` and `content-type`, no body. |
-| 2 | `HEAD`, streamed response | `content-type`, no `content-length`, no `transfer-encoding`, no body; the producer never runs. |
-| 3 | Streamed (`stream`, `sse`, `streamPull`, `ssePull`), persistent HTTP/1.1 request (not push streams on the evented backend, which use rule 4) | `transfer-encoding: chunked`, `connection: keep-alive`. |
-| 4 | Streamed, otherwise (HTTP/1.0, even with `Connection: keep-alive`; or a non-persistent request) | Close-delimited: `connection: close`, no `transfer-encoding`, the body ends when the server closes. |
-| 5 | Buffered | `content-length: <body length>` and the body. |
+| 2 | `HEAD`, buffered response or stream of known length | `content-length: <body length>` and `content-type`, no body. |
+| 2 | `HEAD`, other streamed response | `content-type`, no `content-length`, no `transfer-encoding`, no body; the producer never runs. |
+| 3 | Streamed, length unknown (`stream`, `sse`, `streamPull`, `ssePull`), persistent HTTP/1.1 request (not push streams on the evented backend, which use rule 4) | `transfer-encoding: chunked`, `connection: keep-alive`. |
+| 4 | Streamed, length unknown, otherwise (HTTP/1.0, even with `Connection: keep-alive`; or a non-persistent request) | Close-delimited: `connection: close`, no `transfer-encoding`, the body ends when the server closes. |
+| 5 | Buffered, or a stream of known length (`pull_streamer.length`, used by `Files`) | `content-length: <body length>` and the body. If the producer ends early, the connection closes. |
 
 The server owns the framing headers: a `content-length` or `transfer-encoding`
 (any case) that a handler puts in `headers` is never sent, also not on a HEAD of a
@@ -87,6 +87,48 @@ are not delivered after such a close.
 On the evented backend messages go out as `on_open` sends them. What a blocked socket
 does not take waits in the write buffer (`write_buffer_size`); a message that does not
 fit in the rest of that buffer closes the connection.
+
+`conn.close()` sends a Close frame with code 1000, unless the handler already sent a
+Close frame, and then closes without waiting for the client's answer. This also works
+in `on_close`, if the client is still there. The frame is sent on a best-effort basis: the evented backend drops what the socket does not take
+at once, and unread input can make the close a reset. Nothing is sent after a Close
+frame: `conn.send` fails with `error.WriteFailed`.
+
+## Files: conditional requests and ranges
+
+`Files.file` and `Files.dir` follow RFC 9110 §13 and §14 for GET and HEAD. Other
+methods get the whole file without the headers below.
+
+The `etag` is strong: the modification time in nanoseconds and the size, in hex.
+`last-modified` is the modification time, or the current time if that is in the
+future. The conditions are evaluated in this order:
+
+| Step | Header | Result |
+|---|---|---|
+| 1 | `If-Match`: no strong match | `error.PreconditionFailed` (412) |
+| 2 | Without `If-Match`, `If-Unmodified-Since`: modified later | `error.PreconditionFailed` (412) |
+| 3 | `If-None-Match`: weak match | 304 with `etag` and `last-modified` |
+| 4 | Without `If-None-Match`, `If-Modified-Since`: not modified later | 304 with `etag` and `last-modified` |
+| 5 | GET with `Range`, and `If-Range` absent or matching | 206, 416 or 200, see below |
+
+A date that does not parse is ignored; the two obsolete date formats are accepted.
+`If-Range` matches an equal strong entity-tag or exactly the `last-modified` date. A
+date cannot tell two versions written within one second apart. RFC 9110 §13.1.5
+accepts a date only when it can; like other servers, zax accepts any exact match.
+The `etag` does not look at the content: two versions with the same time and size
+have the same tag.
+
+| `Range` | Answer |
+|---|---|
+| One range that starts inside the file (`bytes=0-99`, `bytes=100-`, `bytes=-5`) | 206 with `content-range`, cut at the end of the file |
+| One range that starts at or after the end, or `bytes=-0` | 416 with `content-range: bytes */<size>` |
+| Several ranges, another unit, a malformed value, or an empty file | 200, the whole file |
+
+`compress` never gzips a 206. When it gzips a response that has a strong `etag`, it
+sends the tag as a weak one (`W/"..."`), because the bytes differ, and drops
+`accept-ranges`; such a tag still gives 304 but never resumes a download. A 304 or
+206 of a compressible type gets the same `vary` as the 200, and a 304 the weak tag if
+that is the one the client sent.
 
 ## Date (R3)
 
@@ -185,7 +227,8 @@ fields the first is edited.
 ## Observers
 
 Observers see the status actually written; `AccessRecord.bytes` is 0 when no
-body bytes were written (rules 1-2). A completed WebSocket upgrade is recorded
+body bytes were written (rules 1-2) and for streams of unknown length, else the
+`content-length`. A completed WebSocket upgrade is recorded
 as 101 on both backends, whatever status middleware left on the response. On the evented backend observers and
 `Conn.on_response` run after the response is prepared and before it is sent, so
 a response that had to be replaced (e.g. a push stream that does not fit) is

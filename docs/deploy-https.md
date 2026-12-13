@@ -61,9 +61,25 @@ only; one certificate (no SNI / multiple certificates); no client certificates
 Private keys larger than 4096 bytes once decoded (e.g. RSA-8192) are not
 supported (a tls.zig limit).
 
-**Building.** `zig build` now needs the tls.zig package in Zig's cache: on a
-networked machine this is automatic; for offline builds run `zig build --fetch`
-once while online.
+**Binding first.** `bindTls(io, addr, tls)` loads the pair and opens the port with
+the same errors as `serveTls`; `acceptLoop(io)` then serves. Use it to drop
+privileges or report readiness in between.
+
+**Building.** `zig build` needs the tls.zig package in Zig's cache: on a
+networked machine this is automatic; for offline builds run
+`zig build --fetch=all` once while online (plain `--fetch` skips it, because the
+package is optional).
+
+### Leaving TLS out
+
+An app that never calls `serveTls` or `bindTls` can build zax without TLS. The
+tls.zig package is then neither fetched nor compiled, and calling either function
+is a compile error:
+
+```zig
+// build.zig
+const zax = b.dependency("zax", .{ .target = target, .optimize = optimize, .tls = false });
+```
 
 ### Redirect HTTP → HTTPS
 

@@ -108,7 +108,7 @@ must be the **last** parameter (enforced at compile time).
 | `Bytes` | raw request body |
 | `Multipart` | parse `multipart/form-data` bodies (file uploads) into a zero-copy parts list — must be last |
 | `Headers` | access all request headers — `.get(name)` (first match, case-insensitive), `.has(name)`, `.getAll(arena, name)` (all matches), `.getCombined(arena, name)` (all matches joined with `", "`) |
-| `Files` | serve files: `files.file(path)` / `files.dir(root, requested)` (traversal-safe) |
+| `Files` | serve files: `files.file(path)` / `files.dir(root, requested)` (traversal-safe), with `ETag`, conditions and ranges |
 | `RequestId` | the request's correlation id (validated `X-Request-Id` or generated) — opt-in via `Options.request_id` |
 | `WebSocket` | upgrade to WebSocket via `.onUpgrade(handler)` |
 
@@ -246,7 +246,9 @@ streams Server-Sent Events: `fn` gets an `Sse` writer and calls
 `s.send(.{ .event = "...", .data = "..." })` per event.
 
 Serve files with the `Files` extractor: `files.file("static/app.css")` or the
-traversal-safe `files.dir("static", requested)`.
+traversal-safe `files.dir("static", requested)`. Large files are sent from disk, and
+conditional requests (304) and ranges (206) work without middleware; see
+[Static files](../README.md#static-files).
 
 ### Limits & timeouts
 

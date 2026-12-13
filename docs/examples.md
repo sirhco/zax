@@ -122,7 +122,7 @@ Notes:
   giving each encoding its own cache entry).
 - **Rate-limit keying** needs `Options.trust_forwarded = true` to read `x-forwarded-for`/`x-real-ip`;
   without it, `on_missing` picks a coarse shared bucket (`.shared`, default) or pass-through (`.bypass`).
-- **ETag** respects a handler-set `etag` (no re-hash) and skips streaming/upgrade/non-200/unsafe-method responses.
+- **ETag** respects a handler-set `etag` (no re-hash) and skips streaming/upgrade/non-200/unsafe-method responses. `Files` sets its own and needs no middleware.
 
 ## See also
 
