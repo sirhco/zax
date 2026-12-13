@@ -383,6 +383,15 @@ pub const Response = struct {
         return Response.stream(Ctx, context, Wrap.run, "text/event-stream");
     }
 
+    /// The content type that is sent: the first `content-type` in `headers`,
+    /// else the `content_type` field.
+    pub fn contentType(self: Response) []const u8 {
+        for (self.headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "content-type")) return h.value;
+        }
+        return self.content_type;
+    }
+
     /// Return a copy of `self` with `(name, value)` appended to its headers,
     /// using `arena` for the (re)allocated header slice. Borrowed name/value
     /// must outlive the response (request-scoped).
@@ -456,10 +465,7 @@ pub const Response = struct {
         if (p.content_length) |n| try w.print("content-length: {d}\r\n", .{n});
         if (p.mode == .chunked) try w.writeAll("transfer-encoding: chunked\r\n");
         if (p.content_type) {
-            const content_type = for (self.headers) |h| {
-                if (std.ascii.eqlIgnoreCase(h.name, "content-type")) break h.value;
-            } else self.content_type;
-            try w.print("content-type: {s}\r\n", .{content_type});
+            try w.print("content-type: {s}\r\n", .{self.contentType()});
         }
         var has_date = false;
         for (self.headers) |h| {

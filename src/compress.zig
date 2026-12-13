@@ -33,7 +33,7 @@ pub fn compress(comptime Ctx: type, comptime config: Compress) middleware.Chain(
             if (r.streamer != null or r.pull_streamer != null) return r;
             if (r.body.len < config.min_length) return r;
             if (hasHeader(r, "content-encoding")) return r;
-            if (!isCompressible(r.content_type)) return r;
+            if (!isCompressible(r.contentType())) return r;
             // R9: an eligible response varies by Accept-Encoding whether or not
             // this request gets it compressed (a cache must not reuse either
             // form for the other).

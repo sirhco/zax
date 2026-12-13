@@ -145,6 +145,8 @@ pub const WsConn = struct {
     /// The app-state pointer (the router's AppState, which must be a pointer).
     state_ptr: *anyopaque,
     arena: std.mem.Allocator,
+    /// Set by `close`: `pump` handles no further frames.
+    closed: bool = false,
 
     pub const VTable = struct {
         send: *const fn (ctx: *anyopaque, opcode: Opcode, payload: []const u8) SendError!void,
@@ -154,7 +156,10 @@ pub const WsConn = struct {
     pub fn send(self: *WsConn, opcode: Opcode, payload: []const u8) SendError!void {
         return self.vtable.send(self.ctx, opcode, payload);
     }
+    /// End the connection once the current callback returns. Frames received but
+    /// not yet handled are dropped: `on_message` is not called again.
     pub fn close(self: *WsConn) void {
+        self.closed = true;
         self.vtable.close(self.ctx);
     }
     /// App state. `T` MUST be the app-state pointer type (e.g. `*Db`).
@@ -207,7 +212,7 @@ fn appendFragment(r: *Reassembler, payload: []const u8) bool {
 /// into whole messages (delivered to `on_message` with `fin = true`), auto-responding
 /// to control frames (ping→pong, close→close-reply), and enforcing `r.max_message_size`.
 /// Returns `.closed` on a close frame, protocol error, or over-cap (after sending the
-/// appropriate close frame); else `.need_more` with leftover compacted to the front.
+/// appropriate close frame), and once `on_message` has closed `conn`; else `.need_more` with leftover compacted to the front.
 /// Single-frame `fin = 1` messages are delivered zero-copy (payload borrows `buf`).
 pub fn pump(buf: []u8, start: *usize, end: *usize, conn: *WsConn, handler: Handler, r: *Reassembler) PumpResult {
     while (start.* < end.*) {
@@ -276,6 +281,7 @@ pub fn pump(buf: []u8, start: *usize, end: *usize, conn: *WsConn, handler: Handl
                 return .closed;
             },
         }
+        if (conn.closed) return .closed; // on_message closed it
     }
     // Compact leftover to the front so the caller can append more bytes.
     const leftover = end.* - start.*;
