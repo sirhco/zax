@@ -74,6 +74,14 @@ to a WebSocket route that is not a valid handshake. The 426 carries
 `connection` line (RFC 9110 §15.5.22), unless an `on_error` response already has an
 `upgrade` header or uses another status.
 
+A client may send frames right behind the handshake without waiting for the 101:
+both backends process them directly after `on_open`. On the evented backend there
+are two limits. If the client's FIN arrived with the handshake, the server answers
+the frames it has and those that one more read returns, then closes: later frames,
+and any reply the socket does not take at once, are dropped. And when `on_open`
+itself closes the connection, what it sent goes out only as far as the socket takes
+it at once. Frames that came with the handshake are not delivered after such a close.
+
 ## Date (R3)
 
 Every response either backend writes (buffered, streamed, routed errors and
@@ -138,8 +146,10 @@ closes once the responses are written. With no complete request left it closes
 silently. The last response may still say `keep-alive` when the server could
 not tell that it was the last: the read buffer was full, or the FIN was only
 seen after that response was prepared. WebSocket connections and parked pull
-streams close at once when the peer goes away, and a pull stream that has
-nothing ready after the client's FIN closes instead of parking. (The threaded
+streams close at once when the peer goes away, except that a FIN that came with a
+WebSocket handshake is handled as described under
+[WebSocket upgrades](#websocket-upgrades); a pull stream that has nothing ready
+after the client's FIN closes instead of parking. (The threaded
 backend reads blocking: it answers the buffered requests and closes when its
 next read sees the EOF, so there the last response may still say
 `keep-alive`.)

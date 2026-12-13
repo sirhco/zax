@@ -830,15 +830,10 @@ pub fn App(comptime AppState: type) type {
                     var sink = ThreadedSink{ .writer = w };
                     var conn = ws_mod.WsConn{ .ctx = &sink, .vtable = &ThreadedSink.vt, .state_ptr = up.state_ptr, .arena = arena.allocator() };
 
-                    // Seed the frame buffer with any pipelined post-handshake bytes.
-                    cr.consume(consumed);
-                    cr.compact();
-                    var start: usize = 0;
-                    var end: usize = cr.buffered().len;
-
                     // Record the upgrade request (status 101) now: the request completes
                     // at the handshake, so duration_ns covers handshake-to-takeover only,
-                    // not the long-lived WebSocket session that follows.
+                    // not the long-lived WebSocket session that follows. Before the compact below,
+                    // which overwrites the request that path and request_id point into.
                     if (self.observers.items.len > 0) {
                         const dur: u64 = @intCast(@max(@as(i96, 0), nowNs(io) - t0));
                         const rec = observe_mod.AccessRecord{
@@ -852,6 +847,12 @@ pub fn App(comptime AppState: type) type {
                         };
                         for (self.observers.items) |obs| obs.func(obs.context, rec);
                     }
+
+                    // Seed the frame buffer with any pipelined post-handshake bytes.
+                    cr.consume(consumed);
+                    cr.compact();
+                    var start: usize = 0;
+                    var end: usize = cr.buffered().len;
 
                     var reasm = ws_mod.Reassembler{ .arena = arena.allocator(), .max_message_size = self.opts.ws_max_message_size };
                     if (up.handler.on_open) |f| f(&conn);

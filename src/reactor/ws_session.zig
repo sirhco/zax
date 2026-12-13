@@ -58,6 +58,16 @@ pub const WsSession = struct {
         if (self.handler.on_close) |f| f(&self.conn);
     }
 
+    /// Right after the upgrade: `on_open`, then the frames that arrived with the
+    /// handshake (see `seed`), which no readable event will announce. The result
+    /// means the same as that of `onReadable`.
+    pub fn start(self: *WsSession, t: Transport) StepResult {
+        self.onOpen();
+        // on_open may have sent (buffered: there was no transport yet) or closed.
+        if (self.drainOut(t) == .closed or self.closing) return .done_close;
+        return self.onReadable(t);
+    }
+
     /// Readable event: drain anything still pending out (it shouldn't, but be safe),
     /// then read available bytes and pump frames.
     pub fn onReadable(self: *WsSession, t: Transport) StepResult {
@@ -205,6 +215,53 @@ test "WsSession: seed handles a source that overlaps its own read buffer (pipeli
     try testing.expectEqual(@as(usize, 0), sess.r_start);
     try testing.expectEqual(@as(usize, 6), sess.r_end);
     try testing.expectEqualSlices(u8, &payload, sess.read_buf[0..6]);
+}
+
+test "WsSession: start answers what came with the handshake and reports what to wait for" {
+    const H = struct {
+        fn greet(conn: *ws.WsConn) void {
+            conn.send(.text, "yo") catch {};
+        }
+        fn greetAndClose(conn: *ws.WsConn) void {
+            greet(conn);
+            conn.close();
+        }
+    };
+    const hi = "\x81\x82\x00\x00\x00\x00hi";
+    const Row = struct {
+        seed: []const u8,
+        on_open: ?*const fn (*ws.WsConn) void = null,
+        write_block_after: ?usize = null,
+        want: StepResult,
+        out: []const u8,
+    };
+    const rows = [_]Row{
+        .{ .seed = "", .want = .want_read, .out = "" },
+        .{ .seed = hi, .want = .want_read, .out = "\x81\x02hi" },
+        .{ .seed = hi ++ hi[0..5], .want = .want_read, .out = "\x81\x02hi" },
+        .{ .seed = hi ++ "\x88\x80\x00\x00\x00\x00", .want = .done_close, .out = "\x81\x02hi\x88\x00" },
+        .{ .seed = "\x81\x02hi", .want = .done_close, .out = "\x88\x02\x03\xea" }, // unmasked: 1002
+        .{ .seed = hi, .write_block_after = 2, .want = .want_write, .out = "\x81\x02" },
+        .{ .seed = hi, .on_open = H.greet, .want = .want_read, .out = "\x81\x02yo\x81\x02hi" },
+        // Closed by on_open: the greeting goes out, the frame is not delivered.
+        .{ .seed = hi, .on_open = H.greetAndClose, .want = .done_close, .out = "\x81\x02yo" },
+    };
+    for (rows) |row| {
+        var ft = transport_mod.FakeTransport.init(testing.allocator, &.{});
+        defer ft.deinit();
+        ft.block_after = 0; // nothing more in the kernel
+        ft.write_block_after_bytes = row.write_block_after;
+        var rbuf: [64]u8 = undefined;
+        var obuf: [64]u8 = undefined;
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var st: u8 = 0;
+        var sess = WsSession.init(&rbuf, &obuf, .{ .on_open = row.on_open, .on_message = echoOnMessage }, @ptrCast(&st), arena.allocator(), 1 << 20);
+        sess.bind();
+        sess.seed(row.seed);
+        try testing.expectEqual(row.want, sess.start(ft.transport()));
+        try testing.expectEqualStrings(row.out, ft.written.items);
+    }
 }
 
 test "WsSession: backpressured send buffers and drains on writable" {

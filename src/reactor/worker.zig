@@ -365,29 +365,7 @@ pub const Worker = struct {
                             slot.ws.?.onWritable(t)
                         else
                             slot.ws.?.onReadable(t);
-                        switch (result) {
-                            .want_read => {
-                                self.poller.mod(fd, @intCast(slot_idx), true, false) catch {
-                                    self.closeWsSlot(slot_idx, fd);
-                                    continue;
-                                };
-                                self.armWsIdle(slot_idx, &slot.conn);
-                            },
-                            .want_write => {
-                                self.poller.mod(fd, @intCast(slot_idx), false, true) catch {
-                                    self.closeWsSlot(slot_idx, fd);
-                                    continue;
-                                };
-                                self.armWsIdle(slot_idx, &slot.conn);
-                            },
-                            .done_close => {
-                                self.closeWsSlot(slot_idx, fd);
-                            },
-                            .want_stream_repoll, .upgraded => {
-                                // Not expected from WsSession; treat as close.
-                                self.closeWsSlot(slot_idx, fd);
-                            },
-                        }
+                        self.handleWsResult(slot_idx, fd, result);
                         continue;
                     }
 
@@ -640,14 +618,25 @@ pub const Worker = struct {
                 );
                 slot.ws.?.bind();
                 slot.ws.?.seed(c.read_buf[c.r_start..c.r_end]);
-                slot.ws.?.onOpen();
-                self.poller.mod(fd, @intCast(slot_idx), true, false) catch {
-                    self.closeWsSlot(slot_idx, fd);
-                    return;
-                };
-                self.armWsIdle(slot_idx, c);
+                const ws_result = slot.ws.?.start(sockTransport(fd));
+                // A hup that came with the handshake: what arrived before it has
+                // been answered; like any WebSocket slot after a hup, it closes.
+                self.handleWsResult(slot_idx, fd, if (c.peer_eof) .done_close else ws_result);
             },
         }
+    }
+
+    /// Wait for what the slot's WebSocket session asks for, or close it. The
+    /// slot may be free again on return.
+    fn handleWsResult(self: *Worker, slot_idx: usize, fd: i32, result: conn_mod.StepResult) void {
+        const write = switch (result) {
+            .want_read => false,
+            .want_write => true,
+            // The last two are not expected from WsSession; treat as close.
+            .done_close, .want_stream_repoll, .upgraded => return self.closeWsSlot(slot_idx, fd),
+        };
+        self.poller.mod(fd, @intCast(slot_idx), !write, write) catch return self.closeWsSlot(slot_idx, fd);
+        self.armWsIdle(slot_idx, &self.slots[slot_idx].conn);
     }
 
     /// Re-arm a connection for writing. After the peer's EOF (R7) the hup
@@ -1528,11 +1517,11 @@ test "evented slot ensureBuffers allocates once and is idempotent" {
     try std.testing.expectEqual(wptr, slot.write_buf.ptr);
 }
 
-/// Run a one-off worker against a client that has already queued one GET and
+/// Run a one-off worker against a client that has already queued `raw` and
 /// its FIN, so the worker's first readable event for the slot carries the hup.
 /// Reads the reply into `buf`; `eof` is false if the server had not closed the
 /// connection after 5 s.
-fn testRequestThenFin(disp: Dispatcher, buf: []u8) !struct { got: []const u8, eof: bool } {
+fn testRequestThenFin(disp: Dispatcher, raw: []const u8, buf: []u8) !struct { got: []const u8, eof: bool } {
     const testing = std.testing;
     const opts = WorkerOpts{
         .max_connections = 8,
@@ -1553,7 +1542,7 @@ fn testRequestThenFin(disp: Dispatcher, buf: []u8) !struct { got: []const u8, eo
 
     const cfd = try testConnect(port);
     defer closeFd(cfd);
-    try testWrite(cfd, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    try testWrite(cfd, raw);
     if (builtin.os.tag == .linux) {
         _ = linux.shutdown(@intCast(cfd), linux.SHUT.WR);
     } else {
@@ -1593,7 +1582,7 @@ test "worker: R7 a hup on a reading slot still produces the response" {
     };
     var dummy: u8 = 0;
     var buf: [2048]u8 = undefined;
-    const r = try testRequestThenFin(.{ .ctx = @ptrCast(&dummy), .dispatchFn = DispCtx.dispatch }, &buf);
+    const r = try testRequestThenFin(.{ .ctx = @ptrCast(&dummy), .dispatchFn = DispCtx.dispatch }, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", &buf);
     try testing.expect(std.mem.startsWith(u8, r.got, "HTTP/1.1 200 "));
     try testing.expect(std.mem.indexOf(u8, r.got, "connection: close\r\n") != null);
     try testing.expect(std.mem.endsWith(u8, r.got, "ok"));
@@ -1614,7 +1603,40 @@ test "worker: R7 a stream that parks after the hup is closed" {
     };
     var dummy: u8 = 0;
     var buf: [2048]u8 = undefined;
-    const r = try testRequestThenFin(.{ .ctx = @ptrCast(&dummy), .dispatchFn = DispCtx.dispatch }, &buf);
+    const r = try testRequestThenFin(.{ .ctx = @ptrCast(&dummy), .dispatchFn = DispCtx.dispatch }, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", &buf);
     try testing.expect(std.mem.startsWith(u8, r.got, "HTTP/1.1 200 "));
     try testing.expect(r.eof);
+}
+
+test "worker: WebSocket frames that arrive with the handshake and a hup are answered, then the slot closes" {
+    if (!reactor_supported) return error.SkipZigTest;
+    const testing = std.testing;
+    const ws = @import("../ws.zig");
+
+    const DispCtx = struct {
+        closed: usize = 0,
+        fn onMessage(conn: *ws.WsConn, frame: ws.Frame) void {
+            conn.send(frame.opcode, frame.payload) catch {};
+        }
+        fn onClose(conn: *ws.WsConn) void {
+            const self: *@This() = @ptrCast(@alignCast(conn.state_ptr));
+            self.closed += 1;
+        }
+        fn dispatch(ctx: *anyopaque, _: *const request.Request, _: *std.heap.ArenaAllocator) Response {
+            var r = Response.fromStatus(.switching_protocols);
+            r.upgrade = .{ .accept = @splat('a'), .handler = .{ .on_message = onMessage, .on_close = onClose }, .state_ptr = ctx };
+            return r;
+        }
+    };
+    var disp = DispCtx{};
+    var buf: [2048]u8 = undefined;
+    const r = try testRequestThenFin(
+        .{ .ctx = @ptrCast(&disp), .dispatchFn = DispCtx.dispatch },
+        "GET / HTTP/1.1\r\nHost: x\r\n\r\n" ++ "\x81\x82\x00\x00\x00\x00hi" ++ "\x81\x83\x00\x00\x00\x00you",
+        &buf,
+    );
+    try testing.expect(std.mem.startsWith(u8, r.got, "HTTP/1.1 101 "));
+    try testing.expect(std.mem.endsWith(u8, r.got, "\r\n\r\n" ++ "\x81\x02hi" ++ "\x81\x03you"));
+    try testing.expect(r.eof);
+    try testing.expectEqual(@as(usize, 1), disp.closed);
 }
