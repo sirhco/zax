@@ -178,9 +178,11 @@ pub fn combineValues(arena: std.mem.Allocator, headers: []const Header, name: []
 
 pub const Request = struct {
     method: Method,
-    /// Raw request target as received, e.g. "/users/42?active=true". An
-    /// absolute-form target ("http://host/users/42") does not start with '/',
-    /// so access checks must use `path`, not `target`.
+    /// Raw request target as received, e.g. "/users/42?active=true", or a full
+    /// URL ("http://host/users/42"). Protect routes with route or group
+    /// middleware, which runs on the matched route; do not rely on comparing
+    /// `target` or `path` in global middleware. `path` is as received while the
+    /// router ignores empty segments ("//admin" and "/admin/" match "/admin").
     target: []const u8,
     /// Path portion of `target` (before '?'). Slice into the buffer, or a static
     /// "/" or "*" for an absolute-form target with an empty path.

@@ -62,10 +62,12 @@ ever parsed as another request.
 
 ## Notes
 
-- Access checks (in middleware or handlers) must use `Request.path`, not
-  `Request.target`. An absolute-form target does not start with `/`, so a check for
-  the prefix `/admin` on `target` misses `GET http://host/admin`, which is routed to
-  `/admin`.
+- Protect routes with route or group middleware, which runs on the matched route (see
+  [Protecting routes](../README.md#protecting-routes)). Do not rely on comparing
+  `Request.target` or `Request.path` in global middleware: `target` may be a full URL
+  (`http://host/admin`), and `path` is as received while the router ignores empty
+  segments, so `//admin` and `/admin/` match `/admin`. This router behaviour is not
+  new in 0.24.0.
 - `Connection`, `Upgrade`, `Accept-Encoding` and `If-None-Match` are lists that may be
   repeated over several lines (RFC 9110 §5.3); zax reads all of them. For
   `Connection`, `close` on any line wins, then `keep-alive` on any line, then the

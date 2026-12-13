@@ -251,6 +251,27 @@ const v1 = api.group("/v1", .{&requestId});
 try v1.post("/items", createItem);     // POST /api/v1/items
 ```
 
+### Protecting routes
+
+Put access checks in route or group middleware. It is attached to the route, so it
+runs however the client spelled the path:
+
+```zig
+const admin = app.group("/admin", .{&requireAuth});
+try admin.get("", dashboard);           // GET /admin
+try admin.get("/users", listAdmins);    // GET /admin/users
+
+try app.getWith("/reports", .{&requireAuth}, reports); // a single route
+```
+
+A group protects the routes registered through it, not every path under its prefix.
+
+Do not protect routes by comparing `Request.target` or `Request.path` in global
+middleware. `target` may be a full URL (`http://host/admin`). `path` is as received,
+while the router ignores empty segments: `//admin` and `/admin/` also match the
+`/admin` route, so a check for the prefix `/admin` misses `//admin`. The router has
+always worked this way; it is not new in 0.24.0.
+
 ### Built-in: CORS
 
 `zax.cors(comptime Ctx: type, comptime config: zax.Cors)` returns a global
