@@ -2,7 +2,8 @@
 
 zax ships two server backends:
 
-- **`app.serve(io, addr)`** — the **default**: `std.Io.Threaded`, one OS thread per connection.
+- **`app.serve(io, addr)`** — the **default**: `std.Io.Threaded`, one OS thread per open connection
+  (bounded by `max_in_flight`, off by default; see [Limits & timeouts](../README.md#limits--timeouts)).
   Portable (every platform), simple, great median latency.
 - **`app.serveEvented(io, addr, opts)`** — **opt-in**: a non-blocking epoll/kqueue reactor with
   N shared-nothing workers and `SO_REUSEPORT`. Dramatically higher throughput and a flat tail

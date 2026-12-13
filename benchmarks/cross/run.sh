@@ -30,7 +30,7 @@
 #   ZAX_RUN_SECS=N           self-stop after N seconds and dump trace summary
 #   ZAX_KEEPALIVE=0          E2 — disable HTTP keep-alive (each request uses a
 #                                 fresh connection); does the 35ms tail vanish?
-#   ZAX_THREADS=N            E4 — override async_limit to N worker threads
+#   ZAX_THREADS=N            E4 — limit the Io to N worker threads
 #                                 instead of the default (cpu_count - 1); does
 #                                 the tail move with fewer/more threads?
 #

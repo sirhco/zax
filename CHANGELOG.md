@@ -6,6 +6,20 @@ All notable changes to zax are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.25.1] - 2026-12-13
+
+### Fixed
+
+- **A few idle connections could stop the threaded server from answering** (`serve` and `serveTls`). With the `Io` that Zig passes to `main`, only as many connections as the machine has CPUs, less one, got a thread of their own. The next one ran on the accept loop, and nobody else was served until it closed or `idle_timeout_ms` (60 s by default) expired. Every open connection now has its own thread, as documented. **This means more threads under load:** the CPU count no longer limits them, and neither does the `async_limit` of your own `Io.Threaded`, so **an app that bounded connection threads with `async_limit` must switch to `max_in_flight`**. Set `max_in_flight` to bound them; see [Limits & timeouts](README.md#limits--timeouts).
+- **The threaded server stopped for good when accepting a connection failed**, for example because the process ran out of file descriptors: `serve` returned without an error once the open connections had ended. It now logs a warning (at most one every 10 s) and retries every 100 ms. Connections aborted before they were accepted are skipped.
+- **An evented worker that ran out of file descriptors while it had no open connections never accepted again** (seen on Linux). Paused workers now retry every 100 ms as well. Accept errors such as a lack of memory, which made a worker retry without a pause, are handled the same way.
+- `on_message` is no longer called after the handler has called `conn.close()`; frames received together with the last message were still delivered, on both backends.
+- `compress` decides by the `content-type` that is sent. It ignored one set in `Response.headers`, so it could compress an image or skip JSON.
+
+### Added
+
+- `Response.contentType()`: the content type that is sent.
+
 ## [0.25.0] - 2026-12-13
 
 ### Changed

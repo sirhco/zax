@@ -73,7 +73,7 @@ pub fn main(init: std.process.Init) !void {
     const keep_alive = if (init.environ_map.get("ZAX_KEEPALIVE")) |v| !std.mem.eql(u8, v, "0") else true;
 
     // Thread-count knob (E4): ZAX_THREADS=N constructs a dedicated Threaded I/O
-    // backend with async_limit=N instead of reusing init.io. N=0 or unset → use
+    // backend limited to N threads instead of reusing init.io. N=0 or unset → use
     // init.io unchanged (today's default behavior).
     const threads_n: usize = if (init.environ_map.get("ZAX_THREADS")) |v|
         std.fmt.parseUnsigned(usize, v, 10) catch 0
@@ -179,9 +179,11 @@ pub fn main(init: std.process.Init) !void {
         );
         std.process.exit(1);
     } else if (threads_n > 0) {
-        // E4: override the thread/async_limit count with a dedicated Threaded backend.
+        // E4: override the thread count with a dedicated Threaded backend. Connections
+        // are concurrent tasks; at the limit the next one runs on the accept loop.
         var threaded = std.Io.Threaded.init(init.gpa, .{
             .async_limit = std.Io.Limit.limited(threads_n),
+            .concurrent_limit = std.Io.Limit.limited(threads_n),
         });
         defer threaded.deinit();
         const io = threaded.io();

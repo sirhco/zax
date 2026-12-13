@@ -105,22 +105,14 @@ backlog instead of burning threads). `INFLIGHT` and `AB` are **mutually exclusiv
 precedence** (INFLIGHT is ignored when AB=1 is set). Run them separately for a
 clean single-knob result per section.
 
-#### App-level complement: `std.Io.Threaded.async_limit`
+#### App-level complement: `std.Io.Threaded.concurrent_limit`
 
 `Options.max_in_flight` is the framework-level, `Io`-agnostic cap (works on any backend;
-zax owns it). A complementary runtime-level thread cap is also available: the app
-constructs `std.Io.Threaded` with `async_limit` before passing the `Io` to `serve`:
-
-```zig
-var threaded = std.Io.Threaded.init(gpa, .{ .async_limit = .limited(n) }); // see InitOptions
-const io = threaded.io();
-try app.serve(io, addr);
-```
-
-The two caps compose: `async_limit` bounds OS threads at the runtime level;
-`max_in_flight` bounds live connections at the framework level. `max_in_flight` is the
-one zax owns and the one we test/bench here; `async_limit` is set by the calling app
-and is outside zax's control.
+zax owns it): at the cap, new connections wait in the kernel backlog. An app that
+constructs its own `std.Io.Threaded` can also limit its threads with
+`concurrent_limit`. Past it, zax serves the next connection on the accept loop, which
+accepts no others until that connection ends, so prefer `max_in_flight`. The
+`async_limit` of `Io.Threaded` has not limited connections since 0.25.1.
 
 ### Off-box / true tail (confirm model vs oversubscription)
 

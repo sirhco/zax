@@ -350,7 +350,7 @@ try app.use(zax.compress(App.Context, .{}));
 - The body is at least `min_length` bytes.
 - The client `Accept-Encoding` header includes `gzip` and does not disable it (`gzip;q=0`).
 - No `Content-Encoding` header is already present on the response.
-- The `Content-Type` is text-like: `text/*`, `application/json`,
+- The `Content-Type` that is sent (one set in `headers` replaces `content_type`) is text-like: `text/*`, `application/json`,
   `application/javascript`, `application/xml`, `image/svg+xml`, or any type
   ending in `+xml`.
 - Compression actually reduces the body size (no-gain responses are passed through unmodified).
@@ -818,6 +818,22 @@ Configurable via `ServerOptions`:
 | `write_buffer_size` | `8192` | response buffer per connection; at least 512 bytes are used, smaller values are raised to that |
 | `read_timeout_ms` | `30000` | full head+body must arrive within this once started → `408` |
 | `idle_timeout_ms` | `60000` | max wait for a request's first byte, on a new or keep-alive connection → connection closed silently |
+| `max_in_flight` | `0` (unbounded) | threaded backend: open connections served at once; further ones wait in the accept backlog |
+
+`serve` and `serveTls` use one thread per open connection, idle ones included, and
+set no limit of their own. `std.Io.Threaded` keeps its threads for reuse, so their
+number stays at the highest number of connections open at once. On a server that
+untrusted clients can reach, set `max_in_flight` to bound threads and memory. Idle connections count towards it, so
+choose a value well above the number of connections you expect; with a cap near the
+core count, a few idle clients hold up everyone else until `idle_timeout_ms`.
+Two settings of your own `Io.Threaded` matter here: `async_limit` does not limit
+connections, and past its `concurrent_limit` (unlimited by default), or when the
+system has no thread left, a connection is served on the accept loop, which accepts
+no others meanwhile.
+
+When accepting fails because the process is out of file descriptors or memory, both
+backends log a warning (at most one every 10 s, per worker on the evented backend)
+and retry every 100 ms until it works again.
 
 Request bodies are buffered in the read buffer, so they are bounded by
 `read_buffer_size`; oversized header blocks return `431`. Set a timeout to `0` to
@@ -920,7 +936,8 @@ control frames itself: it replies to pings with pongs and performs the close
 handshake; those never reach `on_message`. Reassembled messages are bounded by
 `ws_max_message_size` (default 1 MiB); a larger message is rejected with a `1009`
 close. `conn.send(opcode, payload)` writes a message back; `conn.state(T)` reaches
-app state; `conn.close()` ends the connection. WebSocket is feature-complete for the
+app state; `conn.close()` ends the connection, and messages received but not yet
+delivered are dropped. WebSocket is feature-complete for the
 core protocol; cross-connection broadcast is a future addition.
 
 ## Status & limitations
