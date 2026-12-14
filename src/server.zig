@@ -42,6 +42,7 @@ const err_mod = @import("error.zig");
 const observe_mod = @import("observe.zig");
 const ws_mod = @import("ws.zig");
 const tls_mod = if (build_options.tls) @import("tls.zig") else @import("no_tls.zig");
+const h2 = @import("h2.zig");
 
 // ---------------------------------------------------------------------------
 // Compile-time-gated latency tracer.
@@ -182,7 +183,7 @@ pub const Options = struct {
     /// finishes — new connections wait in the kernel accept backlog. Limits the
     /// busy threads under `Io.Threaded` to tame CPU oversubscription and the
     /// latency tail. 0 = unbounded (default): one thread per open connection,
-    /// idle ones included. Idle connections count towards the cap too, so a cap
+    /// idle ones included, and more with `http2`. Idle connections count towards the cap too, so a cap
     /// near the core count lets a few idle clients hold up everyone else until
     /// `idle_timeout_ms`; prefer a cap well above the connections you expect.
     max_in_flight: usize = 0,
@@ -197,6 +198,13 @@ pub const Options = struct {
     /// is rejected with a 1009 close. A single frame is separately bounded by
     /// `read_buffer_size`.
     ws_max_message_size: usize = 1 << 20,
+    /// Also speak HTTP/2 on the threaded backend: over TLS with clients that ask
+    /// for it (ALPN `h2`), without TLS with clients that start with it ("prior
+    /// knowledge"). Off by default. `serveEvented` ignores it. See docs/http2.md.
+    http2: bool = false,
+    /// Requests of one HTTP/2 connection that run at once, each in a task (thread)
+    /// of its own. Clients are told and wait; a request beyond it is refused.
+    http2_max_concurrent_requests: u32 = 32,
 };
 
 /// Options for the evented backend (`serveEvented`).
@@ -481,8 +489,8 @@ pub fn App(comptime AppState: type) type {
             self.acceptLoop(io);
         }
 
-        /// Serve HTTPS: HTTP/1.1 (and `wss://`) over TLS 1.3, ALPN `http/1.1`,
-        /// on the threaded backend. Loads the cert/key pair first, so a
+        /// Serve HTTPS: HTTP/1.1 (and `wss://`) over TLS 1.3, and HTTP/2 with
+        /// `Options.http2`, on the threaded backend. Loads the cert/key pair first, so a
         /// missing/unparsable file or a key that does not match the leaf
         /// certificate returns an error before the port is bound. Then binds
         /// and runs the same accept loop as `serve`. The pair is owned by the
@@ -781,7 +789,7 @@ pub fn App(comptime AppState: type) type {
                 tc = tls_mod.TlsConn.init(io, stream, tls_in, tls_out, write_buf);
                 const hs_deadline = tls_mod.handshakeTimeout(self.opts.read_timeout_ms, self.opts.idle_timeout_ms).toDeadline(io);
                 // Failed/timed-out handshake: close silently (no HTTP bytes, no observers).
-                tc.handshake(io, pair, hs_deadline) catch return;
+                tc.handshake(io, pair, hs_deadline, self.opts.http2) catch return;
                 secure = true;
                 cr.src = .{ .tls = &tc };
                 w = tc.writer();
@@ -801,6 +809,18 @@ pub fn App(comptime AppState: type) type {
                 lingerClose(io, stream, if (secure) &tc else null);
             };
 
+            // Set when the first request began before its loop turn.
+            var first_deadline: ?Io.Timeout = null;
+            if (self.opts.http2) {
+                const offered = if (secure) std.mem.eql(u8, tc.alpn() orelse "", "h2") else true;
+                if (offered and (readPreface(&cr, &first_deadline, read_to, idle_to) catch return)) {
+                    tls_closed = self.serveHttp2(io, stream, &cr, w, if (secure) &tc else null);
+                    return;
+                }
+                // Over TLS the client chose HTTP/2 and must speak it.
+                if (offered and secure) return;
+            }
+
             var served: usize = 0;
             while (true) {
                 cleanup.run();
@@ -812,7 +832,8 @@ pub fn App(comptime AppState: type) type {
 
                 // R16: one absolute deadline for this request's head and body,
                 // armed by readHead when the request's first byte is buffered.
-                var req_deadline: ?Io.Timeout = null;
+                var req_deadline: ?Io.Timeout = first_deadline;
+                first_deadline = null;
                 var hs: [request.max_headers]Header = undefined;
                 var parsed = readHead(&cr, &hs, &req_deadline, read_to, idle_to) catch |e| {
                     terminalResponse(io, w, e, dateNow(io, &date_cache));
@@ -962,6 +983,82 @@ pub fn App(comptime AppState: type) type {
                     linger = resp.close_connection or cr.buffered().len > 0;
                     break;
                 }
+            }
+        }
+
+        const Http2 = struct { app: *Self, secure: bool };
+
+        /// Serve a connection whose HTTP/2 preface was read. Returns whether
+        /// `tc` got its close_notify.
+        fn serveHttp2(self: *Self, io: Io, stream: net.Stream, cr: *ConnReader, w: *Io.Writer, tc: ?*tls_mod.TlsConn) bool {
+            const buf = self.gpa.alloc(u8, @max(h2.read_buffer_len, cr.buffered().len)) catch return false;
+            defer self.gpa.free(buf);
+            const buffered = cr.buffered().len;
+            @memcpy(buf[0..buffered], cr.buffered());
+
+            const limit = self.opts.read_buffer_size;
+            const config = h2.Config{
+                .max_streams = @max(1, self.opts.http2_max_concurrent_requests),
+                .max_header_list = limit,
+                .max_body = if (self.opts.max_body_size == 0) limit else @min(self.opts.max_body_size, limit),
+                .timeout_ns = @as(i96, self.opts.read_timeout_ms) * std.time.ns_per_ms,
+            };
+            var ctx = Http2{ .app = self, .secure = tc != null };
+            var conn = h2.Conn{
+                .io = io,
+                .opts = .{ .session = config, .idle_ns = @as(i96, self.opts.idle_timeout_ms) * std.time.ns_per_ms, .stop = &self.shutting_down },
+                .stream = stream,
+                .w = w,
+                .handler = &http2Request,
+                .ctx = &ctx,
+                .session = h2.Session.init(self.gpa, config) catch return false,
+            };
+            // Requests may outlive the connection; the client need not wait for them.
+            defer conn.finish();
+            switch (conn.run(cr, buf, buffered)) {
+                .linger => if (tc == null or tc.?.canClose(h2.Conn.drain_ms)) lingerClose(io, stream, tc),
+                .dead => {},
+            }
+            stream.shutdown(io, .both) catch {};
+            return true;
+        }
+
+        /// The HTTP/2 counterpart of one turn of `handleConn`'s loop.
+        fn http2Request(ctx: *anyopaque, conn: *h2.Conn, st: *h2.Stream) void {
+            const c: *const Http2 = @ptrCast(@alignCast(ctx));
+            const self = c.app;
+            const io = conn.io;
+            const req = &st.request;
+            const arena = st.arena.allocator();
+            const rid: []const u8 = if (self.opts.request_id) self.computeRid(req, arena) else "";
+            const t0: i96 = if (self.observers.items.len > 0) nowNs(io) else 0;
+            var resp = self.dispatch(io, req, &st.arena, rid, c.secure);
+            if (self.opts.request_id) resp = resp.withHeader(arena, "x-request-id", rid) catch resp;
+            // An upgrade cannot come from the extractor: HTTP/2 has no `Upgrade`.
+            if (resp.upgrade != null or !resp.headersValid()) resp = Response.invalidHeaders();
+
+            const p = response.plan(resp, req.method, 1, true);
+            var date: response.DateCache = .{};
+            // Returning early cuts the response off with a reset.
+            const head = h2.encodeHead(arena, resp, p, dateNow(io, &date)) catch return;
+            if (p.run_producer) {
+                conn.send(st, .{ .head = head }) catch return;
+                var buf: [4096]u8 = undefined;
+                var body = h2.BodyWriter.init(conn, st, &buf);
+                if (!writeBody(&body.interface, resp, false, io, arena, self.opts.stream_repoll_ms, self.opts.stream_idle_timeout_ms)) return;
+                conn.send(st, .{ .end = true }) catch return;
+            } else conn.send(st, .{ .head = head, .data = if (p.write_body) resp.body else "", .end = true }) catch return;
+
+            if (self.observers.items.len > 0) {
+                const rec = observe_mod.AccessRecord{
+                    .method = req.method,
+                    .path = req.path,
+                    .status = resp.status.code(),
+                    .duration_ns = @intCast(@max(@as(i96, 0), nowNs(io) - t0)),
+                    .bytes = if (response.writesBody(resp.status, req.method)) std.math.lossyCast(usize, resp.bodyLen()) else 0,
+                    .request_id = rid,
+                };
+                for (self.observers.items) |obs| obs.func(obs.context, rec);
             }
         }
 
@@ -1287,7 +1384,7 @@ const ConnReader = struct {
 
     /// One receive into `dst` (not the window) with `timeout`; > 0 bytes or an
     /// error. Shared by `fill` and the WebSocket takeover loop.
-    fn recvInto(self: *ConnReader, dst: []u8, timeout: Io.Timeout) FillError!usize {
+    pub fn recvInto(self: *ConnReader, dst: []u8, timeout: Io.Timeout) FillError!usize {
         switch (self.src) {
             .plain => |sock| {
                 const msg = sock.receiveTimeout(self.io, dst, timeout) catch |err| switch (err) {
@@ -1316,6 +1413,24 @@ const RequestError = parser.ParseError || error{
     ExpectationFailed, // -> 417 (R4: an Expect other than 100-continue)
     Closed, // -> close, no response
 };
+
+/// Whether the connection starts with the HTTP/2 preface, which is then consumed.
+/// Waits for more only while what came is the start of one, at most until `deadline`,
+/// set with the first byte; what there is then is for the HTTP/1.1 parser. Fails when
+/// nothing came.
+fn readPreface(cr: *ConnReader, deadline: *?Io.Timeout, read_to: Io.Timeout, idle_to: Io.Timeout) ConnReader.FillError!bool {
+    while (true) {
+        const got = cr.buffered();
+        const n = @min(got.len, h2.preface.len);
+        if (!std.mem.eql(u8, got[0..n], h2.preface[0..n])) return false;
+        if (n == h2.preface.len) {
+            cr.consume(n);
+            return true;
+        }
+        if (deadline.* == null and n != 0) deadline.* = read_to.toDeadline(cr.io);
+        cr.fill(deadline.* orelse idle_to) catch |e| return if (n != 0) false else e;
+    }
+}
 
 /// Fill until a full head is parsed. While no byte of this request is
 /// buffered, a receive waits up to `idle_to` (expiry closes silently). Once
@@ -7684,6 +7799,49 @@ test "tls: bindTls + acceptLoop serve a large file" {
     const head = semHead(out[0..n]);
     try testing.expect(semHas(head, "content-length: 3145805\r\n"));
     try testing.expect(filesBodyOk(files_whole, out[head.len..n]));
+}
+
+test "tls: HTTP/2 for clients that ask for it, HTTP/1.1 for the others" {
+    if (!build_options.tls) return error.SkipZigTest;
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const body = try testing.allocator.alloc(u8, 300_000);
+    defer testing.allocator.free(body);
+    for (body, 0..) |*b, i| b.* = filesByte(i);
+    var db = Db{ .msg = body };
+    var app = try TestApp.init(testing.allocator, &db, .{ .http2 = true });
+    defer app.deinit();
+    try app.get("/ping", pingHandler);
+    try app.get("/scheme", schemeHandler);
+    try app.bindTls(io, .{ .ip4 = .loopback(18506) }, tls_fx.ec_path);
+    var loop = io.async(TestApp.acceptLoop, .{ &app, io });
+    defer {
+        app.requestShutdown(io);
+        loop.await(io);
+    }
+    {
+        const t = try TlsTestClient.connect(io, 18506, .{ .alpn = &.{ "http/1.1", "h2" }, .plain_len = 32 * 1024 });
+        defer t.deinit(io);
+        try testing.expectEqualStrings("h2", t.conn.alpn_protocol.?);
+        var wb: [1024]u8 = undefined;
+        var w = t.conn.writer(&wb);
+        var c = @import("h2/e2e_test.zig").Client{ .r = t.reader(), .w = &w.interface };
+        defer c.deinit();
+        try c.start(65535);
+        try testing.expectEqualStrings(body, (try c.fetch(1, "/ping")).body.items);
+        try testing.expectEqualStrings("https", (try c.fetch(3, "/scheme")).body.items);
+    }
+    for ([_][]const []const u8{ &.{"http/1.1"}, &.{} }) |alpn| {
+        var out: [1024]u8 = undefined;
+        const resp = try tlsRequest(io, 18506, .{ .alpn = alpn }, "GET /scheme HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &out);
+        try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK\r\n"));
+    }
+    // Whoever chose HTTP/2 must speak it.
+    const t = try TlsTestClient.connect(io, 18506, .{ .alpn = &.{"h2"} });
+    defer t.deinit(io);
+    try t.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    try testing.expectError(error.EndOfStream, t.reader().takeByte());
 }
 
 /// Two parts; the second is ready once the client has the first.

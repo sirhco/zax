@@ -11,6 +11,7 @@
 //!     close_notify). It must not be moved after `handshake`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const net = std.Io.net;
 const tls = @import("tls");
@@ -34,8 +35,8 @@ const EcdsaKeyPair = @typeInfo(@FieldType(CertKeyPair, "ecdsa_key_pair")).option
 pub const input_buffer_len = tls.input_buffer_len;
 pub const output_buffer_len = tls.output_buffer_len;
 
-/// The only ALPN protocol the server offers (h2 plugs in here later).
-const alpn_protocols = [_][]const u8{"http/1.1"};
+/// What the server offers, in its order of preference.
+const alpn_protocols = [_][]const u8{ "h2", "http/1.1" };
 
 /// Upper bound on a PEM file read from disk.
 const max_pem_file_size = 1 << 20;
@@ -449,6 +450,8 @@ pub const SocketReader = struct {
     interface: Io.Reader,
     deadline: Io.Timeout = .none,
     last: Last = .none,
+    /// Something was received since `deadline` was set.
+    received: bool = false,
 
     pub const Last = enum { none, timeout, closed };
 
@@ -466,6 +469,12 @@ pub const SocketReader = struct {
     }
 
     fn recv(self: *SocketReader, dst: []u8) Io.Reader.Error!usize {
+        // A receive returns what is there even when its deadline has passed, so without
+        // this a stream of empty records would never time out.
+        if (self.received) if (self.deadline.toDurationFromNow(self.io)) |left| if (left.raw.nanoseconds <= 0) {
+            self.last = .timeout;
+            return error.ReadFailed;
+        };
         const msg = self.socket.receiveTimeout(self.io, dst, self.deadline) catch |err| {
             self.last = if (err == error.Timeout) .timeout else .closed;
             return error.ReadFailed;
@@ -474,6 +483,7 @@ pub const SocketReader = struct {
             self.last = .closed;
             return error.EndOfStream;
         }
+        self.received = true;
         return msg.data.len;
     }
 
@@ -533,14 +543,16 @@ pub const TlsConn = struct {
 
     /// Run the TLS 1.3 server handshake. `deadline` bounds every receive of the
     /// whole handshake (pass an absolute `.deadline`; see `handshakeTimeout`).
-    pub fn handshake(self: *TlsConn, io: Io, pair: *CertKeyPair, deadline: Io.Timeout) !void {
+    /// HTTP/2 is offered only with `http2`.
+    pub fn handshake(self: *TlsConn, io: Io, pair: *CertKeyPair, deadline: Io.Timeout, http2: bool) !void {
         self.reader.deadline = deadline;
         self.reader.last = .none;
+        self.reader.received = false;
         self.conn = try tls.server(&self.reader.interface, &self.sock_writer.interface, .{
             .auth = pair,
             .rng = self.rng_src.interface(),
             .now = Io.Clock.real.now(io),
-            .alpn_protocols = &alpn_protocols,
+            .alpn_protocols = if (http2) &alpn_protocols else alpn_protocols[1..],
         });
         self.pw = self.conn.writer(self.plain_buf);
         self.established = true;
@@ -555,6 +567,7 @@ pub const TlsConn = struct {
     pub fn recv(self: *TlsConn, buf: []u8, timeout: Io.Timeout) error{ Timeout, Closed }!usize {
         self.reader.deadline = timeout.toDeadline(self.reader.io);
         self.reader.last = .none;
+        self.reader.received = false;
         while (true) {
             const n = self.conn.read(buf) catch
                 return if (self.reader.last == .timeout) error.Timeout else error.Closed;
@@ -568,6 +581,14 @@ pub const TlsConn = struct {
         return &self.pw.interface;
     }
 
+    /// Whether the socket takes a close_notify within `ms`, so that `close` does not
+    /// block on a client that stopped reading.
+    pub fn canClose(self: *const TlsConn, ms: i32) bool {
+        if (builtin.os.tag == .windows) return true; // no poll
+        var fds = [_]std.posix.pollfd{.{ .fd = self.reader.socket.handle, .events = std.posix.POLL.OUT, .revents = 0 }};
+        return (std.posix.poll(&fds, ms) catch 0) != 0;
+    }
+
     /// Best effort: flush pending plaintext, then send close_notify.
     pub fn close(self: *TlsConn) void {
         if (!self.established) return;
@@ -575,7 +596,7 @@ pub const TlsConn = struct {
         self.conn.close() catch {};
     }
 
-    /// Negotiated ALPN protocol (tests only).
+    /// Negotiated ALPN protocol.
     pub fn alpn(self: *const TlsConn) ?[]const u8 {
         return self.conn.alpn_protocol;
     }

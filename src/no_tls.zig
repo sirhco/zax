@@ -25,7 +25,7 @@ pub const TlsConn = struct {
     pub fn init(_: Io, _: Io.net.Stream, _: []u8, _: []u8, _: []u8) TlsConn {
         unreachable;
     }
-    pub fn handshake(_: *TlsConn, _: Io, _: *CertKeyPair, _: Io.Timeout) !void {
+    pub fn handshake(_: *TlsConn, _: Io, _: *CertKeyPair, _: Io.Timeout, _: bool) !void {
         unreachable;
     }
     pub fn recv(_: *TlsConn, _: []u8, _: Io.Timeout) error{ Timeout, Closed }!usize {
@@ -35,6 +35,12 @@ pub const TlsConn = struct {
         unreachable;
     }
     pub fn close(_: *TlsConn) void {
+        unreachable;
+    }
+    pub fn canClose(_: *const TlsConn, _: i32) bool {
+        unreachable;
+    }
+    pub fn alpn(_: *const TlsConn) ?[]const u8 {
         unreachable;
     }
 };
