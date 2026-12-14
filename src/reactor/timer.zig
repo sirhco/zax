@@ -74,7 +74,8 @@ pub const TimerWheel = struct {
     /// Insert (or re-insert) `slot` with the given `deadline_ns`.
     /// If the slot is already tracked it is moved to the correct bucket for the
     /// new deadline, so callers may call `insert` directly to update a deadline
-    /// without a preceding `remove`.
+    /// without a preceding `remove`. A deadline that has passed expires at the
+    /// next `advance`.
     pub fn insert(self: *TimerWheel, slot: usize, deadline_ns: i96) void {
         // Remove from old bucket if already present.
         if (self.map.get(slot)) |old| {
@@ -83,7 +84,8 @@ pub const TimerWheel = struct {
             if (old.deadline_ns == self.min_deadline_ns) self.min_dirty = true;
         }
 
-        const bucket = self.bucketFor(deadline_ns);
+        // Buckets before `last_tick` are not scanned again until the wheel has turned.
+        const bucket = self.bucketFor(@max(deadline_ns, self.last_tick * self.tick_ns));
         self.buckets[bucket].append(self.gpa, slot) catch @panic("OOM in TimerWheel.insert");
         self.map.put(self.gpa, slot, .{ .bucket = bucket, .deadline_ns = deadline_ns }) catch
             @panic("OOM in TimerWheel.insert");
@@ -406,4 +408,22 @@ test "cached min: empty wheel returns -1 and cache resets" {
     // A fresh insert after empty must work correctly.
     tw.insert(1, 4_000_000);
     try testing.expectEqual(@as(i32, 4), tw.nextDeadlineMs(0));
+}
+
+test "insert: a deadline that has passed expires at the next advance" {
+    var tw = try TimerWheel.init(testing.allocator, 1, 64);
+    defer tw.deinit();
+    const Seen = struct {
+        var n: usize = 0;
+        fn expired(_: usize) void {
+            n += 1;
+        }
+    };
+    Seen.n = 0;
+    tw.advance(20 * std.time.ns_per_ms, Seen.expired);
+    tw.insert(1, 3 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(i32, 0), tw.nextDeadlineMs(20 * std.time.ns_per_ms));
+    tw.advance(20 * std.time.ns_per_ms, Seen.expired);
+    try testing.expectEqual(@as(usize, 1), Seen.n);
+    try testing.expectEqual(@as(i32, -1), tw.nextDeadlineMs(20 * std.time.ns_per_ms));
 }
