@@ -6,6 +6,18 @@ All notable changes to zax are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.29.1] - 2026-12-14
+
+### Fixed
+
+- **`requestShutdown` could hang or crash the server on the threaded backend** (`serve`, `serveTls`, `acceptLoop`) when it came just as the server was about to wait for the next connection. On macOS both threads could hang for good, in release builds too, until the process was killed. In Debug builds it could panic, on Linux as well. The evented backend was not affected.
+
+### Changed
+
+- The listening socket is now closed by `acceptLoop`, no longer by `requestShutdown`, so the port closes just after `requestShutdown` returns. If `acceptLoop` has not started yet, `requestShutdown` still closes it.
+- `acceptLoop` always closes the listening socket before it returns, also when it was canceled. If you cancel it and then close `app.server` yourself, remove that close.
+- `acceptLoop` accepts in a task of its own, which is one more thread per server with `Io.Threaded`. If the `Io` cannot run one, an idle server takes up to 100 ms to notice a shutdown.
+
 ## [0.29.0] - 2026-12-14
 
 ### Added

@@ -11,9 +11,9 @@
 //! request. The read buffer is stack-local; parsed request slices point into it
 //! (zero-copy) and stay valid for the request's lifetime.
 //!
-//! Shutdown: `requestShutdown` closes the listening socket — the documented way
-//! to make a blocking `accept` return — so the loop exits, then `group.await`
-//! drains in-flight connections before returning.
+//! Shutdown: `requestShutdown` only signals. `acceptLoop` cancels the task that
+//! accepts, closes the listening socket once nobody uses it, and then
+//! `group.await` drains in-flight connections before it returns.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -262,8 +262,12 @@ pub fn App(comptime AppState: type) type {
         on_error: ?ErrorHandler = null,
         server: ?net.Server = null,
         shutting_down: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        /// `server` has a socket that `requestShutdown` must close.
-        listening: std.atomic.Value(bool) = .init(false),
+        /// Who closes the socket in `server`: `requestShutdown` while it is `.bound`,
+        /// `acceptLoop` once it is `.accepting`.
+        listener: std.atomic.Value(enum(u8) { none, bound, accepting, closed }) = .init(.none),
+        /// Ends `acceptLoop`. `requestShutdown` sets it last: the App may be gone
+        /// right after.
+        stop: Io.Event = .unset,
         rid_counter: Counter = .{},
         /// Pointers to live evented workers — set by `serveEvented` before threads
         /// start, cleared before the frame returns. `requestShutdown` wakes them.
@@ -442,24 +446,62 @@ pub fn App(comptime AppState: type) type {
         pub fn bind(self: *Self, io: Io, addr: net.IpAddress) net.IpAddress.ListenError!void {
             var a = addr;
             self.server = try a.listen(io, .{ .reuse_address = true });
-            self.listening.store(true, .release);
+            self.listener.store(.bound, .release);
         }
 
         /// Accept connections until shutdown, handling each in a concurrent Group
         /// task, then drain in-flight connections. Returns when fully drained.
         /// A failed accept does not end the loop: it is logged and retried.
+        /// Closes the listening socket in any case, also when canceled.
         pub fn acceptLoop(self: *Self, io: Io) void {
+            if (self.server == null) return;
+            // `.none`: a listener that somebody put into `server` without `bind`.
+            if (self.listener.cmpxchgStrong(.bound, .accepting, .acq_rel, .acquire) != null and
+                self.listener.cmpxchgStrong(.none, .accepting, .acq_rel, .acquire) != null)
+            {
+                // Shut down before we came. The App may be gone once we return, so
+                // let `requestShutdown` finish with it.
+                if (self.shutting_down.load(.acquire)) self.stop.waitUncancelable(io);
+                return;
+            }
             var conn_group: Io.Group = .init;
             var sem: Io.Semaphore = .{ .permits = self.opts.max_in_flight };
+            // Closing a socket does not reliably wake a thread that accepts on it; on macOS
+            // it can even hang both. So a task accepts, we cancel it, and then close.
+            if (io.concurrent(acceptConnections, .{ self, io, &conn_group, &sem, true })) |future| {
+                var acceptor = future;
+                self.stop.wait(io) catch {};
+                acceptor.cancel(io);
+            } else |_| self.acceptConnections(io, &conn_group, &sem, false);
+            self.listener.store(.closed, .release);
+            self.server.?.socket.close(io);
+            conn_group.await(io) catch {};
+
+            // Ended without a shutdown: the App can serve again. A shutdown that comes
+            // just now must not get lost, so look for one after the reset; both sides
+            // use a read-modify-write, so one of them sees the other.
+            if (!self.shutting_down.load(.acquire)) {
+                self.stop.reset();
+                if (self.shutting_down.cmpxchgStrong(false, false, .acq_rel, .acquire) != null) self.stop.set(io);
+            }
+        }
+
+        /// Accept until `stop` is set or this task is canceled.
+        fn acceptConnections(self: *Self, io: Io, conn_group: *Io.Group, sem: *Io.Semaphore, cancelable: bool) void {
+            defer self.stop.set(io);
+            const srv = &self.server.?;
             const cap = self.opts.max_in_flight != 0;
             const tls_pair: ?*tls_mod.CertKeyPair = if (self.tls_pair) |*p| p else null;
             var warn_at: i96 = std.math.minInt(i96); // when the next warning may be logged
-            while (!self.shutting_down.load(.acquire)) {
-                const srv = if (self.server) |*s| s else break;
-                if (cap) sem.waitUncancelable(io); // backpressure: block at cap
-                // Re-check after unblocking: shutdown may have fired while we waited.
-                if (cap and self.shutting_down.load(.acquire)) {
-                    sem.post(io);
+            while (!self.stop.isSet()) {
+                if (cap) sem.wait(io) catch break; // backpressure: block at cap
+                // Nobody can cancel us: look up now and then.
+                while (!cancelable and !self.stop.isSet()) {
+                    var fds = [1]std.posix.pollfd{.{ .fd = srv.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+                    if ((std.posix.poll(&fds, 100) catch 1) != 0) break;
+                }
+                if (self.stop.isSet()) {
+                    if (cap) sem.post(io);
                     break;
                 }
                 const stream = srv.accept(io) catch |err| {
@@ -472,7 +514,6 @@ pub fn App(comptime AppState: type) type {
                         // Out of fds or memory, usually: the connection stays in the
                         // backlog, so accepting again at once would spin.
                         else => {
-                            if (self.shutting_down.load(.acquire)) break;
                             const now = nowNs(io);
                             if (now >= warn_at) {
                                 std.log.warn("accept: {t}, retrying every {d} ms", .{ err, accept_retry_ms });
@@ -487,10 +528,14 @@ pub fn App(comptime AppState: type) type {
                 // than the CPU count by default) `async` runs the task right here,
                 // and a few idle connections would stop the server from accepting.
                 // That is still the fallback when no thread is to be had.
-                const args = .{ self, io, stream, if (cap) &sem else null, tls_pair };
-                conn_group.concurrent(io, handleConn, args) catch conn_group.async(io, handleConn, args);
+                const args = .{ self, io, stream, if (cap) sem else null, tls_pair };
+                conn_group.concurrent(io, handleConn, args) catch {
+                    // May run right here: the shutdown must not cancel a request.
+                    const old = io.swapCancelProtection(.blocked);
+                    defer _ = io.swapCancelProtection(old);
+                    conn_group.async(io, handleConn, args);
+                };
             }
-            conn_group.await(io) catch {};
         }
 
         /// Convenience: bind then run the accept loop on the current task.
@@ -766,22 +811,15 @@ pub fn App(comptime AppState: type) type {
             while (self.evented_wakers.load(.seq_cst) != 0) std.Thread.yield() catch {};
         }
 
-        /// Request a graceful shutdown: stop accepting (by closing the listening
-        /// socket, which unblocks `accept`) so `acceptLoop` exits and drains.
-        /// Safe to call from another task, and more than once. A SIGINT/SIGTERM handler would simply
+        /// Request a graceful shutdown: `acceptLoop` stops accepting, closes the
+        /// listening socket (just after this returns) and drains. Safe to call from
+        /// another task, and more than once. A SIGINT/SIGTERM handler would simply
         /// call this.
         pub fn requestShutdown(self: *Self, io: Io) void {
-            self.shutting_down.store(true, .release);
-            // Once only: after the close the fd may be somebody else's.
-            if (self.listening.swap(false, .acq_rel)) {
-                const s = &self.server.?;
-                // shutdown(SHUT_RDWR) before close so that any thread blocked
-                // in accept() returns EINVAL / SocketNotListening immediately
-                // on all platforms (on Linux, close() alone is not guaranteed
-                // to unblock a concurrent accept() in another thread).
-                io.vtable.netShutdown(io.userdata, s.socket.handle, .both) catch {};
-                s.socket.close(io);
-            }
+            _ = self.shutting_down.swap(true, .acq_rel);
+            // Bound, but nobody accepts. Otherwise the close is up to `acceptLoop`: a
+            // close next to an accept is an invalid fd there, or a hang on macOS.
+            if (self.listener.cmpxchgStrong(.bound, .closed, .acq_rel, .acquire) == null) self.server.?.socket.close(io);
             // Wake all evented workers so they break out of epoll_wait.
             {
                 _ = self.evented_wakers.fetchAdd(1, .seq_cst);
@@ -789,6 +827,7 @@ pub fn App(comptime AppState: type) type {
                 if (self.evented_workers.load(.seq_cst)) |ws| for (ws.*) |w| w.wake();
             }
             if (comptime build_options.trace_latency) global_trace.dump();
+            self.stop.set(io);
         }
 
         /// Serve a connection: a keep-alive loop of request/response cycles over
@@ -3258,7 +3297,6 @@ test "acceptLoop: a listening socket shut down elsewhere, or a cancelation, ends
         var app = try TestApp.init(testing.allocator, &db, .{});
         defer app.deinit();
         try app.bind(io, .{ .ip4 = .loopback(18470) });
-        defer app.server.?.socket.close(io);
         app.acceptLoop(io); // returns
         try testing.expectEqual(@as(usize, 1), failing.calls.load(.acquire));
     }
@@ -8111,14 +8149,176 @@ test "requestShutdown may be called more than once" {
     defer app.deinit();
     try app.get("/ping", pingHandler);
     var loop = startTestApp(io, &app, 18513);
-    // A shutdown that overtakes the first accept has a problem of its own.
-    var rb: [512]u8 = undefined;
-    _ = doRequest(io, 18513, "GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &rb);
-    Io.sleep(io, .fromMilliseconds(100), .awake) catch {};
     app.requestShutdown(io);
     app.requestShutdown(io);
     loop.await(io);
     app.requestShutdown(io);
+}
+
+/// An `Io` whose accept dawdles at the door until `go`, then tells whether the
+/// socket it was called with is still open.
+const DawdlingAccept = struct {
+    vtable: Io.VTable,
+    inner: Io,
+    entered: std.atomic.Value(bool) = .init(false),
+    go: std.atomic.Value(bool) = .init(false),
+    was_open: std.atomic.Value(bool) = .init(false),
+
+    var current: *DawdlingAccept = undefined;
+
+    fn init(inner: Io) DawdlingAccept {
+        var vt = inner.vtable.*;
+        vt.netAccept = accept;
+        return .{ .inner = inner, .vtable = vt };
+    }
+    /// `self` must stay put while the returned `Io` is in use.
+    fn io(self: *DawdlingAccept) Io {
+        current = self;
+        return .{ .userdata = self.inner.userdata, .vtable = &self.vtable };
+    }
+    fn accept(_: ?*anyopaque, fd: net.Socket.Handle, _: net.Server.AcceptOptions) net.Server.AcceptError!net.Socket {
+        const self = current;
+        self.entered.store(true, .release);
+        while (!self.go.load(.acquire)) std.Thread.yield() catch {};
+        var fds = [1]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        _ = std.posix.poll(&fds, 0) catch 0;
+        self.was_open.store(fds[0].revents & std.posix.POLL.NVAL == 0, .release);
+        return error.Canceled;
+    }
+};
+
+test "requestShutdown does not close a socket that an accept is about to use" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    var dawdling = DawdlingAccept.init(threaded.io());
+    const io = dawdling.io();
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, .{});
+    defer app.deinit();
+    var loop = startTestApp(io, &app, 18540);
+    while (!dawdling.entered.load(.acquire)) std.Thread.yield() catch {};
+    app.requestShutdown(io);
+    dawdling.go.store(true, .release);
+    loop.await(io);
+    try testing.expect(dawdling.was_open.load(.acquire));
+    try expectPortClosed(io, 18540);
+}
+
+fn expectPortClosed(io: Io, port: u16) !void {
+    var addr: net.IpAddress = .{ .ip4 = .loopback(port) };
+    const s = addr.connect(io, .{ .mode = .stream }) catch return;
+    s.close(io);
+    return error.PortStillOpen;
+}
+
+test "requestShutdown at any moment around the first accept" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "pong" };
+    for (0..1000) |i| {
+        var app = try TestApp.init(testing.allocator, &db, .{});
+        defer app.deinit();
+        var loop = startTestApp(io, &app, 18541);
+        for (0..i * 7) |_| std.atomic.spinLoopHint();
+        app.requestShutdown(io);
+        loop.await(io);
+    }
+    try expectPortClosed(io, 18541);
+}
+
+test "requestShutdown before acceptLoop closes the port, and acceptLoop returns" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, .{});
+    defer app.deinit();
+    try app.bind(io, .{ .ip4 = .loopback(18542) });
+    app.requestShutdown(io);
+    try expectPortClosed(io, 18542);
+    app.acceptLoop(io);
+    app.acceptLoop(io);
+}
+
+test "acceptLoop: canceled, it closes the port, and the App can serve again" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, .{});
+    defer app.deinit();
+    try app.get("/ping", pingHandler);
+    const req = "GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    var rb: [2048]u8 = undefined;
+    for (0..2) |_| {
+        var loop = startTestApp(io, &app, 18543);
+        try testing.expect(std.mem.endsWith(u8, doRequest(io, 18543, req, &rb), "pong"));
+        loop.cancel(io);
+        try expectPortClosed(io, 18543);
+        app.acceptLoop(io); // nothing to accept on: returns
+    }
+    var loop = startTestApp(io, &app, 18543);
+    try testing.expect(std.mem.endsWith(u8, doRequest(io, 18543, req, &rb), "pong"));
+    app.requestShutdown(io);
+    loop.await(io);
+}
+
+test "acceptLoop: serves a listener that was put into `server` without `bind`" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, .{});
+    defer app.deinit();
+    try app.get("/ping", pingHandler);
+    var addr: net.IpAddress = .{ .ip4 = .loopback(18544) };
+    app.server = try addr.listen(io, .{ .reuse_address = true });
+    var loop = io.async(TestApp.acceptLoop, .{ &app, io });
+    var rb: [2048]u8 = undefined;
+    const r = doRequest(io, 18544, "GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &rb);
+    try testing.expect(std.mem.endsWith(u8, r, "pong"));
+    app.requestShutdown(io);
+    loop.await(io);
+    try expectPortClosed(io, 18544);
+}
+
+test "requestShutdown at max_in_flight closes the port, and the request in progress ends normally" {
+    const Busy = struct {
+        var entered: std.atomic.Value(bool) = .init(false);
+        var go: std.atomic.Value(bool) = .init(false);
+        fn handler() Response {
+            entered.store(true, .release);
+            while (!go.load(.acquire)) std.Thread.yield() catch {};
+            return Response.text("done");
+        }
+        fn request(io: Io, buf: []u8) []const u8 {
+            return doRequest(io, 18545, "GET /busy HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", buf);
+        }
+    };
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, .{ .max_in_flight = 1 });
+    defer app.deinit();
+    try app.get("/busy", Busy.handler);
+    var loop = startTestApp(io, &app, 18545);
+    var rb: [2048]u8 = undefined;
+    var client = io.async(Busy.request, .{ io, &rb });
+    while (!Busy.entered.load(.acquire)) std.Thread.yield() catch {};
+    Io.sleep(io, .fromMilliseconds(20), .awake) catch {}; // now the loop waits for a slot
+    app.requestShutdown(io);
+    const closed = for (0..200) |_| {
+        Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+        expectPortClosed(io, 18545) catch continue;
+        break true;
+    } else false;
+    Busy.go.store(true, .release);
+    const r = client.await(io);
+    loop.await(io);
+    try testing.expect(closed);
+    try testing.expect(std.mem.endsWith(u8, r, "done"));
 }
 
 test "requestShutdown may be called more than once (evented)" {

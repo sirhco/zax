@@ -219,9 +219,8 @@ pub fn main(init: std.process.Init) !void {
 }
 
 /// Bind, spawn a concurrent shutdown timer, run acceptLoop, then await the timer.
-/// The timer calls app.requestShutdown(io) after run_secs seconds, which closes
-/// the listening socket so acceptLoop exits and (if trace_latency) dumps the
-/// phase summary before we return.
+/// The timer calls app.requestShutdown(io) after run_secs seconds, which ends
+/// acceptLoop and (if trace_latency) dumps the phase summary before we return.
 fn serveWithTimer(app: *Api, io: std.Io, port: u16, run_secs: u64) !void {
     try app.bind(io, .{ .ip4 = .loopback(port) });
 
@@ -229,7 +228,7 @@ fn serveWithTimer(app: *Api, io: std.Io, port: u16, run_secs: u64) !void {
     var ctx = ShutdownCtx{ .app = app, .io = io, .run_secs = run_secs };
     var timer_fut = io.async(ShutdownCtx.run, .{&ctx});
 
-    // acceptLoop blocks until requestShutdown closes the socket.
+    // acceptLoop blocks until requestShutdown.
     app.acceptLoop(io);
 
     // Reap the timer task (it has either already fired or will momentarily).

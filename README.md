@@ -634,9 +634,9 @@ first route, and a server that merges slashes resolves that to `admin/x`.
 - **`TCP_NODELAY` on every connection.** Nagle's algorithm is disabled so small
   responses are sent immediately instead of being held for the peer's delayed
   ACK (~40 ms) — standard for low-latency HTTP servers.
-- **Graceful drain.** `app.requestShutdown(io)` stops accepting (it closes the
-  listening socket, which unblocks `accept`) and the accept loop then awaits an
-  `Io.Group` of in-flight connections before returning.
+- **Graceful drain.** `app.requestShutdown(io)` tells the accept loop to stop. The
+  loop closes the listening socket and then awaits an `Io.Group` of in-flight
+  connections before returning.
 
 ## HTTPS
 
