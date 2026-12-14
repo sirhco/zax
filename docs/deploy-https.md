@@ -6,8 +6,8 @@ Zax offers two ways to serve HTTPS:
   nginx/Caddy/Cloudflare and serve plaintext HTTP/1.1 on localhost. This is the
   standard, audited pattern, gives you automatic certificates, HTTP/2 to
   clients, and works with both backends.
-- **Native TLS (`App.serveTls`).** Zax terminates TLS 1.3 itself on the
-  threaded backend, using the pure-Zig [ianic/tls.zig](https://github.com/ianic/tls.zig)
+- **Native TLS (`App.serveTls`, `App.serveEventedTls`).** Zax terminates
+  TLS 1.3 itself on either backend, using the pure-Zig [ianic/tls.zig](https://github.com/ianic/tls.zig)
   package pinned in `build.zig.zon` (Zig 0.17's std has a TLS client but no
   TLS server). Good for internal services, development, and single-binary
   deployments.
@@ -53,8 +53,7 @@ A failed or timed-out handshake closes the connection silently: no HTTP bytes,
 no access-log/observer record. Plaintext HTTP sent to a TLS port gets no
 response and is closed by that deadline.
 
-**Limits.** Threaded backend only (`serveEvented` has no TLS option); TLS 1.3
-only; one certificate (no SNI / multiple certificates); no client certificates
+**Limits.** TLS 1.3 only; one certificate (no SNI / multiple certificates); no client certificates
 (mTLS); no hot certificate reload (restart to rotate); no session resumption or
 0-RTT. Each TLS connection allocates about 33 KiB of extra buffers
 (`max_in_flight` bounds the total). Key-file permissions are not checked.
@@ -70,11 +69,35 @@ networked machine this is automatic; for offline builds run
 `zig build --fetch=all` once while online (plain `--fetch` skips it, because the
 package is optional).
 
+### On the evented backend
+
+```zig
+try app.serveEventedTls(init.io, .{ .ip4 = .unspecified(8443) }, .{
+    .cert = .{ .path = "/etc/zax/fullchain.pem" },
+    .key = .{ .path = "/etc/zax/privkey.pem" },
+}, .{}); // EventedOptions, as for serveEvented
+```
+
+Everything above applies, with these differences:
+
+- **Prefer an EC (P-256) key.** A worker computes the signature of a handshake itself,
+  and none of its other connections are served meanwhile: about 0.1 ms with EC P-256,
+  over 2 ms with RSA-2048 and more with larger RSA keys (measured on an Apple M-series
+  core). With RSA-2048, one worker manages some 400 new connections per second.
+- **Memory.** A connection borrows its 16 KiB buffers only while a record or a response
+  is under way, so an idle one costs little more than without TLS.
+- **What is not TLS,** such as plaintext HTTP sent to the port, is closed at once. A
+  client without TLS 1.3 gets a `protocol_version` alert.
+- **close_notify** is sent as far as the socket takes it at once. The worker does not
+  wait for a client that does not read.
+- **HTTP/2** is not available; ALPN offers `http/1.1` only.
+- There is no counterpart of `bindTls`.
+
 ### Leaving TLS out
 
-An app that never calls `serveTls` or `bindTls` can build zax without TLS. The
-tls.zig package is then neither fetched nor compiled, and calling either function
-is a compile error:
+An app that never calls `serveTls`, `bindTls` or `serveEventedTls` can build zax
+without TLS. The tls.zig package is then neither fetched nor compiled, and calling one
+of these functions is a compile error:
 
 ```zig
 // build.zig

@@ -661,10 +661,11 @@ with `.tls = false` ([details](docs/deploy-https.md#leaving-tls-out)).
 
 `serveTls` fails before binding if the files can't be read/parsed or the key
 doesn't match the certificate. Handlers see `ctx.secure == true` and
-`zax.Forwarded` reports `https`. Limits: threaded backend only (not
-`serveEvented`), TLS 1.3 only, one certificate (no SNI), no mTLS, no hot
+`zax.Forwarded` reports `https`. Limits: TLS 1.3 only, one certificate (no SNI), no mTLS, no hot
 reload, no 0-RTT/session resumption; ~33 KiB of extra buffers per TLS
-connection. **A reverse proxy (nginx/Caddy/Cloudflare) terminating TLS in front
+connection. `serveEventedTls(io, addr, tls, .{})` does the same on the evented
+backend, where idle connections need no such buffers; use an EC key there
+([why](docs/deploy-https.md#on-the-evented-backend)). **A reverse proxy (nginx/Caddy/Cloudflare) terminating TLS in front
 of plaintext `serve` is still the recommended production setup** — enable
 `.trust_forwarded = true` and read `zax.Forwarded` for the real
 scheme/host/IP. Both, plus an HTTP→HTTPS redirect recipe, are in
@@ -1018,7 +1019,7 @@ core protocol; cross-connection broadcast is a future addition.
 
 A focused HTTP/1.1 framework. **Shipped:** routing, comptime extractors,
 keep-alive, middleware, graceful drain, HTTPS via native TLS 1.3 (`serveTls`,
-threaded backend) or reverse-proxy termination (forwarded-header trust), request size limits, read/idle timeouts, and full
+`serveEventedTls`) or reverse-proxy termination (forwarded-header trust), request size limits, read/idle timeouts, and full
 standard HTTP status support (the `Status` enum covers all IANA-registered codes;
 `Response.fromCode(u16)` handles non-standard codes; the `zax.Error` set covers
 all common handler-facing statuses).
@@ -1033,7 +1034,7 @@ inbound chunked request-body decoding, and a not-ready backoff + idle cap — on
 both the threaded and evented backends, except that the evented backend buffers
 push streams and closes the connection after them.
 
-**Not yet built:** TLS and HTTP/2 on the evented backend (both are threaded-only). The evented reactor (`App.serveEvented`, epoll/kqueue) is
+**Not yet built:** HTTP/2 on the evented backend (it is threaded-only). The evented reactor (`App.serveEvented`, epoll/kqueue) is
 shipped and opt-in; the default backend remains `Io.Threaded`. (Zax's reactor is
 its own epoll/kqueue loop.)
 

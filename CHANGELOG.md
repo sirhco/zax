@@ -6,6 +6,17 @@ All notable changes to zax are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-14
+
+### Added
+
+- **HTTPS on the evented backend:** `app.serveEventedTls(io, addr, tls, opts)`, the counterpart of `serveTls`. TLS 1.3, HTTP/1.1, WebSocket (`wss://`), streams and files; handlers need no changes. Idle connections need no TLS buffers and no thread of their own. Prefer an EC key: an RSA handshake keeps its worker busy for over 2 ms. HTTP/2 is not available there. See [docs/deploy-https.md](docs/deploy-https.md#on-the-evented-backend).
+
+### Fixed
+
+- On the evented backend, a pull stream that was waiting for data used all of its worker's CPU time as soon as the client had sent anything more, such as the next request. Any client could do that on purpose.
+- Calling `requestShutdown` again while `serveEvented` was returning could crash.
+
 ## [0.27.1] - 2026-12-14
 
 ### Fixed

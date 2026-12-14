@@ -302,9 +302,9 @@ curl localhost:8080/greet/ada
 Two options. The recommended production setup is a reverse proxy that
 terminates TLS in front of plaintext `app.serve` on localhost; enable
 `.trust_forwarded = true` and read `zax.Forwarded`. Or let Zax terminate TLS 1.3
-itself (threaded backend) with
+itself with
 `app.serveTls(io, addr, .{ .cert = .{ .path = "cert.pem" }, .key = .{ .path = "key.pem" } })`
-(or `.pem = bytes` for either). See [`deploy-https.md`](deploy-https.md) for
+(or `.pem = bytes` for either), or `serveEventedTls` on the evented backend. See [`deploy-https.md`](deploy-https.md) for
 both, the limits of `serveTls`, and an HTTP→HTTPS redirect recipe.
 
 ## Next

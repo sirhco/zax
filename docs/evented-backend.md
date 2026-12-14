@@ -8,6 +8,8 @@ zax ships two server backends:
 - **`app.serveEvented(io, addr, opts)`** — **opt-in**: a non-blocking epoll/kqueue reactor with
   N shared-nothing workers and `SO_REUSEPORT`. Dramatically higher throughput and a flat tail
   under load. Linux (epoll) + macOS/BSD (kqueue).
+  With HTTPS: `app.serveEventedTls(io, addr, tls, opts)`
+  ([details](deploy-https.md#on-the-evented-backend)).
 
 Both run the *same* handlers, router, middleware, extractors, and observers — only the IO layer
 differs. Switching backends is one call; your application code doesn't change.
