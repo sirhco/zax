@@ -90,7 +90,8 @@ Everything above applies, with these differences:
   client without TLS 1.3 gets a `protocol_version` alert.
 - **close_notify** is sent as far as the socket takes it at once. The worker does not
   wait for a client that does not read.
-- **HTTP/2** is not available; ALPN offers `http/1.1` only.
+- **HTTP/2** works there too with the option `http2`; handlers then run one at a time per
+  worker ([details](http2.md#on-the-evented-backend)).
 - There is no counterpart of `bindTls`.
 
 ### Leaving TLS out

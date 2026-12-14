@@ -1,6 +1,6 @@
 # HTTP/2
 
-The threaded backend (`serve`, `serveTls`) speaks HTTP/2 when you turn it on:
+zax speaks HTTP/2 when you turn it on, on both backends and with or without TLS:
 
 ```zig
 var app = try zax.App(*const Db).init(init.gpa, &db, .{ .http2 = true });
@@ -13,7 +13,8 @@ var app = try zax.App(*const Db).init(init.gpa, &db, .{ .http2 = true });
   This is for proxies and internal services; browsers use HTTP/2 only over HTTPS. The
   old `Upgrade: h2c` is not supported, and such a request is answered over HTTP/1.1.
 
-`serveEvented` ignores the option.
+The evented backend (`serveEvented`, `serveEventedTls`) differs in a few points, see
+[below](#on-the-evented-backend).
 
 ## What changes for handlers
 
@@ -22,7 +23,8 @@ Nothing has to: routes, extractors, middleware, files, streams and SSE work the 
 - `req.version_major` is 2, and `version_minor` is 0.
 - `:authority` is available as the `host` header, and a cookie that came in several
   fields as one `cookie` header.
-- Requests of one connection run **at the same time**, each in a thread of its own.
+- On the threaded backend, requests of one connection run **at the same time**, each in
+  a thread of its own.
   With HTTP/1.1, requests of different connections already do, so state that is
   shared safely today still is.
 - `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding` and `upgrade`
@@ -57,7 +59,7 @@ need them.
 before the handler runs. A client that closes its sending side ends the connection,
 unanswered requests included; over HTTP/1.1 it still gets its answer.
 
-**Threads.** A connection uses two threads, and one more for every request that runs.
+**Threads** (threaded backend). A connection uses two threads, and one more for every request that runs.
 An answered request no longer counts towards the limit above while its observers and
 cleanup run, so a connection can use at most
 `2 + 2 * http2_max_concurrent_requests` threads, and normally stays near half of
@@ -71,6 +73,28 @@ connection that does not get its second one is closed.
 `requestShutdown` tells clients to send no more requests (GOAWAY) and finishes those
 that run. As with HTTP/1.1, a stream that never ends holds it up, and so does a client that
 stops reading if `read_timeout_ms` is 0.
+
+## On the evented backend
+
+Limits and timeouts are the same, and a connection needs no thread. These points differ:
+
+- **Handlers run one at a time per worker.** All requests of a connection go to the same
+  worker, so a handler that blocks holds up the client's other requests, and every other
+  connection of that worker. With HTTP/1.1 a browser spreads its requests over several
+  connections, and so over several workers. Use the threaded backend for handlers that
+  block.
+- Requests that wait for something else do not hold up others: a pull stream without data,
+  a client that takes no more of one response, an upload that is still coming in.
+- The output of a push `stream` or `sse` must fit into `write_buffer_size`, as over
+  HTTP/1.1 ([details](evented-backend.md#streaming)); otherwise the answer is a 500. Use
+  `streamPull` and `ssePull`.
+- `stream_repoll_ms` and `stream_idle_timeout_ms` come from `EventedOptions`.
+- `requestShutdown` does not wait: clients get a GOAWAY and what the network takes at
+  once, then the connections are closed.
+- An idle connection needs about 17 KB, or 20 to 32 KB with TLS (measured on Linux with the
+  default buffer sizes); after bursts of 100 requests it was 25 to 55 KB, however many there
+  were. One whose client does not keep up with its responses has an output buffer of 64 KB
+  as well.
 
 ## Observers
 
@@ -89,6 +113,15 @@ handler that returns a few bytes:
 | HTTP/2, 2 connections, 16 requests at a time | 67,000 |
 | HTTP/2, 8 connections, 32 requests at a time | 140,000 |
 
+That was the threaded backend. The evented backend does not change threads; on a smaller
+machine (2 cores, client included):
+
+| | threaded | evented |
+|---|---|---|
+| HTTP/2, 8 connections, 1 request at a time | 150,000 | 288,000 |
+| HTTP/2, 8 connections, 32 requests at a time | 299,000 | 1,480,000 |
+| the same two over TLS | 103,000 and 251,000 | 131,000 and 930,000 |
+
 Handing a request to another thread costs a few microseconds, which matters only for
 handlers as quick as this one. Large files are about as fast as with HTTP/1.1. What
 HTTP/2 gains is on slow networks: many requests share one connection and its TLS
@@ -97,7 +130,7 @@ better choice.
 
 ## Conformance
 
-Checked with [h2spec](https://github.com/summerwind/h2spec): over TLS 145 of 146 tests
+Checked with [h2spec](https://github.com/summerwind/h2spec), on both backends: over TLS 145 of 146 tests
 pass and one is skipped. Without TLS one more fails by design: a connection that
 starts with something else than HTTP/2 is an HTTP/1.1 connection there, and gets an
 HTTP/1.1 error (400) before it is closed.

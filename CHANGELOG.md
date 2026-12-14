@@ -6,6 +6,20 @@ All notable changes to zax are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-14
+
+### Added
+
+- **HTTP/2 on the evented backend** (`serveEvented`, `serveEventedTls`), over TLS (ALPN `h2`) and without it ("prior knowledge"), with the same limits as on the threaded backend. Handlers need no changes, and a connection needs no thread. Handlers still run one at a time per worker, and all requests of one HTTP/2 connection go to the same worker, so keep those that block on the threaded backend. See [docs/http2.md](docs/http2.md#on-the-evented-backend).
+
+### Changed
+
+- **`http2 = true` now applies to `serveEvented` and `serveEventedTls` too.** Until now they ignored it. It stays off by default.
+
+### Fixed
+
+- On the evented backend, large files and other bodies of known length kept a worker busy for up to 1 MiB at a time, so a few downloads over TLS made its other clients wait for tens of milliseconds. It is now 256 KiB.
+
 ## [0.28.0] - 2026-12-14
 
 ### Added

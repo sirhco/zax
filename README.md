@@ -673,17 +673,19 @@ scheme/host/IP. Both, plus an HTTP→HTTPS redirect recipe, are in
 
 ## HTTP/2
 
-Off by default; `.http2 = true` turns it on for the threaded backend:
+Off by default; `.http2 = true` turns it on, for both backends:
 
 ```zig
 var app = try zax.App(*const Db).init(init.gpa, &db, .{ .http2 = true });
 ```
 
-`serveTls` then offers HTTP/2 to clients that ask for it, and `serve` accepts it from
-clients that start with it (`curl --http2-prior-knowledge`). HTTP/1.1 keeps working on
-the same port. Handlers need no changes. Requests of one connection run at the same
-time, each in its own thread, at most `http2_max_concurrent_requests` (32). Not
-included: `serveEvented`, WebSocket over HTTP/2, trailers and so gRPC, server push.
+`serveTls` and `serveEventedTls` then offer HTTP/2 to clients that ask for it, and
+`serve` and `serveEvented` accept it from clients that start with it (`curl --http2-prior-knowledge`). HTTP/1.1 keeps working on
+the same port. Handlers need no changes. On the threaded backend, requests of one
+connection run at the same time, each in its own thread, at most
+`http2_max_concurrent_requests` (32); on the evented backend
+[one after the other](docs/http2.md#on-the-evented-backend), without a thread for any. Not
+included: WebSocket over HTTP/2, trailers and so gRPC, server push.
 Limits, threads and speed: [docs/http2.md](docs/http2.md).
 
 ## Run
@@ -1034,7 +1036,7 @@ inbound chunked request-body decoding, and a not-ready backoff + idle cap — on
 both the threaded and evented backends, except that the evented backend buffers
 push streams and closes the connection after them.
 
-**Not yet built:** HTTP/2 on the evented backend (it is threaded-only). The evented reactor (`App.serveEvented`, epoll/kqueue) is
+The evented reactor (`App.serveEvented`, epoll/kqueue) is
 shipped and opt-in; the default backend remains `Io.Threaded`. (Zax's reactor is
 its own epoll/kqueue loop.)
 

@@ -49,7 +49,7 @@ than `max_connections × buffer size`. `max_connections` is the cap, not an upfr
 
 The rest comes from the app's existing `Options` (buffer sizes, `keep_alive`,
 `max_keep_alive_requests`, `max_body_size`, `read_timeout_ms`, `idle_timeout_ms`, `tcp_nodelay`,
-`request_id`).
+`request_id`, `http2`). HTTP/2 is described in [http2.md](http2.md#on-the-evented-backend).
 
 `serveEvented` returns `error.EventedUnsupported` on platforms without a poller backend
 (Windows/WASM); use `serve` there.
@@ -115,7 +115,7 @@ via `EventedOptions`).
 
 A pull streamer with `length` set is sent with a `content-length` in pieces of up to
 64 KiB. `Files` uses this for files over 64 KiB (text: over 1 MiB). A worker sends at
-most 1 MiB of such a body before it turns to its other connections. Disk reads do
+most 256 KiB of such a body before it turns to its other connections. Disk reads do
 block the worker: they take microseconds from the page cache, but can take much longer
 from a slow or network disk. Serve large files that are rarely in memory with the
 threaded backend or a proxy.
