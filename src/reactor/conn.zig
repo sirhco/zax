@@ -135,7 +135,7 @@ pub const linger_timeout_ms: u32 = 2000;
 pub const linger_max_bytes: usize = 65536;
 
 /// Pieces of a body of known length that one `step` sends (64 KiB each).
-const max_pulls_per_step: usize = 16;
+const max_pulls_per_step: usize = 4;
 
 /// Sentinel deadline_ns meaning "no deadline set / deadline disabled".
 const no_deadline: i96 = std.math.maxInt(i96);
@@ -4062,7 +4062,7 @@ test "conn: a large body of known length is sent in turns, then the connection g
             s.largest = @max(s.largest, buf.len);
             return .{ .chunk = buf.len };
         }
-        const len = 2 * 1024 * 1024 + 5;
+        const len = 512 * 1024 + 5;
         fn over(node: *Cleanup.Node) void {
             const s: *@This() = @alignCast(@fieldParentPtr("node", node));
             s.cleaned = s.sent == len;
@@ -4096,12 +4096,12 @@ test "conn: a large body of known length is sent in turns, then the connection g
         try testing.expectEqual(StepResult.want_write, r);
         turns += 1;
     }
-    try testing.expectEqual(@as(usize, 3), turns); // the full socket, then two turns of 1 MiB
+    try testing.expectEqual(@as(usize, 3), turns); // the full socket, then two turns of 256 KiB
     try testing.expectEqual(@as(usize, response_mod.PullStreamer.sized_chunk), body.largest);
     try testing.expectEqual(@as(usize, Body.len), body.sent);
     const out = ft.written.items;
     const head_end = std.mem.indexOf(u8, out, "\r\n\r\n").? + 4;
-    try testing.expect(std.mem.indexOf(u8, out[0..head_end], "content-length: 2097157\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out[0..head_end], "content-length: 524293\r\n") != null);
     try testing.expect(std.mem.indexOf(u8, out[0..head_end], "connection: keep-alive\r\n") != null);
     for (out[head_end..][0..Body.len], 0..) |b, i| try testing.expectEqual(@as(u8, @truncate(i / 1000)), b);
     try testing.expect(std.mem.startsWith(u8, out[head_end + Body.len ..], "HTTP/1.1 200 OK\r\n"));
