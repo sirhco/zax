@@ -285,7 +285,7 @@ test "decodeInPlace: too_large" {
 }
 
 test "decodeInPlace: oversized chunk size does not overflow" {
-    var buf = "fffffffffffffffe\r\nhi\r\n0\r\n\r\n".*;
+    var buf = std.fmt.comptimePrint("{x}\r\nhi\r\n0\r\n\r\n", .{std.math.maxInt(usize) - 1}).*;
     // Must NOT panic; size far exceeds buffer → incomplete, never a crash.
     const r = decodeInPlace(&buf, 0);
     try std.testing.expect(r == .incomplete);

@@ -15,6 +15,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const net = std.Io.net;
 const tls = @import("tls");
+const SockWriter = @import("sock_writer.zig").SockWriter;
 const Certificate = std.crypto.Certificate;
 const EcdsaP256Sha256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 const EcdsaP384Sha384 = std.crypto.sign.ecdsa.EcdsaP384Sha384;
@@ -522,21 +523,22 @@ pub const SocketReader = struct {
 pub const TlsConn = struct {
     rng_src: std.Random.IoSource,
     reader: SocketReader,
-    sock_writer: net.Stream.Writer,
+    sock_writer: SockWriter,
     plain_buf: []u8,
     conn: tls.Connection = undefined,
     pw: tls.Connection.Writer = undefined,
     established: bool = false,
 
     /// `in_buf` >= `input_buffer_len`, `out_buf` >= `output_buffer_len`;
-    /// `plain_buf` buffers plaintext before encryption (the app's write buffer).
-    pub fn init(io: Io, stream: net.Stream, in_buf: []u8, out_buf: []u8, plain_buf: []u8) TlsConn {
+    /// `plain_buf` buffers plaintext before encryption (the app's write buffer);
+    /// `write_limit_ms`: see `SockWriter`.
+    pub fn init(io: Io, stream: net.Stream, in_buf: []u8, out_buf: []u8, plain_buf: []u8, write_limit_ms: u32) TlsConn {
         std.debug.assert(in_buf.len >= input_buffer_len);
         std.debug.assert(out_buf.len >= output_buffer_len);
         return .{
             .rng_src = .{ .io = io },
             .reader = .init(io, stream.socket, in_buf),
-            .sock_writer = stream.writer(io, out_buf),
+            .sock_writer = .init(io, stream, out_buf, write_limit_ms),
             .plain_buf = plain_buf,
         };
     }

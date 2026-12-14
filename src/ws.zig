@@ -77,7 +77,8 @@ pub fn parseFrame(buf: []u8) ParseError!Parsed {
         off += 2;
     } else if (len7 == 127) {
         if (buf.len - off < 8) return error.Incomplete;
-        len = std.mem.readInt(u64, buf[off..][0..8], .big);
+        // Saturates where usize is smaller; no buffer holds that much either.
+        len = std.math.lossyCast(usize, std.mem.readInt(u64, buf[off..][0..8], .big));
         off += 8;
     }
 

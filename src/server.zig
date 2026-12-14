@@ -43,6 +43,8 @@ const observe_mod = @import("observe.zig");
 const ws_mod = @import("ws.zig");
 const tls_mod = if (build_options.tls) @import("tls.zig") else @import("no_tls.zig");
 const h2 = @import("h2.zig");
+const Counter = @import("counter.zig").Counter;
+const sock_writer = @import("sock_writer.zig");
 
 // ---------------------------------------------------------------------------
 // Compile-time-gated latency tracer.
@@ -258,7 +260,9 @@ pub fn App(comptime AppState: type) type {
         on_error: ?ErrorHandler = null,
         server: ?net.Server = null,
         shutting_down: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        rid_counter: std.atomic.Value(u64) = .init(0),
+        /// `server` has a socket that `requestShutdown` must close.
+        listening: std.atomic.Value(bool) = .init(false),
+        rid_counter: Counter = .{},
         /// Pointers to live evented workers — set by `serveEvented` before threads
         /// start, cleared before the frame returns. `requestShutdown` wakes them.
         evented_workers: ?[]*worker_mod.Worker = null,
@@ -433,6 +437,7 @@ pub fn App(comptime AppState: type) type {
         pub fn bind(self: *Self, io: Io, addr: net.IpAddress) net.IpAddress.ListenError!void {
             var a = addr;
             self.server = try a.listen(io, .{ .reuse_address = true });
+            self.listening.store(true, .release);
         }
 
         /// Accept connections until shutdown, handling each in a concurrent Group
@@ -723,11 +728,13 @@ pub fn App(comptime AppState: type) type {
 
         /// Request a graceful shutdown: stop accepting (by closing the listening
         /// socket, which unblocks `accept`) so `acceptLoop` exits and drains.
-        /// Safe to call from another task. A SIGINT/SIGTERM handler would simply
+        /// Safe to call from another task, and more than once. A SIGINT/SIGTERM handler would simply
         /// call this.
         pub fn requestShutdown(self: *Self, io: Io) void {
             self.shutting_down.store(true, .release);
-            if (self.server) |*s| {
+            // Once only: after the close the fd may be somebody else's.
+            if (self.listening.swap(false, .acq_rel)) {
+                const s = &self.server.?;
                 // shutdown(SHUT_RDWR) before close so that any thread blocked
                 // in accept() returns EINVAL / SocketNotListening immediately
                 // on all platforms (on Linux, close() alone is not guaranteed
@@ -764,7 +771,8 @@ pub fn App(comptime AppState: type) type {
             defer cleanup.run();
 
             var cr = ConnReader{ .src = .{ .plain = stream.socket }, .io = io, .buf = read_buf };
-            var sw = stream.writer(io, write_buf);
+            // A client that stops reading is cut off after `read_timeout_ms`.
+            var sw = sock_writer.SockWriter.init(io, stream, write_buf, self.opts.read_timeout_ms);
             var w: *Io.Writer = &sw.interface;
 
             // Native TLS (serveTls): handshake under one absolute deadline, then
@@ -786,7 +794,7 @@ pub fn App(comptime AppState: type) type {
             if (tls_pair) |pair| {
                 tls_in = self.gpa.alloc(u8, tls_mod.input_buffer_len) catch return;
                 tls_out = self.gpa.alloc(u8, tls_mod.output_buffer_len) catch return;
-                tc = tls_mod.TlsConn.init(io, stream, tls_in, tls_out, write_buf);
+                tc = tls_mod.TlsConn.init(io, stream, tls_in, tls_out, write_buf, self.opts.read_timeout_ms);
                 const hs_deadline = tls_mod.handshakeTimeout(self.opts.read_timeout_ms, self.opts.idle_timeout_ms).toDeadline(io);
                 // Failed/timed-out handshake: close silently (no HTTP bytes, no observers).
                 tc.handshake(io, pair, hs_deadline, self.opts.http2) catch return;
@@ -882,6 +890,8 @@ pub fn App(comptime AppState: type) type {
                         const vt = ws_mod.WsConn.VTable{ .send = sendFn, .close = closeFn };
                         fn sendFn(ctx: *anyopaque, opcode: ws_mod.Opcode, payload: []const u8) ws_mod.SendError!void {
                             const s: *@This() = @ptrCast(@alignCast(ctx));
+                            // Nothing more gets through: end the connection.
+                            errdefer s.closed = true;
                             ws_mod.writeFrame(s.writer, opcode, payload) catch return error.WriteFailed;
                             s.writer.flush() catch return error.WriteFailed;
                         }
@@ -1084,7 +1094,7 @@ pub fn App(comptime AppState: type) type {
             if (req.header("x-request-id")) |h| {
                 if (validRid(h)) return h;
             }
-            const n = self.rid_counter.fetchAdd(1, .monotonic);
+            const n = self.rid_counter.add(1);
             return std.fmt.allocPrint(arena, "{x:0>16}", .{n}) catch "";
         }
 
@@ -1335,8 +1345,7 @@ fn setNoDelay(handle: net.Socket.Handle) void {
 /// genuine stall (e.g. a CI-runner-specific deadlock) — turning a 6-hour CI
 /// hang into a fast, named test failure. Best-effort; test-only.
 fn armRecvTimeout(handle: net.Socket.Handle) void {
-    const tv = std.posix.timeval{ .sec = 30, .usec = 0 };
-    std.posix.setsockopt(handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+    sock_writer.setTimeout(handle, .receive, 30_000);
 }
 
 fn nowNs(io: Io) i96 {
@@ -6046,8 +6055,7 @@ fn semExchangeFin(port: u16, raw: []const u8, buf: []u8) []u8 {
 }
 
 fn semRecvTimeoutMs(fd: i32, ms: u32) void {
-    const tv = std.posix.timeval{ .sec = @intCast(ms / 1000), .usec = @intCast((ms % 1000) * 1000) };
-    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+    sock_writer.setTimeout(fd, .receive, ms);
 }
 
 /// Read until `want` bytes, EOF, an error or the socket's receive timeout.
@@ -7894,4 +7902,151 @@ test "streaming: a pull stream's data does not wait for more to come (threaded)"
         if (std.mem.indexOf(u8, r.interface.buffered(), "first") != null) LiveParts.first_seen.store(true, .release);
     }
     try testing.expect(std.mem.indexOf(u8, r.interface.buffered(), "second") != null);
+}
+
+// ---------------------------------------------------------------------------
+// A client that stops reading (threaded; the evented backend has its own limit).
+// ---------------------------------------------------------------------------
+
+/// More than the socket buffers of both ends hold.
+var stall_body: [32 << 20]u8 = @splat(0);
+
+fn stallHandler() Response {
+    return Response.text(&stall_body);
+}
+
+fn stallSend(s: net.Stream, io: Io, raw: []const u8) !void {
+    var w = s.writer(io, &.{});
+    try w.interface.writeAll(raw);
+}
+
+fn stallWsOpen(conn: *ws_mod.WsConn) void {
+    conn.send(.text, &stall_body) catch {};
+}
+fn stallWsHandler(sock: @import("extract/websocket.zig").WebSocket) Response {
+    return sock.onUpgrade(.{ .on_open = stallWsOpen, .on_message = wsEchoOnMessage });
+}
+
+const stall_get = "GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n";
+const stall_ws = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+    "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+
+const StallRescue = struct {
+    done: std.atomic.Value(bool) = .init(false),
+
+    /// Ends the connection after 8 s, so that a failing test does not hang.
+    fn run(self: *StallRescue, io: Io, s: net.Stream) void {
+        for (0..400) |_| {
+            if (self.done.load(.acquire)) return;
+            Io.sleep(io, .fromMilliseconds(20), .awake) catch return;
+        }
+        s.shutdown(io, .both) catch {};
+    }
+};
+
+/// The time a shutdown takes while a client asked for a large body and reads nothing.
+fn stalledShutdownMs(port: u16, comptime secure: bool, raw: []const u8) !i96 {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "" };
+    var app = try TestApp.init(testing.allocator, &db, .{ .read_timeout_ms = 1500 }); // the TLS handshake must fit, too
+    defer app.deinit();
+    try app.get("/big", stallHandler);
+    try app.get("/ws", stallWsHandler);
+    var loop = if (secure) try startTlsTestApp(io, &app, port, tls_fx.ec_pem) else startTestApp(io, &app, port);
+    var tc: if (secure) ?*TlsTestClient else void = if (secure) null else {};
+    const s = blk: {
+        errdefer {
+            app.requestShutdown(io);
+            loop.await(io);
+        }
+        if (secure) {
+            tc = try TlsTestClient.connect(io, port, .{});
+            try tc.?.send(raw);
+            break :blk tc.?.stream;
+        }
+        var addr: net.IpAddress = .{ .ip4 = .loopback(port) };
+        const plain = try addr.connect(io, .{ .mode = .stream });
+        try stallSend(plain, io, raw);
+        break :blk plain;
+    };
+    defer if (secure) tc.?.deinit(io) else s.close(io);
+    Io.sleep(io, .fromMilliseconds(200), .awake) catch {};
+    var rescue: StallRescue = .{};
+    var rescue_fut = try io.concurrent(StallRescue.run, .{ &rescue, io, s });
+    const t0 = nowNs(io);
+    app.requestShutdown(io);
+    loop.await(io);
+    const took = @divTrunc(nowNs(io) - t0, std.time.ns_per_ms);
+    rescue.done.store(true, .release);
+    rescue_fut.await(io);
+    return took;
+}
+
+test "a client that stops reading is cut off after read_timeout_ms (threaded)" {
+    try testing.expect(try stalledShutdownMs(18510, false, stall_get) < 4000);
+}
+
+test "tls: a client that stops reading is cut off after read_timeout_ms" {
+    if (!build_options.tls) return error.SkipZigTest;
+    try testing.expect(try stalledShutdownMs(18511, true, stall_get) < 4000);
+}
+
+test "ws: a client that stops reading is cut off after read_timeout_ms (threaded)" {
+    try testing.expect(try stalledShutdownMs(18514, false, stall_ws) < 4000);
+}
+
+test "a client that reads slowly gets everything, however long it takes (threaded)" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "" };
+    var app = try TestApp.init(testing.allocator, &db, .{ .read_timeout_ms = 400 });
+    defer app.deinit();
+    try app.get("/big", stallHandler);
+    const port: u16 = 18512;
+    var loop = startTestApp(io, &app, port);
+    defer {
+        app.requestShutdown(io);
+        loop.await(io);
+    }
+    var addr: net.IpAddress = .{ .ip4 = .loopback(port) };
+    const s = try addr.connect(io, .{ .mode = .stream });
+    defer s.close(io);
+    armRecvTimeout(s.socket.handle);
+    try stallSend(s, io, "GET /big HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    const rb = try testing.allocator.alloc(u8, 256 << 10);
+    defer testing.allocator.free(rb);
+    const t0 = nowNs(io);
+    var r = s.reader(io, &.{});
+    var total: usize = 0;
+    while (true) {
+        const n = r.interface.readSliceShort(rb) catch break;
+        total += n;
+        if (n < rb.len) break;
+        Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    try testing.expect(total > stall_body.len);
+    // Longer than the limit, or this shows nothing.
+    try testing.expect(nowNs(io) - t0 > 800 * std.time.ns_per_ms);
+}
+
+test "requestShutdown may be called more than once" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, .{});
+    defer app.deinit();
+    try app.get("/ping", pingHandler);
+    var loop = startTestApp(io, &app, 18513);
+    // A shutdown that overtakes the first accept has a problem of its own.
+    var rb: [512]u8 = undefined;
+    _ = doRequest(io, 18513, "GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &rb);
+    Io.sleep(io, .fromMilliseconds(100), .awake) catch {};
+    app.requestShutdown(io);
+    app.requestShutdown(io);
+    loop.await(io);
+    app.requestShutdown(io);
 }

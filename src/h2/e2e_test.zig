@@ -174,8 +174,7 @@ const Plain = struct {
         var addr: net.IpAddress = .{ .ip4 = .loopback(port) };
         p.* = .{ .io = io, .stream = try addr.connect(io, .{ .mode = .stream }), .sr = undefined, .sw = undefined, .c = undefined };
         // A server that does not answer fails the test instead of hanging it.
-        const tv = std.posix.timeval{ .sec = 20, .usec = 0 };
-        std.posix.setsockopt(p.stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+        @import("../sock_writer.zig").setTimeout(p.stream.socket.handle, .receive, 20_000);
         p.sr = p.stream.reader(io, &p.rb);
         p.sw = p.stream.writer(io, &p.wb);
         p.c = .{ .r = &p.sr.interface, .w = &p.sw.interface };

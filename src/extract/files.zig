@@ -344,7 +344,7 @@ test "Files: a modification time in the future is sent as now" {
     {
         var f = try tmp.dir.createFile(io, "f", .{});
         defer f.close(io);
-        try f.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 4102444800 * std.time.ns_per_s } } });
+        try f.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 2145916800 * std.time.ns_per_s } } });
     }
     const path = try std.fmt.allocPrint(arena.allocator(), ".zig-cache/tmp/{s}/f", .{tmp.sub_path});
     const req = Request{ .method = .GET, .target = "/", .path = "/", .query = "", .version_minor = 1, .headers = &.{}, .body = "" };

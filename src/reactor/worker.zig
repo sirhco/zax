@@ -1598,8 +1598,7 @@ fn testRequestThenFin(disp: Dispatcher, raw: []const u8, buf: []u8) !struct { go
     } else {
         _ = std.c.shutdown(cfd, std.c.SHUT.WR);
     }
-    const tv = std.posix.timeval{ .sec = 5, .usec = 0 };
-    std.posix.setsockopt(cfd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+    @import("../sock_writer.zig").setTimeout(cfd, .receive, 5_000);
 
     const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
 

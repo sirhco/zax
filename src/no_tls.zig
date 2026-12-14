@@ -22,7 +22,7 @@ pub fn handshakeTimeout(_: u32, _: u32) Io.Timeout {
 }
 
 pub const TlsConn = struct {
-    pub fn init(_: Io, _: Io.net.Stream, _: []u8, _: []u8, _: []u8) TlsConn {
+    pub fn init(_: Io, _: Io.net.Stream, _: []u8, _: []u8, _: []u8, _: u32) TlsConn {
         unreachable;
     }
     pub fn handshake(_: *TlsConn, _: Io, _: *CertKeyPair, _: Io.Timeout, _: bool) !void {

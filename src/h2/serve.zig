@@ -11,6 +11,7 @@ const frame = @import("frame.zig");
 const hpack = @import("hpack.zig");
 const session = @import("session.zig");
 const response = @import("../http/response.zig");
+const sock_writer = @import("../sock_writer.zig");
 const Stream = session.Stream;
 const Flags = frame.Flags;
 const FrameHeader = frame.FrameHeader;
@@ -149,7 +150,7 @@ pub const Conn = struct {
                 if (limit != 0) if (self.writing_since) |since| {
                     // The kernel may take nothing for long while the client reads what is
                     // on its way.
-                    const unsent = unsentBytes(self.stream.socket.handle);
+                    const unsent = sock_writer.unsentBytes(self.stream.socket.handle);
                     if (taken.since != since or unsent < taken.unsent) taken = .{ .since = since, .unsent = unsent, .at = t };
                     if (t - taken.at >= limit) return .dead;
                     wake = @min(wake, taken.at + limit);
@@ -366,20 +367,6 @@ pub const Conn = struct {
         return st.aborted;
     }
 };
-
-/// What the socket was given and the client has not received; 0 where that is unknown.
-fn unsentBytes(fd: Io.net.Socket.Handle) c_int {
-    var n: c_int = 0;
-    switch (builtin.os.tag) {
-        .linux => _ = std.os.linux.ioctl(fd, std.os.linux.SIOCOUTQ, @intFromPtr(&n)),
-        .macos, .ios, .tvos, .watchos, .visionos => {
-            var len: std.c.socklen_t = @sizeOf(c_int);
-            _ = std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.NWRITE, &n, &len);
-        },
-        else => {},
-    }
-    return n;
-}
 
 /// The header block of `resp` (arena-allocated) as `p` dictates: what
 /// `Response.writeHeadPlanned` writes, without the fields that HTTP/2 forbids.

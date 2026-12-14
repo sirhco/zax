@@ -6,6 +6,15 @@ All notable changes to zax are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.27.1] - 2026-12-14
+
+### Fixed
+
+- **A client that stopped reading could hold its connection forever on the threaded backend** (`serve`, `serveTls`; HTTP/1.1 and WebSocket), and `requestShutdown` with it. A write now fails once the client has taken nothing for `read_timeout_ms` (30 s by default, `0` = no limit), and the connection is closed. A slow client that keeps reading is not affected, unless it reads so little that nothing new gets through for that long (a few KB/s with large buffers). The evented backend and HTTP/2 already had a limit. No limit on Windows.
+- Calling `requestShutdown` more than once panicked in Debug, and in release builds closed a file descriptor that may have belonged to something else by then.
+- `etag` outside `cors`: its 304 lacked `access-control-allow-origin` and the other CORS headers, so browsers could refuse the response. It also keeps `content-location`, `expires` and every `vary` header now, not just the first.
+- zax compiles for 32-bit targets.
+
 ## [0.27.0] - 2026-12-13
 
 ### Added

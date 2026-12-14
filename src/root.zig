@@ -126,5 +126,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = tls_mod;
     _ = @import("h2.zig");
+    _ = @import("counter.zig");
+    _ = @import("sock_writer.zig");
     _ = @import("test_util.zig");
 }

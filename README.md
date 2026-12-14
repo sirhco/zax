@@ -432,8 +432,8 @@ try app.use(zax.etag(App.Context, .{}));
   strong `"abc"` matches a weak `W/"abc"` and vice versa.  The wildcard `*`
   matches any tag.  Comma-separated lists are supported.  On a match the
   middleware returns `304 Not Modified` with an empty body; the `etag`,
-  `cache-control`, and `vary` headers from the original response are preserved
-  on the 304.
+  `cache-control`, `content-location`, `expires`, `vary` and CORS
+  (`access-control-*`) headers from the original response are preserved on the 304.
 - **Handler-set ETag respected:** if the handler already set an `etag` response
   header, that value is used for both the `ETag` response header and the
   `If-None-Match` comparison — the body is not re-hashed.
@@ -882,7 +882,7 @@ Configurable via `ServerOptions`:
 |---|---|---|
 | `max_body_size` | `0` (buffer-bound) | Content-Length over the limit → `413` |
 | `write_buffer_size` | `8192` | response buffer per connection; at least 512 bytes are used, smaller values are raised to that |
-| `read_timeout_ms` | `30000` | full head+body must arrive within this once started → `408` |
+| `read_timeout_ms` | `30000` | full head+body must arrive within this once started → `408`; also how long a response, stream or WebSocket message may be stuck because the client stopped reading → connection closed |
 | `idle_timeout_ms` | `60000` | max wait for a request's first byte, on a new or keep-alive connection → connection closed silently |
 | `max_in_flight` | `0` (unbounded) | threaded backend: open connections served at once; further ones wait in the accept backlog |
 

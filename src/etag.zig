@@ -52,11 +52,18 @@ fn hdr(r: Response, name: []const u8) ?[]const u8 {
     return null;
 }
 
+/// Whether a 304 repeats this header of the 200: what RFC 9110 §15.4.5 asks for, and
+/// CORS, which browsers check on the 304 itself.
+fn kept(name: []const u8) bool {
+    for ([_][]const u8{ "cache-control", "content-location", "expires", "vary" }) |k| if (std.ascii.eqlIgnoreCase(name, k)) return true;
+    return std.ascii.startsWithIgnoreCase(name, "access-control-");
+}
+
 /// ETag middleware factory. Returns a `Chain(Ctx).Middleware` that:
 ///   - skips streamed / upgrade / non-GET-HEAD / non-200 responses
 ///   - computes (or reuses handler-set) ETag and adds it to the response
-///   - returns 304 Not Modified when If-None-Match matches, preserving
-///     cache-control and vary headers from the original response.
+///   - returns 304 Not Modified when If-None-Match matches, with those headers
+///     of the original response that `kept` names.
 pub fn etag(comptime Ctx: type, comptime config: Etag) middleware.Chain(Ctx).Middleware {
     const Next = middleware.Chain(Ctx).Next;
     const Impl = struct {
@@ -77,8 +84,9 @@ pub fn etag(comptime Ctx: type, comptime config: Etag) middleware.Chain(Ctx).Mid
                     nm.keep_alive = r.keep_alive;
                     nm.content_type = r.contentType(); // not sent; `compress` looks at it
                     nm = try nm.withHeader(ctx.arena, "etag", tag);
-                    if (hdr(r, "cache-control")) |v| nm = try nm.withHeader(ctx.arena, "cache-control", v);
-                    if (hdr(r, "vary")) |v| nm = try nm.withHeader(ctx.arena, "vary", v);
+                    for (r.headers) |h| if (kept(h.name)) {
+                        nm = try nm.withHeader(ctx.arena, h.name, h.value);
+                    };
                     return nm;
                 }
             }
@@ -313,6 +321,35 @@ test "etag: 304 preserves cache-control and vary" {
     try testing.expectEqual(@as(u16, 304), @backingInt(r2.status));
     try testing.expectEqualStrings("max-age=3600", hdr(r2, "cache-control").?);
     try testing.expectEqualStrings("accept-encoding", hdr(r2, "vary").?);
+}
+
+test "etag: a 304 keeps the headers of an inner cors, and every vary" {
+    const Cors = @import("cors.zig");
+    const C = middleware.Chain(TestCtx);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const H = struct {
+        fn run(ctx: *const TestCtx) anyerror!Response {
+            var r = Response.text("hi");
+            r = try r.withHeader(ctx.arena, "vary", "accept-encoding");
+            r = try r.withHeader(ctx.arena, "expires", "Thu, 01 Jan 2032 00:00:00 GMT");
+            return r.withHeader(ctx.arena, "x-other", "1");
+        }
+    };
+    const mws = [_]C.Middleware{ etag(TestCtx, .{}), Cors.cors(TestCtx, .{ .origins = .{ .list = &.{"https://a.com"} }, .credentials = true, .expose_headers = "x-y" }) };
+    const req = fakeReq(.GET, &.{ .{ .name = "origin", .value = "https://a.com" }, .{ .name = "if-none-match", .value = "*" } });
+    const ctx = TestCtx{ .req = &req, .arena = a };
+    const r = try C.run(&mws, &H.run, &ctx);
+    try testing.expectEqual(@as(u16, 304), @backingInt(r.status));
+    try testing.expectEqualStrings("https://a.com", hdr(r, "access-control-allow-origin").?);
+    try testing.expectEqualStrings("true", hdr(r, "access-control-allow-credentials").?);
+    try testing.expectEqualStrings("x-y", hdr(r, "access-control-expose-headers").?);
+    try testing.expect(hdr(r, "expires") != null);
+    try testing.expect(hdr(r, "x-other") == null);
+    var varies: usize = 0;
+    for (r.headers) |h| varies += @intFromBool(std.ascii.eqlIgnoreCase(h.name, "vary"));
+    try testing.expectEqual(@as(usize, 2), varies);
 }
 
 test "etag: empty body gets etag" {

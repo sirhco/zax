@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const request = @import("http/request.zig");
+const Counter = @import("counter.zig").Counter;
 
 /// A single observed request outcome. All slices alias caller-owned memory and
 /// are only valid for the duration of the observer call.
@@ -107,11 +108,11 @@ pub const Metrics = struct {
     /// float-formatting ambiguity.
     pub const bucket_labels = [_][]const u8{ "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10" };
 
-    total: std.atomic.Value(u64) = .init(0),
-    class: [6]std.atomic.Value(u64) = @splat(.init(0)),
-    bytes_total: std.atomic.Value(u64) = .init(0),
-    duration_sum_ns: std.atomic.Value(u64) = .init(0),
-    buckets: [bucket_bounds_ns.len]std.atomic.Value(u64) = @splat(.init(0)),
+    total: Counter = .{},
+    class: [6]Counter = @splat(.{}),
+    bytes_total: Counter = .{},
+    duration_sum_ns: Counter = .{},
+    buckets: [bucket_bounds_ns.len]Counter = @splat(.{}),
 
     pub fn observer(self: *Metrics) Observer {
         return .{ .context = self, .func = record };
@@ -119,14 +120,14 @@ pub const Metrics = struct {
 
     fn record(ctx: *anyopaque, rec: AccessRecord) void {
         const self: *Metrics = @ptrCast(@alignCast(ctx));
-        _ = self.total.fetchAdd(1, .monotonic);
+        _ = self.total.add(1);
         const cls = rec.status / 100;
-        if (cls >= 1 and cls <= 5) _ = self.class[cls].fetchAdd(1, .monotonic);
-        _ = self.bytes_total.fetchAdd(rec.bytes, .monotonic);
-        _ = self.duration_sum_ns.fetchAdd(rec.duration_ns, .monotonic);
+        if (cls >= 1 and cls <= 5) _ = self.class[cls].add(1);
+        _ = self.bytes_total.add(rec.bytes);
+        _ = self.duration_sum_ns.add(rec.duration_ns);
         for (bucket_bounds_ns, 0..) |bound, i| {
             if (rec.duration_ns <= bound) {
-                _ = self.buckets[i].fetchAdd(1, .monotonic);
+                _ = self.buckets[i].add(1);
                 break;
             }
         }
@@ -134,11 +135,11 @@ pub const Metrics = struct {
 
     pub fn snapshot(self: *const Metrics) MetricsSnapshot {
         var s: MetricsSnapshot = undefined;
-        s.total = self.total.load(.monotonic);
-        for (&self.class, 0..) |*c, i| s.class[i] = c.load(.monotonic);
-        s.bytes_total = self.bytes_total.load(.monotonic);
-        s.duration_sum_ns = self.duration_sum_ns.load(.monotonic);
-        for (&self.buckets, 0..) |*b, i| s.buckets[i] = b.load(.monotonic);
+        s.total = self.total.load();
+        for (&self.class, 0..) |*c, i| s.class[i] = c.load();
+        s.bytes_total = self.bytes_total.load();
+        s.duration_sum_ns = self.duration_sum_ns.load();
+        for (&self.buckets, 0..) |*b, i| s.buckets[i] = b.load();
         return s;
     }
 
