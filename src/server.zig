@@ -2815,7 +2815,15 @@ fn obsCapture(ctx: *anyopaque, rec: observe_mod.AccessRecord) void {
     @memcpy(c.path_buf[0..n], rec.path[0..n]);
     c.path_len = n;
     c.status = rec.status;
-    c.count += 1;
+    @atomicStore(usize, &c.count, c.count + 1, .release);
+}
+/// Observers run after the response is sent, so the client can be ahead of them.
+fn waitObserved(c: *const ObsCapture, io: Io, n: usize) !void {
+    for (0..500) |_| {
+        if (@atomicLoad(usize, &c.count, .acquire) >= n) return;
+        try Io.sleep(io, .fromMilliseconds(10), .awake);
+    }
+    return error.TestTimeout;
 }
 
 test "observe: hook fires for matched and 404 with method/path/status" {
@@ -2839,14 +2847,15 @@ test "observe: hook fires for matched and 404 with method/path/status" {
 
     var rb: [2048]u8 = undefined;
     _ = doRequest(io, port, "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n", &rb);
+    try waitObserved(&cap, io, 1);
     try testing.expectEqual(@as(u16, 200), cap.status);
     try testing.expectEqualStrings("/ping", cap.path_buf[0..cap.path_len]);
     try testing.expect(cap.method == .GET);
 
     var rb2: [2048]u8 = undefined;
     _ = doRequest(io, port, "GET /nope HTTP/1.1\r\nHost: x\r\n\r\n", &rb2);
+    try waitObserved(&cap, io, 2);
     try testing.expectEqual(@as(u16, 404), cap.status); // observer covers non-matched
-    try testing.expect(cap.count >= 2);
 
     app.requestShutdown(io);
     loop_fut.await(io);
