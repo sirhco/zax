@@ -56,6 +56,8 @@ const request = @import("../http/request.zig");
 const Response = @import("../http/response.zig").Response;
 
 const ws_session = @import("ws_session.zig");
+const h2_conn = @import("h2_conn.zig");
+const h2_preface = @import("../h2/frame.zig").preface;
 
 const Conn = conn_mod.Conn;
 const Dispatcher = conn_mod.Dispatcher;
@@ -88,6 +90,8 @@ pub const WorkerOpts = struct {
     ws_max_message_size: usize = 1 << 20,
     /// Set: every connection speaks TLS. Must outlive the worker.
     tls: ?*const tls_session.Config = null,
+    /// Set: connections may speak HTTP/2.
+    http2: ?h2_conn.Options = null,
 };
 
 // Whether this platform has a functional reactor backend.
@@ -129,6 +133,7 @@ pub const Worker = struct {
     wake_wr: i32,
     /// Shared by the connections' TLS sessions, which point here.
     tls_buffers: tls_session.Buffers,
+    h2_buffers: h2_conn.Buffers,
     /// Set when accept fails for a reason that lasts, such as fd exhaustion.
     /// The listen fd is removed from the poller to stop busy-spinning; it is
     /// re-added in closeSlot once a slot + fd frees up, and by `run` at
@@ -169,6 +174,7 @@ pub const Worker = struct {
         errdefer gpa.free(slots);
         for (slots, 0..) |*s, i| {
             s.* = Slot.init(gpa, opts.read_buffer_size, opts.write_buffer_size);
+            if (opts.http2 != null) s.read_alloc = @max(s.read_alloc, h2_conn.read_buffer_len);
             s.free_idx = i; // not meaningful yet but keeps things tidy
         }
 
@@ -269,6 +275,7 @@ pub const Worker = struct {
             .wake_rd = wake_rd,
             .wake_wr = wake_wr,
             .tls_buffers = .{ .gpa = gpa },
+            .h2_buffers = .{ .gpa = gpa },
         };
     }
 
@@ -281,6 +288,7 @@ pub const Worker = struct {
         self.timer.deinit();
         for (self.slots) |*s| s.deinit(self.gpa);
         self.tls_buffers.deinit();
+        self.h2_buffers.deinit();
         self.gpa.free(self.slots);
         self.gpa.free(self.free);
         self.* = undefined;
@@ -541,7 +549,7 @@ pub const Worker = struct {
             };
 
             // Initialise / reuse the slot.
-            slot.conn = Conn.init(slot.read_buf, slot.write_buf, &slot.arena);
+            slot.conn = Conn.init(slot.read_buf[0..slot.read_size], slot.write_buf, &slot.arena);
             applyConnConfig(&slot.conn, self.opts);
             slot.conn.date_cache = &self.date_cache;
             if (self.opts.tls) |config| {
@@ -554,6 +562,8 @@ pub const Worker = struct {
             slot.fd = conn_fd;
             slot.active = true;
             slot.parked = false;
+            slot.maybe_h2 = self.opts.http2 != null;
+            slot.timer_ns = no_deadline;
             slot.idle_deadline_ns = null;
             slot.generation +%= 1;
 
@@ -585,10 +595,87 @@ pub const Worker = struct {
         }
     }
 
+    /// See whether the connection speaks HTTP/2: it then starts with the preface.
+    /// Returns false while that is open, or when the connection was closed.
+    fn chooseProtocol(self: *Worker, slot_idx: usize, fd: i32) bool {
+        const slot = &self.slots[slot_idx];
+        const c = &slot.conn;
+        const must = if (slot.tls) |*t| t.http2 else false;
+        if (slot.tls != null and !must) {
+            slot.maybe_h2 = false;
+            return true;
+        }
+        while (true) {
+            const got = c.read_buf[0..c.r_end];
+            const n = @min(got.len, h2_preface.len);
+            if (!std.mem.eql(u8, got[0..n], h2_preface[0..n])) break;
+            if (n == h2_preface.len) {
+                slot.startH2(self) catch break;
+                return true;
+            }
+            switch (slot.transport().read(c.read_buf[c.r_end..])) {
+                .ok => |len| {
+                    if (len == 0) break;
+                    if (c.r_end == 0) {
+                        c.state = .reading_head;
+                        c.deadline_ns = if (c.read_timeout_ms == 0) no_deadline else monotonicNow() + @as(i96, c.read_timeout_ms) * std.time.ns_per_ms;
+                    }
+                    c.r_end += len;
+                },
+                .would_block => {
+                    if (c.peer_eof and !slot.readable()) break;
+                    if (slot.tls != null and c.r_end == 0) slot.limitRecord();
+                    self.handleStepResult(slot_idx, fd, .want_read, c);
+                    return false;
+                },
+                .closed => break,
+            }
+        }
+        if (must) {
+            // The client chose HTTP/2 and must speak it.
+            self.closeSlot(slot_idx, fd);
+            return false;
+        }
+        slot.maybe_h2 = false;
+        return true;
+    }
+
+    fn stepH2(self: *Worker, slot_idx: usize, fd: i32) void {
+        const slot = &self.slots[slot_idx];
+        const h2 = slot.h2.?;
+        var result: h2_conn.Conn.Result = undefined;
+        var turn = h2_conn.Turn{};
+        for (0..max_tls_rounds) |_| {
+            const partial = if (slot.tls) |*t| t.partial() else false;
+            result = h2.step(slot.transport(), &turn, partial, slot.conn.peer_eof);
+            if (result != .wait or !result.wait.read or result.wait.write or !slot.readable()) break;
+        }
+        switch (result) {
+            .wait => |w| {
+                const deaf = !w.read and slot.conn.peer_eof;
+                (if (deaf) self.poller.modNoHup(fd, self.token(slot_idx), true) else self.interest(slot_idx, fd, w.read, w.write or slot.readable())) catch
+                    return self.closeSlot(slot_idx, fd);
+                // A timer that comes too early does no harm, and most deadlines only move on.
+                if (w.deadline < slot.timer_ns) {
+                    slot.timer_ns = w.deadline;
+                    self.timer.insert(slot_idx, w.deadline);
+                }
+            },
+            .linger => {
+                slot.endH2();
+                self.timer.remove(slot_idx);
+                slot.conn.startLinger(slot.transport());
+                self.stepConn(slot_idx, fd);
+            },
+            .close => self.closeSlot(slot_idx, fd),
+        }
+    }
+
     /// Run the connection, after its TLS handshake if it has one.
     fn stepConn(self: *Worker, slot_idx: usize, fd: i32) void {
         const slot = &self.slots[slot_idx];
         const c = &slot.conn;
+        if (slot.h2 != null) return self.stepH2(slot_idx, fd);
         if (slot.handshaking()) {
             const write = switch (slot.tls.?.handshake()) {
                 .want_read => false,
@@ -605,6 +692,13 @@ pub const Worker = struct {
             (if (write) self.rearmWrite(fd, slot_idx, c) else self.interest(slot_idx, fd, true, false)) catch
                 self.closeSlot(slot_idx, fd);
             return;
+        }
+        if (slot.maybe_h2) {
+            if (!self.chooseProtocol(slot_idx, fd)) return;
+            if (slot.h2 != null) {
+                self.timer.remove(slot_idx);
+                return self.stepH2(slot_idx, fd);
+            }
         }
         const t = slot.transport();
         var result: conn_mod.StepResult = .want_read;
@@ -786,6 +880,7 @@ pub const Worker = struct {
     }
 
     fn closeSlot(self: *Worker, slot_idx: usize, fd: i32) void {
+        self.slots[slot_idx].endH2();
         self.slots[slot_idx].endTls();
         self.poller.del(fd);
         closeFd(fd);
@@ -837,6 +932,8 @@ pub const Worker = struct {
                 sess.onClose(slot.transport());
                 slot.ws = null;
             }
+            if (slot.h2) |h2| h2.goodbye(slot.transport());
+            slot.endH2();
             slot.endTls();
             self.poller.del(slot.fd);
             closeFd(slot.fd);
@@ -869,6 +966,10 @@ const Slot = struct {
     active: bool = false,
     parked: bool = false, // see Worker.park
     generation: u32 = 0, // of connections in this slot, see Worker.token
+    h2: ?*h2_conn.Conn = null,
+    maybe_h2: bool = false, // the first bytes decide
+    timer_ns: i96 = no_deadline, // what an HTTP/2 connection has in the timer wheel
+    read_alloc: usize, // of read_buf; HTTP/1.1 uses read_size of it
     free_idx: usize = 0, // index back into Worker.slots (set at alloc time)
     ws: ?ws_session.WsSession = null,
     ws_out_buf: []u8 = &.{}, // outbound WS buffer (lazily allocated on upgrade)
@@ -907,6 +1008,26 @@ const Slot = struct {
         }
     }
 
+    fn startH2(self: *Slot, w: *Worker) !void {
+        const c = &self.conn;
+        const h2 = try w.gpa.create(h2_conn.Conn);
+        errdefer w.gpa.destroy(h2);
+        const rest = c.r_end - h2_preface.len;
+        h2.* = try .init(w.gpa, w.opts.http2.?, w.dispatcher, &w.h2_buffers, &w.date_cache, self.read_buf, rest);
+        std.mem.copyForwards(u8, self.read_buf[0..rest], self.read_buf[h2_preface.len..c.r_end]);
+        self.h2 = h2;
+        self.maybe_h2 = false;
+        c.r_end = 0;
+    }
+
+    fn endH2(self: *Slot) void {
+        const h2 = self.h2 orelse return;
+        const gpa = h2.gpa;
+        h2.deinit();
+        gpa.destroy(h2);
+        self.h2 = null;
+    }
+
     /// Before the fd is closed.
     fn endTls(self: *Slot) void {
         if (self.tls) |*t| {
@@ -920,6 +1041,7 @@ const Slot = struct {
     fn init(gpa: std.mem.Allocator, read_buf_size: usize, write_buf_size: usize) Slot {
         return .{
             .read_size = read_buf_size,
+            .read_alloc = read_buf_size,
             .write_size = write_buf_size,
             .arena = std.heap.ArenaAllocator.init(gpa),
         };
@@ -927,7 +1049,7 @@ const Slot = struct {
 
     // Allocate the read/write buffers on first use; idempotent (retained across reuse).
     fn ensureBuffers(self: *Slot, gpa: std.mem.Allocator) !void {
-        if (self.read_buf.len == 0) self.read_buf = try gpa.alloc(u8, self.read_size);
+        if (self.read_buf.len == 0) self.read_buf = try gpa.alloc(u8, self.read_alloc);
         if (self.write_buf.len == 0) self.write_buf = try gpa.alloc(u8, self.write_size);
     }
 
@@ -1034,8 +1156,18 @@ fn expiredCb(slot_idx: usize) void {
         return;
     }
 
+    if (slot.h2 != null) {
+        slot.timer_ns = no_deadline;
+        return w.stepH2(slot_idx, fd);
+    }
+
     // The handshake took too long: close without a word.
     if (slot.handshaking()) return w.closeSlot(slot_idx, fd);
+
+    if (slot.maybe_h2) {
+        if (slot.tls != null) return w.closeSlot(slot_idx, fd);
+        slot.maybe_h2 = false; // a slow HTTP/1.1 request, then
+    }
 
     const result = slot.conn.onDeadline();
     switch (result) {

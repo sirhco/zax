@@ -277,6 +277,7 @@ pub const Conn = struct {
         const p = switch (piece) {
             .control => |bytes| return self.w.writeAll(bytes),
             .stream => |p| p,
+            .pull => unreachable, // only the evented backend has them
         };
         if (p.head.len != 0) {
             const prefix: []const u8 = if (p.first_block) &hpack.empty_table_update else "";

@@ -712,7 +712,7 @@ pub const Conn = struct {
 
     /// R6: half-close and enter `.lingering` with a fixed deadline. The
     /// caller loops into the `.lingering` arm.
-    fn startLinger(self: *Conn, t: Transport) void {
+    pub fn startLinger(self: *Conn, t: Transport) void {
         t.shutdownSend();
         self.linger_bytes = 0;
         self.deadline_ns = monotonicNow() + @as(i96, linger_timeout_ms) * 1_000_000;

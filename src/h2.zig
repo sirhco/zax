@@ -1,5 +1,5 @@
-//! HTTP/2 (RFC 9113) for the threaded backend. `session` is the protocol without
-//! I/O, `serve` the tasks around it.
+//! HTTP/2 (RFC 9113). `session` is the protocol without I/O, `serve` the tasks around
+//! it on the threaded backend; on the evented one it is `reactor/h2_conn.zig`.
 
 const frame = @import("h2/frame.zig");
 const session = @import("h2/session.zig");
@@ -12,6 +12,7 @@ pub const Session = session.Session;
 pub const Stream = session.Stream;
 pub const Conn = serve.Conn;
 pub const BodyWriter = serve.BodyWriter;
+pub const Piece = session.Piece;
 pub const encodeHead = serve.encodeHead;
 
 test {

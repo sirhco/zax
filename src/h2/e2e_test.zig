@@ -1,7 +1,8 @@
 //! HTTP/2 end to end: a real server on loopback and a small client. Ports 18500-18505,
-//! 18507 and 18508.
+//! 18507 and 18508; with the evented backend 18530-18535 and 18537.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const net = Io.net;
 const testing = std.testing;
@@ -175,6 +176,13 @@ const Plain = struct {
         p.* = .{ .io = io, .stream = try addr.connect(io, .{ .mode = .stream }), .sr = undefined, .sw = undefined, .c = undefined };
         // A server that does not answer fails the test instead of hanging it.
         @import("../sock_writer.zig").setTimeout(p.stream.socket.handle, .receive, 20_000);
+        // Otherwise small frames wait for the server's delayed ACKs, 40 ms each on Linux.
+        const one: c_int = 1;
+        if (builtin.os.tag == .linux) {
+            _ = std.os.linux.setsockopt(p.stream.socket.handle, std.posix.IPPROTO.TCP, @intCast(std.posix.TCP.NODELAY), @ptrCast(&one), @sizeOf(c_int));
+        } else {
+            _ = std.c.setsockopt(p.stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &one, @sizeOf(c_int));
+        }
         p.sr = p.stream.reader(io, &p.rb);
         p.sw = p.stream.writer(io, &p.wb);
         p.c = .{ .r = &p.sr.interface, .w = &p.sw.interface };
@@ -369,8 +377,18 @@ fn record(ctx: *anyopaque, r: observe.AccessRecord) void {
     _ = s.records.fetchAdd(1, .acq_rel);
 }
 
+const TestClient = *const fn (io: Io, port: u16, shared: *Shared, app: *App) anyerror!void;
+
 /// Run `client(io, port, shared)` against a server with `opts` and HTTP/2 on.
-fn served(port: u16, opts_in: server.Options, client: *const fn (io: Io, port: u16, shared: *Shared, app: *App) anyerror!void) !void {
+fn served(port: u16, opts: server.Options, client: TestClient) !void {
+    return servedOn(.threaded, port, opts, client);
+}
+
+fn runEvented(app: *App, io: Io, port: u16) void {
+    app.serveEvented(io, .{ .ip4 = .loopback(port) }, .{ .workers = 1 }) catch |e| std.debug.panic("serveEvented: {t}", .{e});
+}
+
+fn servedOn(backend: enum { threaded, evented }, port: u16, opts_in: server.Options, client: TestClient) !void {
     var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
     defer threaded.deinit();
     const io = threaded.io();
@@ -399,8 +417,9 @@ fn served(port: u16, opts_in: server.Options, client: *const fn (io: Io, port: u
     try app.get("/gate", gated);
     try app.get("/open", openGate);
 
-    try app.bind(io, .{ .ip4 = .loopback(port) });
-    var loop = io.async(App.acceptLoop, .{ &app, io });
+    if (backend == .threaded) try app.bind(io, .{ .ip4 = .loopback(port) });
+    var loop = if (backend == .threaded) io.async(App.acceptLoop, .{ &app, io }) else io.async(runEvented, .{ &app, io, port });
+    if (backend == .evented) try Io.sleep(io, .fromMilliseconds(100), .awake);
     defer {
         shared.gate.store(true, .release);
         if (!app.shutting_down.load(.acquire)) app.requestShutdown(io);
@@ -415,106 +434,115 @@ fn bigOk(body: []const u8) bool {
     return true;
 }
 
-test "h2: every kind of response" {
-    try served(18500, .{ .request_id = true }, struct {
-        fn client(io: Io, port: u16, shared: *Shared, _: *App) !void {
-            const p = try Plain.open(io, port);
-            defer p.close();
-            const c = &p.c;
-            try c.start(frame.default_window);
+const EveryKind = struct {
+    fn client(io: Io, port: u16, shared: *Shared, _: *App) !void {
+        const p = try Plain.open(io, port);
+        defer p.close();
+        const c = &p.c;
+        try c.start(frame.default_window);
 
-            var r = try c.fetch(1, "/text");
-            try testing.expectEqual(@as(u16, 200), r.status);
-            try testing.expectEqualStrings("hello", r.body.items);
-            for ([_][]const u8{ "content-length: 5", "content-type: text/plain", "date: ", "x-request-id: " }) |h| try testing.expect(r.has(h));
-            try testing.expect(!r.has("connection"));
+        var r = try c.fetch(1, "/text");
+        try testing.expectEqual(@as(u16, 200), r.status);
+        try testing.expectEqualStrings("hello", r.body.items);
+        for ([_][]const u8{ "content-length: 5", "content-type: text/plain", "date: ", "x-request-id: " }) |h| try testing.expect(r.has(h));
+        try testing.expect(!r.has("connection"));
 
-            try c.request(3, "POST", "/echo", &.{.{ "content-length", "4" }}, "data");
-            try testing.expectEqualStrings("data", (try c.wait(3)).body.items);
+        try c.request(3, "POST", "/echo", &.{.{ "content-length", "4" }}, "data");
+        try testing.expectEqualStrings("data", (try c.wait(3)).body.items);
 
-            // No body, and an end all the same.
-            try c.request(5, "HEAD", "/text", &.{}, "");
-            r = try c.wait(5);
-            try testing.expect(r.status == 200 and r.body.items.len == 0 and r.has("content-length: 5"));
-            r = try c.fetch(7, "/nothing");
-            try testing.expect(r.status == 204 and !r.has("content-length") and !r.has("content-type"));
+        // No body, and an end all the same.
+        try c.request(5, "HEAD", "/text", &.{}, "");
+        r = try c.wait(5);
+        try testing.expect(r.status == 200 and r.body.items.len == 0 and r.has("content-length: 5"));
+        r = try c.fetch(7, "/nothing");
+        try testing.expect(r.status == 204 and !r.has("content-length") and !r.has("content-type"));
 
-            try testing.expectEqual(@as(u16, 409), (try c.fetch(9, "/failing")).status);
-            try testing.expectEqual(@as(u16, 404), (try c.fetch(11, "/missing")).status);
-            r = try c.fetch(13, "/splitting");
-            try testing.expect(r.status == 500 and !r.has("x-b"));
-            r = try c.fetch(15, "/moved");
-            try testing.expect(r.status == 302 and r.has("location: /next"));
+        try testing.expectEqual(@as(u16, 409), (try c.fetch(9, "/failing")).status);
+        try testing.expectEqual(@as(u16, 404), (try c.fetch(11, "/missing")).status);
+        r = try c.fetch(13, "/splitting");
+        try testing.expect(r.status == 500 and !r.has("x-b"));
+        r = try c.fetch(15, "/moved");
+        try testing.expect(r.status == 302 and r.has("location: /next"));
 
-            r = try c.fetch(17, "/headers");
-            for ([_][]const u8{ "x-upper: v", "set-cookie: a=1", "set-cookie: b=2", "content-length: 1" }) |h| try testing.expect(r.has(h));
-            for ([_][]const u8{ "connection", "transfer-encoding", "content-length: 7" }) |h| try testing.expect(!r.has(h));
+        r = try c.fetch(17, "/headers");
+        for ([_][]const u8{ "x-upper: v", "set-cookie: a=1", "set-cookie: b=2", "content-length: 1" }) |h| try testing.expect(r.has(h));
+        for ([_][]const u8{ "connection", "transfer-encoding", "content-length: 7" }) |h| try testing.expect(!r.has(h));
 
-            try c.request(19, "GET", "/gzip", &.{.{ "accept-encoding", "gzip" }}, "");
-            r = try c.wait(19);
-            try testing.expect(r.has("content-encoding: gzip") and r.body.items.len < 200);
+        try c.request(19, "GET", "/gzip", &.{.{ "accept-encoding", "gzip" }}, "");
+        r = try c.wait(19);
+        try testing.expect(r.has("content-encoding: gzip") and r.body.items.len < 200);
 
-            try c.request(21, "GET", "/fields", &.{ .{ "cookie", "a=1" }, .{ "cookie", "b=2" } }, "");
-            try testing.expectEqualStrings("2.0 x a=1; b=2", (try c.wait(21)).body.items);
+        try c.request(21, "GET", "/fields", &.{ .{ "cookie", "a=1" }, .{ "cookie", "b=2" } }, "");
+        try testing.expectEqualStrings("2.0 x a=1; b=2", (try c.wait(21)).body.items);
 
-            r = try c.fetch(23, "/pushed");
-            try testing.expect(std.mem.startsWith(u8, r.body.items, "part0 part1 part2 sss") and r.body.items.len == 10_018);
-            // Not one for each 's'.
-            try testing.expect(r.data_frames < 10);
-            try testing.expect(!r.has("content-length") and !r.has("transfer-encoding"));
-            // Cut off: what there was, then a reset instead of an end.
-            r = try c.fetch(25, "/broken");
+        r = try c.fetch(23, "/pushed");
+        try testing.expect(std.mem.startsWith(u8, r.body.items, "part0 part1 part2 sss") and r.body.items.len == 10_018);
+        // Not one for each 's'.
+        try testing.expect(r.data_frames < 10);
+        try testing.expect(!r.has("content-length") and !r.has("transfer-encoding"));
+        // Cut off: what there was, then a reset instead of an end. The evented backend
+        // sends nothing before all of it is there.
+        r = try c.fetch(25, "/broken");
+        if (port == 18530) try testing.expectEqual(@as(u16, 500), r.status) else {
             try testing.expectEqualStrings("some", r.body.items);
             try testing.expect(!r.ended and r.reset.? == .internal_error);
-
-            // More than one flow-control window.
-            r = try c.fetch(27, "/pull");
-            try testing.expect(bigOk(r.body.items) and !r.has("content-length"));
-            r = try c.fetch(29, "/sized");
-            try testing.expect(bigOk(r.body.items) and r.has("content-length: 300000"));
-
-            r = try c.fetch(31, "/file");
-            try testing.expect(r.status == 200 and std.mem.indexOf(u8, r.body.items, "pub fn build") != null);
-            const at = std.mem.indexOf(u8, r.head.items, "etag: ").? + "etag: ".len;
-            const tag = std.mem.sliceTo(r.head.items[at..], '\n');
-            try c.request(33, "GET", "/file", &.{.{ "if-none-match", tag }}, "");
-            r = try c.wait(33);
-            try testing.expect(r.status == 304 and r.body.items.len == 0 and r.has("etag: ") and !r.has("content-length"));
-            try c.request(35, "GET", "/file", &.{.{ "range", "bytes=0-9" }}, "");
-            r = try c.wait(35);
-            try testing.expect(r.status == 206 and r.body.items.len == 10);
-
-            // The first part arrives although nothing follows.
-            try c.get(37, "/live");
-            while (c.got[37 / 2].body.items.len == 0) try c.pump();
-            try testing.expectEqualStrings("first", c.got[37 / 2].body.items);
-            shared.gate.store(true, .release);
-            try testing.expectEqualStrings("firstsecond", (try c.wait(37)).body.items);
-
-            // `/broken` has no record, as on HTTP/1.1.
-            try shared.waitFor(&shared.records, 18);
-            try testing.expectEqual(@as(usize, 18), shared.records.load(.acquire));
-            try shared.waitFor(&shared.cleaned, 2);
-
-            // The same port still speaks HTTP/1.1.
-            var addr: net.IpAddress = .{ .ip4 = .loopback(port) };
-            const s = try addr.connect(io, .{ .mode = .stream });
-            defer s.close(io);
-            var wb: [64]u8 = undefined;
-            var sw = s.writer(io, &wb);
-            // "P" could still have been the start of the preface.
-            for ([_][]const u8{ "P", "OST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi" }) |part| {
-                try sw.interface.writeAll(part);
-                try sw.interface.flush();
-                try Io.sleep(io, .fromMilliseconds(20), .awake);
-            }
-            var rb: [1024]u8 = undefined;
-            var sr = s.reader(io, &rb);
-            while (true) sr.interface.fillMore() catch break;
-            try testing.expect(std.mem.startsWith(u8, sr.interface.buffered(), "HTTP/1.1 200 OK\r\n"));
-            try testing.expect(std.mem.endsWith(u8, sr.interface.buffered(), "\r\n\r\nhi"));
         }
-    }.client);
+
+        // More than one flow-control window.
+        r = try c.fetch(27, "/pull");
+        try testing.expect(bigOk(r.body.items) and !r.has("content-length"));
+        r = try c.fetch(29, "/sized");
+        try testing.expect(bigOk(r.body.items) and r.has("content-length: 300000"));
+
+        r = try c.fetch(31, "/file");
+        try testing.expect(r.status == 200 and std.mem.indexOf(u8, r.body.items, "pub fn build") != null);
+        const at = std.mem.indexOf(u8, r.head.items, "etag: ").? + "etag: ".len;
+        const tag = std.mem.sliceTo(r.head.items[at..], '\n');
+        try c.request(33, "GET", "/file", &.{.{ "if-none-match", tag }}, "");
+        r = try c.wait(33);
+        try testing.expect(r.status == 304 and r.body.items.len == 0 and r.has("etag: ") and !r.has("content-length"));
+        try c.request(35, "GET", "/file", &.{.{ "range", "bytes=0-9" }}, "");
+        r = try c.wait(35);
+        try testing.expect(r.status == 206 and r.body.items.len == 10);
+
+        // The first part arrives although nothing follows.
+        try c.get(37, "/live");
+        while (c.got[37 / 2].body.items.len == 0) try c.pump();
+        try testing.expectEqualStrings("first", c.got[37 / 2].body.items);
+        shared.gate.store(true, .release);
+        try testing.expectEqualStrings("firstsecond", (try c.wait(37)).body.items);
+
+        // `/broken` has no record, as on HTTP/1.1.
+        const records: usize = if (port == 18530) 19 else 18;
+        try shared.waitFor(&shared.records, records);
+        try testing.expectEqual(records, shared.records.load(.acquire));
+        try shared.waitFor(&shared.cleaned, 2);
+
+        // The same port still speaks HTTP/1.1.
+        var addr: net.IpAddress = .{ .ip4 = .loopback(port) };
+        const s = try addr.connect(io, .{ .mode = .stream });
+        defer s.close(io);
+        var wb: [64]u8 = undefined;
+        var sw = s.writer(io, &wb);
+        // "P" could still have been the start of the preface.
+        for ([_][]const u8{ "P", "OST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi" }) |part| {
+            try sw.interface.writeAll(part);
+            try sw.interface.flush();
+            try Io.sleep(io, .fromMilliseconds(20), .awake);
+        }
+        var rb: [1024]u8 = undefined;
+        var sr = s.reader(io, &rb);
+        while (true) sr.interface.fillMore() catch break;
+        try testing.expect(std.mem.startsWith(u8, sr.interface.buffered(), "HTTP/1.1 200 OK\r\n"));
+        try testing.expect(std.mem.endsWith(u8, sr.interface.buffered(), "\r\n\r\nhi"));
+    }
+};
+
+test "h2: every kind of response" {
+    try served(18500, .{ .request_id = true }, EveryKind.client);
+}
+test "h2: every kind of response (evented)" {
+    try servedOn(.evented, 18530, .{ .request_id = true, .write_buffer_size = 16 * 1024 }, EveryKind.client);
 }
 
 test "h2: requests of one connection do not wait for each other" {
@@ -587,29 +615,34 @@ test "h2: requests that arrive together start together" {
     }.client);
 }
 
-test "h2: a canceled request ends its handler; so does a lost connection" {
-    try served(18502, .{}, struct {
-        fn client(io: Io, port: u16, shared: *Shared, _: *App) !void {
-            const p = try Plain.open(io, port);
-            const c = &p.c;
-            {
-                errdefer p.close();
-                c.top_up = false;
-                try c.start(1000);
-                // Blocked by flow control; without data; with a full window.
-                for ([_][]const u8{ "/huge", "/never", "/sized" }, 0..) |path, i| try c.get(@intCast(2 * i + 1), path);
-                try shared.waitFor(&shared.started, 3);
-                for ([_]u31{ 1, 3 }) |id| try c.put(.rst_stream, 0, id, "\x00\x00\x00\x08");
-                try c.w.flush();
-                try shared.waitFor(&shared.cleaned, 2);
-                try testing.expectEqualStrings("hello", (try c.fetch(7, "/text")).body.items);
-                try c.get(9, "/never");
-                try shared.waitFor(&shared.started, 4);
-            }
-            p.close();
-            try shared.waitFor(&shared.cleaned, 4);
+const Canceled = struct {
+    fn client(io: Io, port: u16, shared: *Shared, _: *App) !void {
+        const p = try Plain.open(io, port);
+        const c = &p.c;
+        {
+            errdefer p.close();
+            c.top_up = false;
+            try c.start(1000);
+            // Blocked by flow control; without data; with a full window.
+            for ([_][]const u8{ "/huge", "/never", "/sized" }, 0..) |path, i| try c.get(@intCast(2 * i + 1), path);
+            try shared.waitFor(&shared.started, 3);
+            for ([_]u31{ 1, 3 }) |id| try c.put(.rst_stream, 0, id, "\x00\x00\x00\x08");
+            try c.w.flush();
+            try shared.waitFor(&shared.cleaned, 2);
+            try testing.expectEqualStrings("hello", (try c.fetch(7, "/text")).body.items);
+            try c.get(9, "/never");
+            try shared.waitFor(&shared.started, 4);
         }
-    }.client);
+        p.close();
+        try shared.waitFor(&shared.cleaned, 4);
+    }
+};
+
+test "h2: a canceled request ends its handler; so does a lost connection" {
+    try served(18502, .{}, Canceled.client);
+}
+test "h2: a canceled request ends its handler; so does a lost connection (evented)" {
+    try servedOn(.evented, 18531, .{}, Canceled.client);
 }
 
 test "h2: shutdown says goodbye and finishes what runs" {
@@ -632,77 +665,82 @@ test "h2: shutdown says goodbye and finishes what runs" {
     }.client);
 }
 
-test "h2: silent, slow and deaf clients" {
-    try served(18504, .{ .read_timeout_ms = 400, .idle_timeout_ms = 700 }, struct {
-        fn client(io: Io, port: u16, shared: *Shared, _: *App) !void {
-            // Nothing to do: goodbye after the idle timeout.
-            const idle = try Plain.open(io, port);
-            defer idle.close();
-            try idle.c.start(frame.default_window);
-            const t0 = Io.Timestamp.now(io, .awake).toNanoseconds();
-            try idle.c.waitClose();
-            try testing.expectEqual(frame.ErrorCode.no_error, idle.c.goaway.?);
-            const ms = @divTrunc(Io.Timestamp.now(io, .awake).toNanoseconds() - t0, std.time.ns_per_ms);
-            try testing.expect(ms >= 650 and ms < 5000);
+const Slow = struct {
+    fn client(io: Io, port: u16, shared: *Shared, _: *App) !void {
+        // Nothing to do: goodbye after the idle timeout.
+        const idle = try Plain.open(io, port);
+        defer idle.close();
+        try idle.c.start(frame.default_window);
+        const t0 = Io.Timestamp.now(io, .awake).toNanoseconds();
+        try idle.c.waitClose();
+        try testing.expectEqual(frame.ErrorCode.no_error, idle.c.goaway.?);
+        const ms = @divTrunc(Io.Timestamp.now(io, .awake).toNanoseconds() - t0, std.time.ns_per_ms);
+        try testing.expect(ms >= 650 and ms < 5000);
 
-            // A frame that never ends, and a preface that never ends.
-            const slow = try Plain.open(io, port);
-            defer slow.close();
-            try slow.c.start(frame.default_window);
-            try slow.c.w.writeAll("\x00\x00\x08");
-            try slow.c.w.flush();
-            try slow.c.waitClose();
-            const half = try Plain.open(io, port);
-            defer half.close();
-            try half.c.w.writeAll(frame.preface[0..10]);
-            try half.c.w.flush();
-            // So far it could be an HTTP/1.1 request as well.
-            while (true) half.c.r.fillMore() catch break;
-            try testing.expect(std.mem.startsWith(u8, half.c.r.buffered(), "HTTP/1.1 408 "));
+        // A frame that never ends, and a preface that never ends.
+        const slow = try Plain.open(io, port);
+        defer slow.close();
+        try slow.c.start(frame.default_window);
+        try slow.c.w.writeAll("\x00\x00\x08");
+        try slow.c.w.flush();
+        try slow.c.waitClose();
+        const half = try Plain.open(io, port);
+        defer half.close();
+        try half.c.w.writeAll(frame.preface[0..10]);
+        try half.c.w.flush();
+        // So far it could be an HTTP/1.1 request as well.
+        while (true) half.c.r.fillMore() catch break;
+        try testing.expect(std.mem.startsWith(u8, half.c.r.buffered(), "HTTP/1.1 408 "));
 
-            // A header block that comes bit by bit.
-            const bits = try Plain.open(io, port);
-            defer bits.close();
-            try bits.c.start(frame.default_window);
-            try bits.c.put(.headers, 0, 1, "");
-            const t1 = Io.Timestamp.now(io, .awake).toNanoseconds();
-            var closed = false;
-            for (0..40) |_| {
-                bits.c.put(.continuation, 0, 1, "") catch {};
-                bits.c.w.flush() catch {
-                    closed = true;
-                    break;
-                };
-                try Io.sleep(io, .fromMilliseconds(100), .awake);
-            }
-            try testing.expect(closed);
-            try testing.expect(Io.Timestamp.now(io, .awake).toNanoseconds() - t1 < 3500 * std.time.ns_per_ms);
-
-            // A body that does not come costs its request, not the connection; a stream
-            // whose window stays closed likewise.
-            const part = try Plain.open(io, port);
-            defer part.close();
-            part.c.top_up = false;
-            try part.c.start(1000);
-            try part.c.get(1, "/sized");
-            try part.c.put(.headers, 0, 3, "");
-            try part.c.put(.continuation, Flags.end_headers, 3, "\x83\x86\x84\x41\x01x"); // POST http / x
-            try part.c.w.flush();
-            try testing.expectEqual(@as(u16, 408), (try part.c.wait(3)).status);
-            try testing.expectEqual(frame.ErrorCode.cancel, (try part.c.wait(1)).reset.?);
-            try testing.expectEqualStrings("hello", (try part.c.fetch(5, "/text")).body.items);
-            try shared.waitFor(&shared.cleaned, 1);
-
-            // All the window there is, but nobody reads.
-            const deaf = try Plain.open(io, port);
-            defer deaf.close();
-            try deaf.c.start(frame.max_window);
-            try deaf.c.window(0, frame.max_window - frame.default_window);
-            try deaf.c.get(1, "/huge");
-            try shared.waitFor(&shared.started, 2);
-            try shared.waitFor(&shared.cleaned, 2);
+        // A header block that comes bit by bit.
+        const bits = try Plain.open(io, port);
+        defer bits.close();
+        try bits.c.start(frame.default_window);
+        try bits.c.put(.headers, 0, 1, "");
+        const t1 = Io.Timestamp.now(io, .awake).toNanoseconds();
+        var closed = false;
+        for (0..40) |_| {
+            bits.c.put(.continuation, 0, 1, "") catch {};
+            bits.c.w.flush() catch {
+                closed = true;
+                break;
+            };
+            try Io.sleep(io, .fromMilliseconds(100), .awake);
         }
-    }.client);
+        try testing.expect(closed);
+        try testing.expect(Io.Timestamp.now(io, .awake).toNanoseconds() - t1 < 3500 * std.time.ns_per_ms);
+
+        // A body that does not come costs its request, not the connection; a stream
+        // whose window stays closed likewise.
+        const part = try Plain.open(io, port);
+        defer part.close();
+        part.c.top_up = false;
+        try part.c.start(1000);
+        try part.c.get(1, "/sized");
+        try part.c.put(.headers, 0, 3, "");
+        try part.c.put(.continuation, Flags.end_headers, 3, "\x83\x86\x84\x41\x01x"); // POST http / x
+        try part.c.w.flush();
+        try testing.expectEqual(@as(u16, 408), (try part.c.wait(3)).status);
+        try testing.expectEqual(frame.ErrorCode.cancel, (try part.c.wait(1)).reset.?);
+        try testing.expectEqualStrings("hello", (try part.c.fetch(5, "/text")).body.items);
+        try shared.waitFor(&shared.cleaned, 1);
+
+        // All the window there is, but nobody reads.
+        const deaf = try Plain.open(io, port);
+        defer deaf.close();
+        try deaf.c.start(frame.max_window);
+        try deaf.c.window(0, frame.max_window - frame.default_window);
+        try deaf.c.get(1, "/huge");
+        try shared.waitFor(&shared.started, 2);
+        try shared.waitFor(&shared.cleaned, 2);
+    }
+};
+
+test "h2: silent, slow and deaf clients" {
+    try served(18504, .{ .read_timeout_ms = 400, .idle_timeout_ms = 700 }, Slow.client);
+}
+test "h2: silent, slow and deaf clients (evented)" {
+    try servedOn(.evented, 18532, .{ .read_timeout_ms = 400, .idle_timeout_ms = 700 }, Slow.client);
 }
 
 test "h2: more requests than run at once are refused, not queued" {
@@ -735,52 +773,131 @@ test "h2: more requests than run at once are refused, not queued" {
     }.client);
 }
 
-test "h2: many clients that cancel and hang up at random" {
-    try served(18507, .{ .http2_max_concurrent_requests = 8 }, struct {
-        fn client(io: Io, port: u16, shared: *Shared, _: *App) !void {
-            var tasks: [8]Io.Future(anyerror!void) = undefined;
-            for (&tasks, 0..) |*t, i| t.* = io.async(one, .{ io, port, i });
-            var result: anyerror!void = {};
-            for (&tasks) |*t| t.await(io) catch |e| {
-                result = e;
-            };
-            try result;
-            // Nobody is left behind.
-            const n = shared.started.load(.acquire);
-            try testing.expect(n != 0);
-            try shared.waitFor(&shared.cleaned, n);
+const Random = struct {
+    fn client(io: Io, port: u16, shared: *Shared, _: *App) !void {
+        var tasks: [8]Io.Future(anyerror!void) = undefined;
+        for (&tasks, 0..) |*t, i| t.* = io.async(one, .{ io, port, i });
+        var result: anyerror!void = {};
+        for (&tasks) |*t| t.await(io) catch |e| {
+            result = e;
+        };
+        try result;
+        // Nobody is left behind.
+        const n = shared.started.load(.acquire);
+        try testing.expect(n != 0);
+        try shared.waitFor(&shared.cleaned, n);
+        const p = try Plain.open(io, port);
+        defer p.close();
+        try p.c.start(frame.default_window);
+        try testing.expectEqualStrings("hello", (try p.c.fetch(1, "/text")).body.items);
+    }
+
+    fn one(io: Io, port: u16, seed: usize) anyerror!void {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rand = prng.random();
+        for (0..3) |_| {
             const p = try Plain.open(io, port);
             defer p.close();
-            try p.c.start(frame.default_window);
-            try testing.expectEqualStrings("hello", (try p.c.fetch(1, "/text")).body.items);
-        }
-
-        fn one(io: Io, port: u16, seed: usize) anyerror!void {
-            var prng = std.Random.DefaultPrng.init(seed);
-            const rand = prng.random();
-            for (0..3) |_| {
-                const p = try Plain.open(io, port);
-                defer p.close();
-                const c = &p.c;
-                try c.start(if (rand.boolean()) frame.default_window else 3000);
-                var id: u31 = 1;
-                while (id < 60) : (id += 2) {
-                    const paths = [_][]const u8{ "/text", "/text", "/text", "/pull", "/pushed", "/never", "/sized", "/gzip" };
-                    const path = paths[rand.uintLessThan(usize, paths.len)];
-                    try c.get(id, path);
-                    if (std.mem.eql(u8, path, "/never") or rand.uintLessThan(u8, 4) == 0) {
-                        try c.put(.rst_stream, 0, id, "\x00\x00\x00\x08");
-                        try c.w.flush();
-                    } else if (rand.uintLessThan(u8, 3) != 0) {
-                        const g = try c.wait(id);
-                        if (g.reset) |code| try testing.expectEqual(frame.ErrorCode.refused_stream, code) else {
-                            try testing.expectEqual(@as(u16, 200), g.status);
-                            if (std.mem.eql(u8, path, "/pull")) try testing.expect(bigOk(g.body.items));
-                        }
+            const c = &p.c;
+            try c.start(if (rand.boolean()) frame.default_window else 3000);
+            var id: u31 = 1;
+            while (id < 60) : (id += 2) {
+                const paths = [_][]const u8{ "/text", "/text", "/text", "/pull", "/pushed", "/never", "/sized", "/gzip" };
+                const path = paths[rand.uintLessThan(usize, paths.len)];
+                try c.get(id, path);
+                if (std.mem.eql(u8, path, "/never") or rand.uintLessThan(u8, 4) == 0) {
+                    try c.put(.rst_stream, 0, id, "\x00\x00\x00\x08");
+                    try c.w.flush();
+                } else if (rand.uintLessThan(u8, 3) != 0) {
+                    const g = try c.wait(id);
+                    if (g.reset) |code| try testing.expectEqual(frame.ErrorCode.refused_stream, code) else {
+                        try testing.expectEqual(@as(u16, 200), g.status);
+                        if (std.mem.eql(u8, path, "/pull")) try testing.expect(bigOk(g.body.items));
                     }
                 }
-                // Hangs up with whatever is still on its way.
             }
+            // Hangs up with whatever is still on its way.
+        }
+    }
+};
+
+test "h2: many clients that cancel and hang up at random" {
+    try served(18507, .{ .http2_max_concurrent_requests = 8 }, Random.client);
+}
+test "h2: many clients that cancel and hang up at random (evented)" {
+    try servedOn(.evented, 18533, .{ .http2_max_concurrent_requests = 8, .write_buffer_size = 16 * 1024 }, Random.client);
+}
+
+test "h2: streams that wait do not hold up others (evented)" {
+    try servedOn(.evented, 18534, .{ .http2_max_concurrent_requests = 3 }, struct {
+        fn client(io: Io, port: u16, shared: *Shared, _: *App) !void {
+            const p = try Plain.open(io, port);
+            defer p.close();
+            const c = &p.c;
+            c.top_up = false;
+            for ([_][]const u8{ frame.preface[0..1], frame.preface[1..20], frame.preface[20..] }) |part| {
+                try c.w.writeAll(part);
+                try c.w.flush();
+                try Io.sleep(io, .fromMilliseconds(20), .awake);
+            }
+            try c.settings(1000);
+            try c.window(0, 1 << 20);
+            // One that may not send, one that never has data, and then a third place.
+            try c.get(3, "/sized");
+            try c.get(5, "/never");
+            try testing.expectEqualStrings("hello", (try c.fetch(7, "/text")).body.items);
+            while (c.got[1].body.items.len < 1000) try c.pump();
+            try c.get(9, "/never");
+            try testing.expectEqual(frame.ErrorCode.refused_stream, (try c.fetch(11, "/text")).reset.?);
+            try c.put(.rst_stream, 0, 9, "\x00\x00\x00\x08");
+            try testing.expectEqualStrings("hello", (try c.fetch(13, "/text")).body.items);
+            try testing.expectEqual(@as(usize, 1000), c.got[1].body.items.len);
+            try c.window(3, big_len);
+            try testing.expect(bigOk((try c.wait(3)).body.items));
+            // The same for another connection of the only worker.
+            const q = try Plain.open(io, port);
+            defer q.close();
+            try q.c.start(frame.default_window);
+            try testing.expect(bigOk((try q.c.fetch(1, "/pull")).body.items));
+
+            // A mistake ends the connection, with a word about why.
+            try c.put(.ping, 0, 0, "short");
+            try c.w.flush();
+            try c.waitClose();
+            try testing.expectEqual(frame.ErrorCode.frame_size_error, c.goaway.?);
+            try shared.waitFor(&shared.cleaned, 4);
+        }
+    }.client);
+}
+
+test "h2: shutdown says goodbye (evented)" {
+    try servedOn(.evented, 18535, .{}, struct {
+        fn client(io: Io, port: u16, shared: *Shared, app: *App) !void {
+            const p = try Plain.open(io, port);
+            defer p.close();
+            const c = &p.c;
+            try c.start(frame.default_window);
+            try c.get(1, "/never");
+            try testing.expectEqualStrings("hello", (try c.fetch(3, "/text")).body.items);
+            app.requestShutdown(io);
+            try c.waitClose();
+            try testing.expectEqual(frame.ErrorCode.no_error, c.goaway.?);
+            try shared.waitFor(&shared.cleaned, 1);
+        }
+    }.client);
+}
+
+test "h2: without read timeout, the first HTTP/1.1 request is not under the idle one (evented)" {
+    try servedOn(.evented, 18537, .{ .read_timeout_ms = 0, .idle_timeout_ms = 300 }, struct {
+        fn client(io: Io, port: u16, _: *Shared, _: *App) !void {
+            const p = try Plain.open(io, port);
+            defer p.close();
+            for ([_][]const u8{ "POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 4\r\n\r\nhi", "gh" }) |part| {
+                try p.c.w.writeAll(part);
+                try p.c.w.flush();
+                try Io.sleep(io, .fromMilliseconds(800), .awake);
+            }
+            try testing.expect(std.mem.startsWith(u8, try p.c.r.peekGreedy(1), "HTTP/1.1 200 "));
         }
     }.client);
 }

@@ -15,6 +15,7 @@ pub const Config = struct {};
 
 pub const TlsSession = struct {
     hs: ?*anyopaque,
+    http2: bool,
 
     pub const Progress = enum { done, want_read, want_write, closed };
 

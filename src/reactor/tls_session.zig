@@ -26,45 +26,17 @@ const max_records_per_write = 16;
 /// Records without data (empty ones, key updates) that one `read` skips.
 const max_empty_per_read = 16;
 
-/// The buffers of one worker's connections. A connection has one only while bytes wait
-/// in it, so idle connections have none.
-pub const Buffers = struct {
-    gpa: std.mem.Allocator,
-    free: [max_free][]u8 = undefined,
-    free_len: usize = 0,
-
-    const max_free = 32;
-
-    pub fn deinit(self: *Buffers) void {
-        for (self.free[0..self.free_len]) |b| self.gpa.free(b);
-        self.* = undefined;
-    }
-
-    fn get(self: *Buffers) ?[]u8 {
-        if (self.free_len == 0) return self.gpa.alloc(u8, buffer_len) catch null;
-        self.free_len -= 1;
-        return self.free[self.free_len];
-    }
-
-    fn put(self: *Buffers, b: *[]u8) void {
-        if (b.len == 0) return;
-        if (self.free_len == max_free) {
-            self.gpa.free(b.*);
-        } else {
-            self.free[self.free_len] = b.*;
-            self.free_len += 1;
-        }
-        b.* = &.{};
-    }
-};
+pub const Buffers = @import("buffers.zig").Pool(buffer_len);
 
 /// What every connection of a server has in common.
 pub const Config = struct {
     pair: *tls_mod.CertKeyPair,
     rng: std.Random.IoSource,
+    /// Offer HTTP/2.
+    http2: bool = false,
 
-    pub fn init(pair: *tls_mod.CertKeyPair, io: Io) Config {
-        return .{ .pair = pair, .rng = .{ .io = io } };
+    pub fn init(pair: *tls_mod.CertKeyPair, io: Io, http2: bool) Config {
+        return .{ .pair = pair, .rng = .{ .io = io }, .http2 = http2 };
     }
 };
 
@@ -74,6 +46,8 @@ pub const TlsSession = struct {
     /// Until the handshake is done.
     hs: ?*tls.nonblock.Server,
     conn: tls.nonblock.Connection = undefined,
+    /// The client chose HTTP/2.
+    http2: bool = false,
 
     /// `in[plain..plain_end]`: decrypted, not read yet. `in[start..end]`, behind it:
     /// ciphertext. Borrowed while any is there.
@@ -102,7 +76,7 @@ pub const TlsSession = struct {
             .auth = config.pair,
             .rng = config.rng.interface(),
             .now = Io.Clock.real.now(config.rng.io),
-            .alpn_protocols = &.{"http/1.1"},
+            .alpn_protocols = if (config.http2) &.{ "h2", "http/1.1" } else &.{"http/1.1"},
         });
         return .{ .buffers = buffers, .sock = sock, .hs = hs };
     }
@@ -153,6 +127,7 @@ pub const TlsSession = struct {
                 self.o_end = r.send.len;
                 if (hs.done()) {
                     self.conn = .init(hs.cipher().?);
+                    self.http2 = std.mem.eql(u8, hs.alpnProtocol() orelse "", "h2");
                     self.buffers.gpa.destroy(hs);
                     self.hs = null;
                     self.giveBack();
@@ -388,7 +363,7 @@ const Pair = struct {
             .client = undefined,
         };
         errdefer p.key.deinit(gpa);
-        p.config = .init(&p.key, testing.io);
+        p.config = .init(&p.key, testing.io, false);
         p.session = try .init(&p.buffers, .{ .context = p, .readFn = sockRead, .writeFn = sockWrite, .shutdownSendFn = sockShutdown }, &p.config);
         p.client = .init(.{ .rng = p.config.rng.interface(), .root_ca = .empty, .host = "localhost", .insecure_skip_verify = true, .now = .zero, .alpn_protocols = &.{"http/1.1"} });
         return p;

@@ -69,6 +69,12 @@ pub const Stream = struct {
     /// What the peer allows us to send; can be negative (§6.9.2).
     window: i64,
     out: Output = .{},
+    /// After `out`, the body comes from a producer of the caller, see `Piece.pull`.
+    pull: enum { none, ready, parked } = .none,
+    /// Ask it without window too: what it makes may wait, or be the end.
+    eager: bool = false,
+    /// For the caller.
+    context: ?*anyopaque = null,
     /// The taken part of `out` is being written.
     writing: bool = false,
     /// Order of service: the lowest goes first.
@@ -84,6 +90,13 @@ pub const Stream = struct {
     declared: ?usize = null,
     /// Counted against the body budget.
     held: usize = 0,
+
+    /// Whether what it has to send next is data.
+    fn needsWindow(st: *const Stream) bool {
+        if (st.out.head.len != 0) return false;
+        if (st.out.isEmpty()) return st.pull == .ready and !st.eager;
+        return st.out.data.len != 0;
+    }
 
     pub const Output = struct {
         /// An encoded header block.
@@ -103,6 +116,9 @@ pub const Piece = union(enum) {
     /// Whole frames.
     control: []const u8,
     stream: struct { stream: *Stream, head: []const u8, data: []const u8, end: bool, first_block: bool },
+    /// It is the turn of a stream with `pull` set to `ready`: up to `max` bytes may go.
+    /// Goes to `pulled`, not to `wrote`.
+    pull: struct { stream: *Stream, max: usize },
 };
 
 pub const Session = struct {
@@ -486,6 +502,7 @@ pub const Session = struct {
         }
         const st = self.nextStream() orelse return null;
         const room: u64 = @intCast(@max(0, @min(st.window, self.peer_window, frame.max_payload)));
+        if (st.out.isEmpty()) return .{ .pull = .{ .stream = st, .max = @intCast(room) } };
         const n: usize = @intCast(@min(room, st.out.data.len));
         const end = st.out.end and n == st.out.data.len;
         const piece = Piece{ .stream = .{ .stream = st, .head = st.out.head, .data = st.out.data[0..n], .end = end, .first_block = self.firstBlock(st.out.head) } };
@@ -513,8 +530,8 @@ pub const Session = struct {
     fn nextStream(self: *const Session) ?*Stream {
         var best: ?*Stream = null;
         for (self.streams.items) |st| {
-            if (st.aborted or st.writing or st.out.isEmpty()) continue;
-            if (st.out.head.len == 0 and st.out.data.len != 0 and (st.window <= 0 or self.peer_window <= 0)) continue;
+            if (st.aborted or st.writing or (st.out.isEmpty() and st.pull != .ready)) continue;
+            if (st.needsWindow() and (st.window <= 0 or self.peer_window <= 0)) continue;
             if (best == null or st.turn < best.?.turn) best = st;
         }
         return best;
@@ -528,8 +545,26 @@ pub const Session = struct {
 
     pub fn wrote(self: *Session, piece: Piece) void {
         switch (piece) {
-            .control => self.control_taken.clearRetainingCapacity(),
+            .control => if (self.control_taken.capacity > max_copy) self.control_taken.clearAndFree(self.gpa) else self.control_taken.clearRetainingCapacity(),
             .stream => |p| p.stream.writing = false,
+            .pull => unreachable,
+        }
+    }
+
+    /// The producer of `st` made `n` bytes, which the caller writes as one DATA frame.
+    pub fn pulled(self: *Session, st: *Stream, n: usize, end: bool, now: i96) void {
+        st.window -= @intCast(n);
+        self.peer_window -= @intCast(n);
+        self.turns += 1;
+        st.turn = self.turns;
+        if (n != 0) {
+            st.progress = now;
+            self.progress = now;
+        }
+        if (end) {
+            st.pull = .none;
+            st.ended = true;
+            self.active -= 1;
         }
     }
 
@@ -623,7 +658,7 @@ pub const Session = struct {
             if (st.aborted) continue;
             const until = if (st.state == .body)
                 st.deadline orelse continue
-            else if (st.out.head.len != 0 or st.out.data.len == 0 or st.writing)
+            else if (!st.needsWindow() or st.writing)
                 continue
             else if (st.window <= 0)
                 st.progress + limit
@@ -1095,6 +1130,7 @@ const Peer = struct {
         const piece = p.s.take(p.now) orelse return false;
         defer p.s.wrote(piece);
         switch (piece) {
+            .pull => return error.TestUnexpectedResult,
             .stream => |x| try p.line("{d}{s} {d}{s}", .{ x.stream.id, if (x.head.len != 0) " head" else "", x.data.len, if (x.end) " end" else "" }),
             .control => |bytes| {
                 var i: usize = 0;
@@ -1120,6 +1156,12 @@ const Peer = struct {
             },
         }
         return true;
+    }
+
+    fn expectOne(p: *Peer, want: []const u8) !void {
+        _ = try p.take();
+        defer p.out.clearRetainingCapacity();
+        try testing.expectEqualStrings(want, p.out.items);
     }
 
     /// Everything the session wants to write now.
@@ -1719,6 +1761,51 @@ test "session: a response without an end is reset, so it does not look complete"
     try p.expect("1 head 3\n");
     p.done(p.ready[0]);
     try p.expect("RST_STREAM 1 internal_error\n");
+}
+
+test "session: a producer is asked when it is its stream's turn and the client takes more" {
+    var p = try Peer.init(.{ .timeout_ns = 100 });
+    defer p.deinit();
+    const data: [40_000]u8 = @splat('d');
+    try p.put(.settings, 0, 0, "\x00\x04\x00\x00\x4e\x20"); // initial window 20000
+    try p.get(1, "/");
+    try p.get(3, "/");
+    try p.feed();
+    const a = p.ready[0];
+    const b = p.ready[1];
+    a.pull = .ready;
+    try testing.expect(p.s.send(a, .{ .head = "x" }, 0));
+    try testing.expect(p.s.send(b, .{ .head = "x", .data = &data, .end = true }, 0));
+    // The head first, and both in turns.
+    while (p.s.control.items.len != 0) _ = try p.take();
+    p.out.clearRetainingCapacity();
+    for ([_][]const u8{ "1 head 0\n", "3 head 16384\n" }) |want| {
+        _ = try p.take();
+        try testing.expectEqualStrings(want, p.out.items);
+        p.out.clearRetainingCapacity();
+    }
+    try testing.expectEqual(@as(usize, 16384), p.s.take(0).?.pull.max);
+    p.s.pulled(a, 15_000, false, 0);
+    try p.expectOne("3 3616\n");
+    try testing.expectEqual(@as(usize, 5000), p.s.take(0).?.pull.max);
+    // Nothing yet: others are not held up, and that is no timeout.
+    a.pull = .parked;
+    try testing.expect(!p.s.pending());
+    _ = p.s.tick(1000, "now");
+    try testing.expect(!a.aborted and b.aborted);
+    // Nor is it asked without window, which is one.
+    a.pull = .ready;
+    p.s.pulled(a, 5000, false, 1000);
+    while (p.s.control.items.len != 0) _ = try p.take();
+    try testing.expect(p.s.take(1000) == null);
+    try testing.expectEqual(@as(?i96, 1100), p.s.tick(1050, "now"));
+    // The end needs no more window than there is.
+    try p.put(.window_update, 0, 1, "\x00\x00\x00\x01");
+    try p.feed();
+    try testing.expectEqual(@as(usize, 1), p.s.take(1050).?.pull.max);
+    const active = p.s.active;
+    p.s.pulled(a, 0, true, 1050);
+    try testing.expect(a.ended and a.pull == .none and p.s.active == active - 1 and !p.s.pending());
 }
 
 test "fuzz: session" {

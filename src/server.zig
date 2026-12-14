@@ -201,12 +201,13 @@ pub const Options = struct {
     /// is rejected with a 1009 close. A single frame is separately bounded by
     /// `read_buffer_size`.
     ws_max_message_size: usize = 1 << 20,
-    /// Also speak HTTP/2 on the threaded backend: over TLS with clients that ask
+    /// Also speak HTTP/2: over TLS with clients that ask
     /// for it (ALPN `h2`), without TLS with clients that start with it ("prior
-    /// knowledge"). Off by default. `serveEvented` ignores it. See docs/http2.md.
+    /// knowledge"). Off by default. With `serveEvented`, handlers still run one at a
+    /// time per worker. See docs/http2.md.
     http2: bool = false,
-    /// Requests of one HTTP/2 connection that run at once, each in a task (thread)
-    /// of its own. Clients are told and wait; a request beyond it is refused.
+    /// Requests of one HTTP/2 connection in progress at once; on the threaded backend
+    /// each has a task (thread) of its own. Clients are told and wait; a request beyond it is refused.
     http2_max_concurrent_requests: u32 = 32,
 };
 
@@ -542,7 +543,7 @@ pub fn App(comptime AppState: type) type {
             if (!build_options.tls) @compileError("zax was built with -Dtls=false: serveEventedTls is not available");
             var pair = try tls_mod.loadCertKeyPair(self.gpa, io, cfg);
             defer pair.deinit(self.gpa);
-            const config: tls_session.Config = .init(&pair, io);
+            const config: tls_session.Config = .init(&pair, io, self.opts.http2);
             return self.runEvented(io, addr, opts, &config);
         }
 
@@ -679,6 +680,13 @@ pub fn App(comptime AppState: type) type {
                 .stream_idle_timeout_ms = opts.stream_idle_timeout_ms,
                 .ws_max_message_size = self.opts.ws_max_message_size,
                 .tls = tls_config,
+                .http2 = if (!self.opts.http2) null else .{
+                    .session = self.http2Config(),
+                    .idle_ns = @as(i96, self.opts.idle_timeout_ms) * std.time.ns_per_ms,
+                    .write_len = @max(self.opts.write_buffer_size, min_write_buffer_size),
+                    .repoll_ns = @as(i96, opts.stream_repoll_ms) * std.time.ns_per_ms,
+                    .stream_idle_ns = @as(i96, opts.stream_idle_timeout_ms) * std.time.ns_per_ms,
+                },
             };
 
             // Init workers.  Track counts separately so the single cleanup path
@@ -1032,6 +1040,16 @@ pub fn App(comptime AppState: type) type {
 
         const Http2 = struct { app: *Self, secure: bool };
 
+        fn http2Config(self: *const Self) h2.Config {
+            const limit = self.opts.read_buffer_size;
+            return .{
+                .max_streams = @max(1, self.opts.http2_max_concurrent_requests),
+                .max_header_list = limit,
+                .max_body = if (self.opts.max_body_size == 0) limit else @min(self.opts.max_body_size, limit),
+                .timeout_ns = @as(i96, self.opts.read_timeout_ms) * std.time.ns_per_ms,
+            };
+        }
+
         /// Serve a connection whose HTTP/2 preface was read. Returns whether
         /// `tc` got its close_notify.
         fn serveHttp2(self: *Self, io: Io, stream: net.Stream, cr: *ConnReader, w: *Io.Writer, tc: ?*tls_mod.TlsConn) bool {
@@ -1040,13 +1058,7 @@ pub fn App(comptime AppState: type) type {
             const buffered = cr.buffered().len;
             @memcpy(buf[0..buffered], cr.buffered());
 
-            const limit = self.opts.read_buffer_size;
-            const config = h2.Config{
-                .max_streams = @max(1, self.opts.http2_max_concurrent_requests),
-                .max_header_list = limit,
-                .max_body = if (self.opts.max_body_size == 0) limit else @min(self.opts.max_body_size, limit),
-                .timeout_ns = @as(i96, self.opts.read_timeout_ms) * std.time.ns_per_ms,
-            };
+            const config = self.http2Config();
             var ctx = Http2{ .app = self, .secure = tc != null };
             var conn = h2.Conn{
                 .io = io,
@@ -7853,6 +7865,15 @@ test "tls: bindTls + acceptLoop serve a large file" {
 }
 
 test "tls: HTTP/2 for clients that ask for it, HTTP/1.1 for the others" {
+    try tlsHttp2(false, 18506);
+}
+
+test "evented tls: HTTP/2 for clients that ask for it, HTTP/1.1 for the others" {
+    if (!evented_supported) return error.SkipZigTest;
+    try tlsHttp2(true, 18536);
+}
+
+fn tlsHttp2(evented: bool, port: u16) !void {
     if (!build_options.tls) return error.SkipZigTest;
     var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
     defer threaded.deinit();
@@ -7865,14 +7886,20 @@ test "tls: HTTP/2 for clients that ask for it, HTTP/1.1 for the others" {
     defer app.deinit();
     try app.get("/ping", pingHandler);
     try app.get("/scheme", schemeHandler);
-    try app.bindTls(io, .{ .ip4 = .loopback(18506) }, tls_fx.ec_path);
-    var loop = io.async(TestApp.acceptLoop, .{ &app, io });
+    const Evented = struct {
+        fn run(a: *TestApp, i: Io, p: u16) void {
+            a.serveEventedTls(i, .{ .ip4 = .loopback(p) }, tls_fx.ec_path, .{ .workers = 1 }) catch |e| std.debug.panic("serveEventedTls: {t}", .{e});
+        }
+    };
+    if (!evented) try app.bindTls(io, .{ .ip4 = .loopback(port) }, tls_fx.ec_path);
+    var loop = if (evented) io.async(Evented.run, .{ &app, io, port }) else io.async(TestApp.acceptLoop, .{ &app, io });
+    if (evented) sevWaitListening(port, 50);
     defer {
         app.requestShutdown(io);
         loop.await(io);
     }
     {
-        const t = try TlsTestClient.connect(io, 18506, .{ .alpn = &.{ "http/1.1", "h2" }, .plain_len = 32 * 1024 });
+        const t = try TlsTestClient.connect(io, port, .{ .alpn = &.{ "http/1.1", "h2" }, .plain_len = 32 * 1024 });
         defer t.deinit(io);
         try testing.expectEqualStrings("h2", t.conn.alpn_protocol.?);
         var wb: [1024]u8 = undefined;
@@ -7885,11 +7912,11 @@ test "tls: HTTP/2 for clients that ask for it, HTTP/1.1 for the others" {
     }
     for ([_][]const []const u8{ &.{"http/1.1"}, &.{} }) |alpn| {
         var out: [1024]u8 = undefined;
-        const resp = try tlsRequest(io, 18506, .{ .alpn = alpn }, "GET /scheme HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &out);
+        const resp = try tlsRequest(io, port, .{ .alpn = alpn }, "GET /scheme HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &out);
         try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK\r\n"));
     }
     // Whoever chose HTTP/2 must speak it.
-    const t = try TlsTestClient.connect(io, 18506, .{ .alpn = &.{"h2"} });
+    const t = try TlsTestClient.connect(io, port, .{ .alpn = &.{"h2"} });
     defer t.deinit(io);
     try t.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
     try testing.expectError(error.EndOfStream, t.reader().takeByte());
