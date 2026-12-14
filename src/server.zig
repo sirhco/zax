@@ -42,6 +42,7 @@ const err_mod = @import("error.zig");
 const observe_mod = @import("observe.zig");
 const ws_mod = @import("ws.zig");
 const tls_mod = if (build_options.tls) @import("tls.zig") else @import("no_tls.zig");
+const tls_session = if (build_options.tls) @import("reactor/tls_session.zig") else @import("reactor/no_tls_session.zig");
 const h2 = @import("h2.zig");
 const Counter = @import("counter.zig").Counter;
 const sock_writer = @import("sock_writer.zig");
@@ -531,7 +532,21 @@ pub fn App(comptime AppState: type) type {
             self.tls_pair = pair;
         }
 
-        /// Start the epoll-based evented backend. Linux only.
+        /// Serve HTTPS on the evented backend: `serveEvented` with TLS. Loads and
+        /// checks the cert/key pair first, with the same errors as `serveTls`; the
+        /// pair belongs to this call, not to the App.
+        ///
+        /// A handshake costs its worker CPU time during which nobody else is served,
+        /// about 0.1 ms with an EC key but 2 ms with RSA-2048: prefer EC here.
+        pub fn serveEventedTls(self: *Self, io: Io, addr: net.IpAddress, cfg: tls_mod.Tls, opts: EventedOptions) !void {
+            if (!build_options.tls) @compileError("zax was built with -Dtls=false: serveEventedTls is not available");
+            var pair = try tls_mod.loadCertKeyPair(self.gpa, io, cfg);
+            defer pair.deinit(self.gpa);
+            const config: tls_session.Config = .init(&pair, io);
+            return self.runEvented(io, addr, opts, &config);
+        }
+
+        /// Start the evented backend (epoll on Linux, kqueue on macOS and the BSDs).
         ///
         /// Spawns `opts.workers` (0 → affinity-mask CPU count) worker threads each owning a
         /// `SO_REUSEPORT` listen socket on `addr`. Blocks until all workers
@@ -541,12 +556,18 @@ pub fn App(comptime AppState: type) type {
         /// in `Ctx.io`). A handler that blocks stalls its worker's entire event
         /// loop. `Files` blocks for each disk read, also while the file is sent
         /// (at most 64 KiB per read, up to 1 MiB for a text file read whole).
-        pub fn serveEvented(self: *Self, io: Io, addr: net.IpAddress, opts: EventedOptions) error{
+        pub fn serveEvented(self: *Self, io: Io, addr: net.IpAddress, opts: EventedOptions) EventedError!void {
+            return self.runEvented(io, addr, opts, null);
+        }
+
+        const EventedError = error{
             EventedUnsupported,
             SystemResources,
             OutOfMemory,
             Unexpected,
-        }!void {
+        };
+
+        fn runEvented(self: *Self, io: Io, addr: net.IpAddress, opts: EventedOptions, tls_config: ?*const tls_session.Config) EventedError!void {
             // Supported on Linux (epoll) and macOS/BSD (kqueue).
             // Unsupported on Windows and wasm — no epoll/kqueue there.
             const reactor_supported = comptime switch (builtin.os.tag) {
@@ -570,6 +591,7 @@ pub fn App(comptime AppState: type) type {
             const AppIoBundle = struct {
                 app: *Self,
                 io: Io,
+                secure: bool,
                 /// R10: the dispatched request's record, held from `dispatch`
                 /// until `finish` knows what was really written. One slot, no
                 /// locking: only this bundle's worker thread touches it, and
@@ -594,7 +616,7 @@ pub fn App(comptime AppState: type) type {
                         conn_mod.monotonicNow()
                     else
                         0;
-                    var resp = b.app.dispatch(b.io, req, arena, rid, false);
+                    var resp = b.app.dispatch(b.io, req, arena, rid, b.secure);
                     // Echo request-id on the response header (mirrors threaded backend).
                     if (b.app.opts.request_id) {
                         resp = resp.withHeader(arena.allocator(), "x-request-id", rid) catch resp;
@@ -656,6 +678,7 @@ pub fn App(comptime AppState: type) type {
                 .stream_repoll_ms = opts.stream_repoll_ms,
                 .stream_idle_timeout_ms = opts.stream_idle_timeout_ms,
                 .ws_max_message_size = self.opts.ws_max_message_size,
+                .tls = tls_config,
             };
 
             // Init workers.  Track counts separately so the single cleanup path
@@ -665,7 +688,7 @@ pub fn App(comptime AppState: type) type {
             var spawn_err: ?anyerror = null;
 
             for (0..n_workers) |i| {
-                bundles[i] = AppIoBundle{ .app = self, .io = io };
+                bundles[i] = AppIoBundle{ .app = self, .io = io, .secure = tls_config != null };
                 const disp = Dispatcher{
                     .ctx = @ptrCast(&bundles[i]),
                     .dispatchFn = DispatchFn.dispatch,
@@ -8129,4 +8152,256 @@ test "streaming: input that nobody reads does not keep a waiting stream busy (ev
     try app.get("/idle", IdleStream.handler);
     try app.get("/ping", pingHandler);
     try testing.expectEqual(@as(usize, 0), try runServed(&app, 18527, true, run));
+}
+
+// ---------------------------------------------------------------------------
+// serveEventedTls, end to end. Ports 18520-18525 and 18528.
+// ---------------------------------------------------------------------------
+
+/// An app served by serveEventedTls in a thread of its own, with one worker.
+const EventedTls = struct {
+    threaded: Io.Threaded,
+    db: Db,
+    app: TestApp,
+    port: u16,
+    thread: std.Thread,
+    err: ?anyerror = null,
+
+    fn start(port: u16, opts: Options) !*EventedTls {
+        const s = try testing.allocator.create(EventedTls);
+        errdefer testing.allocator.destroy(s);
+        s.* = .{
+            .threaded = .init(testing.allocator, .{ .async_limit = .unlimited }),
+            .db = .{ .msg = "pong" },
+            .app = undefined,
+            .port = port,
+            .thread = undefined,
+        };
+        errdefer s.threaded.deinit();
+        s.app = try .init(testing.allocator, &s.db, opts);
+        errdefer s.app.deinit();
+        try s.app.get("/ping", pingHandler);
+        try s.app.get("/scheme", schemeHandler);
+        try s.app.get("/ws", wsEchoHandler);
+        try s.app.get("/big", stallHandler);
+        try s.app.post("/echo", echoBody);
+        s.thread = try .spawn(.{}, serve, .{s});
+        sevWaitListening(port, 50);
+        return s;
+    }
+
+    fn serve(s: *EventedTls) void {
+        s.app.serveEventedTls(s.threaded.io(), .{ .ip4 = .loopback(s.port) }, tls_fx.ec_pem, .{ .workers = 1 }) catch |e| {
+            s.err = e;
+        };
+    }
+
+    /// Returns what serving ended with.
+    fn stop(s: *EventedTls) ?anyerror {
+        s.app.requestShutdown(s.threaded.io());
+        s.thread.join();
+        const err = s.err;
+        s.app.deinit();
+        s.threaded.deinit();
+        testing.allocator.destroy(s);
+        return err;
+    }
+};
+
+const evented_tls_tests = build_options.tls and evented_supported;
+
+test "evented tls: requests, keep-alive, pipelining, close_notify, https" {
+    if (!evented_tls_tests) return error.SkipZigTest;
+    const s = try EventedTls.start(18520, .{ .read_buffer_size = 512 });
+    defer testing.expectEqual(null, s.stop()) catch @panic("serving failed");
+    const io = s.threaded.io();
+    const c = try TlsTestClient.connect(io, s.port, .{ .alpn = &.{ "h2", "http/1.1" }, .strict_close_notify = true });
+    defer c.deinit(io);
+    try testing.expectEqualStrings("http/1.1", c.conn.alpn_protocol.?);
+
+    var out: [4096]u8 = undefined;
+    try c.send("GET /ping HTTP/1.1\r\nHost: x\r\n\r\n");
+    try testing.expect(std.mem.endsWith(u8, readResp(c.reader(), &out), "pong"));
+    // A pause, so that the connection is idle and without buffers.
+    Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
+    try c.send("GET /scheme HTTP/1.1\r\nHost: x\r\n\r\n");
+    try testing.expect(std.mem.endsWith(u8, readResp(c.reader(), &out), "\r\n\r\nhttps"));
+    // 60 requests in one record, more than the turns of one event take in: no other
+    // event tells of the rest.
+    var many: std.ArrayList(u8) = .empty;
+    defer many.deinit(testing.allocator);
+    for (0..60) |_| try many.appendSlice(testing.allocator, "GET /ping HTTP/1.1\r\nHost: x\r\nX-Pad: " ++ &@as([200]u8, @splat('p')) ++ "\r\n\r\n");
+    try c.send(many.items);
+    for (0..60) |_| try testing.expect(std.mem.endsWith(u8, readResp(c.reader(), &out), "pong"));
+    try c.send("POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello");
+    try testing.expect(std.mem.endsWith(u8, readResp(c.reader(), &out), "hello"));
+    // strict_close_notify: without one this is an error, not the end.
+    try testing.expectEqual(@as(usize, 0), try c.reader().readSliceShort(&out));
+}
+
+test "evented tls: a body of many records arrives whole, also at a client that pauses" {
+    if (!evented_tls_tests) return error.SkipZigTest;
+    const s = try EventedTls.start(18521, .{});
+    defer testing.expectEqual(null, s.stop()) catch @panic("serving failed");
+    const io = s.threaded.io();
+    const c = try TlsTestClient.connect(io, s.port, .{});
+    defer c.deinit(io);
+    const r = c.reader();
+    try c.send("GET /big HTTP/1.1\r\nHost: x\r\n\r\n");
+    Io.sleep(io, .fromMilliseconds(200), .awake) catch {};
+    while (std.mem.indexOf(u8, r.buffered(), "\r\n\r\n") == null) try r.fillMore();
+    const head = std.mem.indexOf(u8, r.buffered(), "\r\n\r\n").? + 4;
+    try testing.expectEqual(stall_body.len, parseClen(r.buffered()[0..head]));
+    r.toss(head);
+    try r.discardAll(stall_body.len);
+    var out: [1024]u8 = undefined;
+    try c.send("GET /ping HTTP/1.1\r\nHost: x\r\n\r\n");
+    try testing.expect(std.mem.endsWith(u8, readResp(r, &out), "pong"));
+}
+
+test "evented tls: wss, many frames in one record" {
+    if (!evented_tls_tests) return error.SkipZigTest;
+    const s = try EventedTls.start(18522, .{ .read_buffer_size = 512 });
+    defer testing.expectEqual(null, s.stop()) catch @panic("serving failed");
+    const io = s.threaded.io();
+    const c = try TlsTestClient.connect(io, s.port, .{});
+    defer c.deinit(io);
+    const r = c.reader();
+    // The first frame comes with the handshake.
+    const hi = [_]u8{ 0x81, 0x82, 0, 0, 0, 0, 'h', 'i' };
+    try c.send("GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n" ++ hi);
+    while (std.mem.indexOf(u8, r.buffered(), "\r\n\r\n") == null) try r.fillMore();
+    try testing.expect(std.mem.startsWith(u8, r.buffered(), "HTTP/1.1 101"));
+    r.toss(std.mem.indexOf(u8, r.buffered(), "\r\n\r\n").? + 4);
+    try testing.expectEqualStrings("\x81\x02hi", try r.takeArray(4));
+    const frames: [1500][8]u8 = @splat(hi);
+    try c.send(@ptrCast(&frames));
+    for (0..frames.len) |_| try testing.expectEqualStrings("\x81\x02hi", try r.takeArray(4));
+    try c.send(&.{ 0x88, 0x80, 0, 0, 0, 0 });
+    try testing.expectEqualStrings("\x88\x00", try r.takeArray(2));
+}
+
+test "evented tls: limits for the handshake, a request and an idle client" {
+    if (!evented_tls_tests) return error.SkipZigTest;
+    const s = try EventedTls.start(18523, .{ .read_timeout_ms = 600, .idle_timeout_ms = 1200 });
+    defer testing.expectEqual(null, s.stop()) catch @panic("serving failed");
+    const io = s.threaded.io();
+    var got: [2048]u8 = undefined;
+    const addr: net.IpAddress = .{ .ip4 = .loopback(s.port) };
+    {
+        // A byte now and then of a record that never ends does not buy time.
+        const cs = try addr.connect(io, .{ .mode = .stream });
+        defer cs.close(io);
+        const t0 = nowNs(io);
+        stallSend(cs, io, "\x16\x03\x01\x02\x00\x01") catch {};
+        for (0..4) |_| {
+            Io.sleep(io, .fromMilliseconds(100), .awake) catch {};
+            stallSend(cs, io, "\x00") catch {};
+        }
+        const res = try waitServerClose(io, cs.socket, &got);
+        try testing.expectEqual(@as(usize, 0), res.n);
+        try testing.expect(nowNs(io) - t0 < 1100 * std.time.ns_per_ms);
+    }
+    {
+        // Not TLS at all: closed at once, without an HTTP answer.
+        const cs = try addr.connect(io, .{ .mode = .stream });
+        defer cs.close(io);
+        try stallSend(cs, io, "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n");
+        const res = try waitServerClose(io, cs.socket, &got);
+        try testing.expectEqual(@as(usize, 0), res.n);
+        try testing.expect(res.ms < 400);
+    }
+    {
+        const c = try TlsTestClient.connect(io, s.port, .{});
+        defer c.deinit(io);
+        try c.send("GET /ping HTT");
+        try testing.expect(std.mem.startsWith(u8, readResp(c.reader(), &got), "HTTP/1.1 408"));
+    }
+    // Records without data are no request and no sign of life.
+    for ([_]bool{ false, true }) |ws| {
+        const c = try TlsTestClient.connect(io, s.port, .{ .strict_close_notify = true });
+        defer c.deinit(io);
+        if (ws) {
+            try c.send("GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+            try testing.expect(std.mem.startsWith(u8, readResp(c.reader(), &got), "HTTP/1.1 101"));
+        }
+        const t0 = nowNs(io);
+        for (0..8) |_| {
+            var rec: [64]u8 = undefined;
+            stallSend(c.stream, io, try c.conn.cipher.encrypt(&rec, .application_data, "")) catch break;
+            Io.sleep(io, .fromMilliseconds(100), .awake) catch {};
+        }
+        try testing.expectEqual(@as(usize, 0), try c.reader().readSliceShort(&got));
+        const ms = @divTrunc(nowNs(io) - t0, std.time.ns_per_ms);
+        try testing.expect(ms > 900 and ms < 1800);
+    }
+    {
+        // Idle after the handshake is like idle between requests: no 408.
+        const c = try TlsTestClient.connect(io, s.port, .{ .strict_close_notify = true });
+        defer c.deinit(io);
+        const t0 = nowNs(io);
+        try testing.expectEqual(@as(usize, 0), try c.reader().readSliceShort(&got));
+        try testing.expect(nowNs(io) - t0 > 900 * std.time.ns_per_ms);
+    }
+}
+
+test "evented tls: part of a record is subject to read_timeout_ms, also without an idle limit" {
+    if (!evented_tls_tests) return error.SkipZigTest;
+    const s = try EventedTls.start(18528, .{ .read_timeout_ms = 500, .idle_timeout_ms = 0 });
+    defer testing.expectEqual(null, s.stop()) catch @panic("serving failed");
+    const io = s.threaded.io();
+    const c = try TlsTestClient.connect(io, s.port, .{ .strict_close_notify = true });
+    defer c.deinit(io);
+    // An empty record in two parts: no request, and the limit is off again after it.
+    var rec: [64]u8 = undefined;
+    const empty = try c.conn.cipher.encrypt(&rec, .application_data, "");
+    try stallSend(c.stream, io, empty[0..7]);
+    Io.sleep(io, .fromMilliseconds(100), .awake) catch {};
+    try stallSend(c.stream, io, empty[7..]);
+    Io.sleep(io, .fromMilliseconds(800), .awake) catch {};
+    var out: [1024]u8 = undefined;
+    try c.send("GET /ping HTTP/1.1\r\nHost: x\r\n\r\n");
+    try testing.expect(std.mem.endsWith(u8, readResp(c.reader(), &out), "pong"));
+    const t0 = nowNs(io);
+    try stallSend(c.stream, io, "\x17\x03\x03\x00\x40half");
+    try testing.expectEqual(@as(usize, 0), try c.reader().readSliceShort(&out));
+    const ms = @divTrunc(nowNs(io) - t0, std.time.ns_per_ms);
+    try testing.expect(ms > 350 and ms < 1500);
+}
+
+test "evented tls: a bad pair is reported before the port is bound" {
+    if (!evented_tls_tests) return error.SkipZigTest;
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "" };
+    var app = try TestApp.init(testing.allocator, &db, .{});
+    defer app.deinit();
+    const addr: net.IpAddress = .{ .ip4 = .loopback(18524) };
+    try testing.expectError(error.KeyCertMismatch, app.serveEventedTls(io, addr, .{
+        .cert = .{ .pem = tls_fx.ec_cert },
+        .key = .{ .pem = tls_fx.ec2_key },
+    }, .{}));
+    var srv = try addr.listen(io, .{});
+    srv.socket.close(io);
+}
+
+test "evented tls: shutdown closes open connections, and the App keeps no certificate" {
+    if (!evented_tls_tests) return error.SkipZigTest;
+    const s = try EventedTls.start(18525, .{});
+    const io = s.threaded.io();
+    var idle: [3]*TlsTestClient = undefined;
+    for (&idle) |*c| c.* = try TlsTestClient.connect(io, s.port, .{ .strict_close_notify = true });
+    var half = try (net.IpAddress{ .ip4 = .loopback(s.port) }).connect(io, .{ .mode = .stream });
+    defer half.close(io);
+    try stallSend(half, io, "\x16\x03\x01");
+    Io.sleep(io, .fromMilliseconds(50), .awake) catch {};
+    try testing.expect(s.app.tls_pair == null);
+    s.app.requestShutdown(io);
+    var buf: [16]u8 = undefined;
+    for (idle) |c| try testing.expectEqual(@as(usize, 0), try c.reader().readSliceShort(&buf));
+    for (idle) |c| c.deinit(io);
+    try testing.expectEqual(null, s.stop());
 }

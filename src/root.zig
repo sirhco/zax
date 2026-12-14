@@ -125,6 +125,7 @@ test {
     // `zig build test`.
     std.testing.refAllDecls(@This());
     _ = tls_mod;
+    if (@import("build_options").tls) _ = @import("reactor/tls_session.zig");
     _ = @import("h2.zig");
     _ = @import("counter.zig");
     _ = @import("sock_writer.zig");

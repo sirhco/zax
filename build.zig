@@ -38,7 +38,7 @@ pub fn build(b: *std.Build) void {
         b.option(bool, "trace-latency", "Enable compile-time phase timers in handleConn (default: false)") orelse false,
     );
 
-    const with_tls = b.option(bool, "tls", "Build native TLS: serveTls and bindTls (default: true)") orelse true;
+    const with_tls = b.option(bool, "tls", "Build native TLS: serveTls, bindTls and serveEventedTls (default: true)") orelse true;
     opts.addOption(bool, "tls", with_tls);
 
     const mod = b.addModule("zax", .{
@@ -54,7 +54,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
     mod.addOptions("build_options", opts);
-    // Pure-Zig TLS 1.3 (ianic/tls.zig), pinned in build.zig.zon; used by serveTls.
+    // Pure-Zig TLS 1.3 (ianic/tls.zig), pinned in build.zig.zon; used by serveTls and serveEventedTls.
     // A lazy dependency: fetched only when asked for here.
     if (with_tls) mod.addImport("tls", b.dependency("tls", .{ .target = target, .optimize = optimize }).module("tls"));
 

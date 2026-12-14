@@ -9,7 +9,8 @@
 //! conn.step is naturally idempotent for a given readiness state, receiving two
 //! Events for the same fd in one batch (one readable, one writable) simply
 //! means step() runs twice — the second call will immediately return WouldBlock
-//! or be a no-op.  This is correct and safe.
+//! or be a no-op.  But the first one may close the connection, and its slot get a
+//! new one before the second: the worker tells them apart by `Worker.token`.
 //!
 //! Level-triggered: kqueue is level-triggered by default (EV_CLEAR is NOT set),
 //! matching epoll's default mode.

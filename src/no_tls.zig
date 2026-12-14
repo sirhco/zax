@@ -1,5 +1,5 @@
 //! Stands in for tls.zig when zax is built with `-Dtls=false`: the same names, so
-//! that server.zig needs no branches. `serveTls` and `bindTls` do not compile
+//! that server.zig needs no branches. `serveTls`, `bindTls` and `serveEventedTls` do not compile
 //! then, so no connection is ever a TLS one and nothing here runs.
 
 const std = @import("std");

@@ -41,6 +41,9 @@
 //! sync/compute-only extractors (Path, Query, Json, State, etc.).
 
 const std = @import("std");
+const build_options = @import("build_options");
+const tls_session = if (build_options.tls) @import("tls_session.zig") else @import("no_tls_session.zig");
+const TlsSession = tls_session.TlsSession;
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const net = std.Io.net;
@@ -83,6 +86,8 @@ pub const WorkerOpts = struct {
     /// stalls on loopback where the default send buffer is too large.
     sndbuf_override: u32 = 0,
     ws_max_message_size: usize = 1 << 20,
+    /// Set: every connection speaks TLS. Must outlive the worker.
+    tls: ?*const tls_session.Config = null,
 };
 
 // Whether this platform has a functional reactor backend.
@@ -90,6 +95,9 @@ const reactor_supported = switch (builtin.os.tag) {
     .linux, .macos, .ios, .tvos, .watchos, .visionos, .maccatalyst, .driverkit, .freebsd, .dragonfly, .netbsd, .openbsd => true,
     else => false,
 };
+
+/// Steps that one event gives a connection whose TLS layer holds more input.
+const max_tls_rounds = 16;
 
 /// Wait between accepts while they fail for lack of fds or memory.
 pub const accept_retry_ms = 100;
@@ -119,6 +127,8 @@ pub const Worker = struct {
     /// the loop drains wake_rd.  Both are CLOEXEC | NONBLOCK.
     wake_rd: i32,
     wake_wr: i32,
+    /// Shared by the connections' TLS sessions, which point here.
+    tls_buffers: tls_session.Buffers,
     /// Set when accept fails for a reason that lasts, such as fd exhaustion.
     /// The listen fd is removed from the poller to stop busy-spinning; it is
     /// re-added in closeSlot once a slot + fd frees up, and by `run` at
@@ -258,6 +268,7 @@ pub const Worker = struct {
             .listen_fd = lfd,
             .wake_rd = wake_rd,
             .wake_wr = wake_wr,
+            .tls_buffers = .{ .gpa = gpa },
         };
     }
 
@@ -269,6 +280,7 @@ pub const Worker = struct {
         self.poller.deinit();
         self.timer.deinit();
         for (self.slots) |*s| s.deinit(self.gpa);
+        self.tls_buffers.deinit();
         self.gpa.free(self.slots);
         self.gpa.free(self.free);
         self.* = undefined;
@@ -346,10 +358,11 @@ pub const Worker = struct {
                     // Shutdown check happens after the event loop below.
                 } else {
                     // Connection event.
-                    const slot_idx: usize = @intCast(ev.data);
+                    const slot_idx: usize = @as(u32, @truncate(ev.data));
                     if (slot_idx >= self.opts.max_connections) continue; // stale
                     const slot = &self.slots[slot_idx];
-                    if (!slot.active) continue; // stale event for a recycled slot
+                    // Stale event for a slot that was closed, and maybe used again.
+                    if (!slot.active or ev.data != self.token(slot_idx)) continue;
 
                     const fd = slot.fd;
 
@@ -368,8 +381,7 @@ pub const Worker = struct {
                         // kernel buffer — read and answer it, then close
                         // (a lingering slot discards the rest up to the EOF and closes).
                         slot.conn.peer_eof = true;
-                        const t = sockTransport(fd);
-                        self.handleStepResult(slot_idx, fd, slot.conn.step(t, self.dispatcher), &slot.conn);
+                        self.stepConn(slot_idx, fd);
                         continue;
                     }
 
@@ -378,18 +390,21 @@ pub const Worker = struct {
 
                     // If the slot is in WS mode, route to the session.
                     if (slot.ws != null) {
-                        const t = sockTransport(fd);
-                        const result = if (ev.writable)
-                            slot.ws.?.onWritable(t)
-                        else
-                            slot.ws.?.onReadable(t);
+                        const t = slot.transport();
+                        const sess = &slot.ws.?;
+                        // With TLS, "writable" can stand for input: see awaitInput.
+                        const write = ev.writable and (slot.tls == null or sess.o_end > sess.o_start);
+                        if (!write and slot.noData()) {
+                            // The idle deadline stands.
+                            self.awaitInput(slot_idx, fd) catch self.closeWsSlot(slot_idx, fd);
+                            continue;
+                        }
+                        const result = if (write) sess.onWritable(t) else sess.onReadable(t);
                         self.handleWsResult(slot_idx, fd, result);
                         continue;
                     }
 
-                    const t = sockTransport(fd);
-                    const result = slot.conn.step(t, self.dispatcher);
-                    self.handleStepResult(slot_idx, fd, result, &slot.conn);
+                    self.stepConn(slot_idx, fd);
                 }
             }
 
@@ -529,12 +544,22 @@ pub const Worker = struct {
             slot.conn = Conn.init(slot.read_buf, slot.write_buf, &slot.arena);
             applyConnConfig(&slot.conn, self.opts);
             slot.conn.date_cache = &self.date_cache;
+            if (self.opts.tls) |config| {
+                slot.tls = TlsSession.init(&self.tls_buffers, sockTransport(conn_fd), config) catch {
+                    closeFd(conn_fd);
+                    self.freeSlot(slot_idx);
+                    continue;
+                };
+            }
             slot.fd = conn_fd;
             slot.active = true;
             slot.parked = false;
+            slot.idle_deadline_ns = null;
+            slot.generation +%= 1;
 
             // Register with poller (start readable).
-            self.poller.add(conn_fd, @intCast(slot_idx), true, false) catch {
+            self.poller.add(conn_fd, self.token(slot_idx), true, false) catch {
+                slot.endTls();
                 closeFd(conn_fd);
                 self.freeSlot(slot_idx);
                 continue;
@@ -552,8 +577,56 @@ pub const Worker = struct {
             // switches to read_timeout_ms (conn.step's keep_alive_idle arm).
             // idle_timeout_ms == 0 → no deadline, no timer entry.
             slot.conn.armIdle();
+            // A TLS connection has its handshake to do first, like on the threaded
+            // backend within read_timeout_ms if that is set.
+            if (slot.tls != null and self.opts.read_timeout_ms != 0)
+                slot.conn.deadline_ns = monotonicNow() + @as(i96, self.opts.read_timeout_ms) * std.time.ns_per_ms;
             if (slot.conn.deadline_ns != no_deadline) self.timer.insert(slot_idx, slot.conn.deadline_ns);
         }
+    }
+
+    /// Run the connection, after its TLS handshake if it has one.
+    fn stepConn(self: *Worker, slot_idx: usize, fd: i32) void {
+        const slot = &self.slots[slot_idx];
+        const c = &slot.conn;
+        if (slot.handshaking()) {
+            const write = switch (slot.tls.?.handshake()) {
+                .want_read => false,
+                .want_write => true,
+                .closed => return self.closeSlot(slot_idx, fd),
+                .done => {
+                    // From here on like a connection just accepted.
+                    c.armIdle();
+                    return self.stepConn(slot_idx, fd);
+                },
+            };
+            if (!write and c.peer_eof) return self.closeSlot(slot_idx, fd);
+            // The deadline set at accept stays: it is for the whole handshake.
+            (if (write) self.rearmWrite(fd, slot_idx, c) else self.interest(slot_idx, fd, true, false)) catch
+                self.closeSlot(slot_idx, fd);
+            return;
+        }
+        const t = slot.transport();
+        var result: conn_mod.StepResult = .want_read;
+        for (0..max_tls_rounds) |_| {
+            // Between requests, a record without data is not the start of the next
+            // one: the idle deadline stands.
+            if (c.state == .keep_alive_idle and slot.noData()) {
+                slot.limitRecord();
+                break;
+            }
+            slot.idle_deadline_ns = null;
+            result = c.step(t, self.dispatcher);
+            // No event announces input that the TLS layer has taken from the socket.
+            if (result != .want_read or !slot.readable()) break;
+        }
+        self.handleStepResult(slot_idx, fd, result, c);
+    }
+
+    /// Wait for input. If the TLS layer has some already, wait for the socket to be
+    /// writable too: that is at once, after others had their turn.
+    fn awaitInput(self: *Worker, slot_idx: usize, fd: i32) !void {
+        try self.interest(slot_idx, fd, true, self.slots[slot_idx].readable());
     }
 
     fn handleStepResult(
@@ -567,11 +640,11 @@ pub const Worker = struct {
             .want_read => {
                 // R7: after the peer's EOF nothing more can arrive; a read wait
                 // would never end (Conn does not ask for one, but be safe).
-                if (c.peer_eof) {
+                if (c.peer_eof and !self.slots[slot_idx].readable()) {
                     self.closeSlot(slot_idx, fd);
                     return;
                 }
-                self.interest(slot_idx, fd, true, false) catch {
+                self.awaitInput(slot_idx, fd) catch {
                     // epoll_ctl MOD failed — connection is unregisterable; close it.
                     self.closeSlot(slot_idx, fd);
                     return;
@@ -634,7 +707,7 @@ pub const Worker = struct {
                 );
                 slot.ws.?.bind();
                 slot.ws.?.seed(c.read_buf[c.r_start..c.r_end]);
-                const ws_result = slot.ws.?.start(sockTransport(fd));
+                const ws_result = slot.ws.?.start(slot.transport());
                 // A hup that came with the handshake: what arrived before it has
                 // been answered; like any WebSocket slot after a hup, it closes.
                 self.handleWsResult(slot_idx, fd, if (c.peer_eof) .done_close else ws_result);
@@ -644,30 +717,41 @@ pub const Worker = struct {
 
     /// Wait for what the slot's WebSocket session asks for, or close it. The
     /// slot may be free again on return.
-    fn handleWsResult(self: *Worker, slot_idx: usize, fd: i32, result: conn_mod.StepResult) void {
+    fn handleWsResult(self: *Worker, slot_idx: usize, fd: i32, first: conn_mod.StepResult) void {
+        const slot = &self.slots[slot_idx];
+        var result = first;
+        for (1..max_tls_rounds) |_| {
+            if (result != .want_read or !slot.readable()) break;
+            result = slot.ws.?.onReadable(slot.transport());
+        }
         const write = switch (result) {
             .want_read => false,
             .want_write => true,
             // The last two are not expected from WsSession; treat as close.
             .done_close, .want_stream_repoll, .upgraded => return self.closeWsSlot(slot_idx, fd),
         };
-        self.interest(slot_idx, fd, !write, write) catch return self.closeWsSlot(slot_idx, fd);
-        self.armWsIdle(slot_idx, &self.slots[slot_idx].conn);
+        (if (write) self.interest(slot_idx, fd, false, true) else self.awaitInput(slot_idx, fd)) catch
+            return self.closeWsSlot(slot_idx, fd);
+        self.armWsIdle(slot_idx, &slot.conn);
     }
 
-    /// Re-arm a connection for writing. After the peer's EOF (R7) the hup
-    /// (which would be reported forever) is left out.
+    /// What the poller reports for the slot's connection. kqueue can report one fd
+    /// twice in a batch; by the second time, the slot may have a new connection.
+    fn token(self: *const Worker, slot_idx: usize) u64 {
+        return @as(u64, self.slots[slot_idx].generation) << 32 | @as(u32, @intCast(slot_idx));
+    }
+
     /// Wait for the fd to be readable and/or writable, and for the peer's going away.
     fn interest(self: *Worker, slot_idx: usize, fd: i32, read: bool, write: bool) !void {
         self.unpark(slot_idx, fd);
-        try self.poller.mod(fd, @intCast(slot_idx), read, write);
+        try self.poller.mod(fd, self.token(slot_idx), read, write);
     }
 
     /// Wait for the peer's going away only.
     fn park(self: *Worker, slot_idx: usize, fd: i32) !void {
         const slot = &self.slots[slot_idx];
         if (slot.parked) return;
-        try self.poller.park(fd, @intCast(slot_idx));
+        try self.poller.park(fd, self.token(slot_idx));
         slot.parked = true;
     }
 
@@ -677,15 +761,17 @@ pub const Worker = struct {
         slot.parked = false;
     }
 
+    /// Re-arm a connection for writing. After the peer's EOF (R7) the hup
+    /// (which would be reported forever) is left out.
     fn rearmWrite(self: *Worker, fd: i32, slot_idx: usize, c: *const Conn) !void {
         self.unpark(slot_idx, fd);
-        if (c.peer_eof) return self.poller.modNoHup(fd, @intCast(slot_idx), true);
+        if (c.peer_eof) return self.poller.modNoHup(fd, self.token(slot_idx), true);
         return self.interest(slot_idx, fd, false, true);
     }
 
     fn closeWsSlot(self: *Worker, slot_idx: usize, fd: i32) void {
         const slot = &self.slots[slot_idx];
-        if (slot.ws) |*sess| sess.onClose(sockTransport(fd));
+        if (slot.ws) |*sess| sess.onClose(slot.transport());
         slot.ws = null;
         self.closeSlot(slot_idx, fd);
     }
@@ -700,6 +786,7 @@ pub const Worker = struct {
     }
 
     fn closeSlot(self: *Worker, slot_idx: usize, fd: i32) void {
+        self.slots[slot_idx].endTls();
         self.poller.del(fd);
         closeFd(fd);
         self.timer.remove(slot_idx);
@@ -747,9 +834,10 @@ pub const Worker = struct {
         for (self.slots, 0..) |*slot, i| {
             if (!slot.active) continue;
             if (slot.ws) |*sess| {
-                sess.onClose(sockTransport(slot.fd));
+                sess.onClose(slot.transport());
                 slot.ws = null;
             }
+            slot.endTls();
             self.poller.del(slot.fd);
             closeFd(slot.fd);
             self.timer.remove(i);
@@ -780,9 +868,53 @@ const Slot = struct {
     fd: i32 = -1,
     active: bool = false,
     parked: bool = false, // see Worker.park
+    generation: u32 = 0, // of connections in this slot, see Worker.token
     free_idx: usize = 0, // index back into Worker.slots (set at alloc time)
     ws: ?ws_session.WsSession = null,
     ws_out_buf: []u8 = &.{}, // outbound WS buffer (lazily allocated on upgrade)
+    tls: ?TlsSession = null, // while active, with WorkerOpts.tls
+    idle_deadline_ns: ?i96 = null, // while a shorter one holds, see limitRecord
+
+    fn transport(self: *Slot) Transport {
+        return if (self.tls) |*t| t.transport() else sockTransport(self.fd);
+    }
+
+    fn handshaking(self: *const Slot) bool {
+        return if (self.tls) |*t| t.hs != null else false;
+    }
+
+    /// Whether input waits that the poller does not know of.
+    fn readable(self: *const Slot) bool {
+        return if (self.tls) |*t| t.readable() else false;
+    }
+
+    /// Whether the event was only for the TLS layer: nothing to read came of it.
+    fn noData(self: *Slot) bool {
+        return if (self.tls) |*t| t.advance() == .nothing else false;
+    }
+
+    /// The rest of a record has to come within read_timeout_ms. Whether it is a
+    /// request or not shows then; if not, the idle deadline holds again.
+    fn limitRecord(self: *Slot) void {
+        const c = &self.conn;
+        if (!self.tls.?.partial()) {
+            c.deadline_ns = self.idle_deadline_ns orelse return;
+            self.idle_deadline_ns = null;
+        } else if (self.idle_deadline_ns == null and c.read_timeout_ms != 0) {
+            self.idle_deadline_ns = c.deadline_ns;
+            const limit = monotonicNow() + @as(i96, c.read_timeout_ms) * std.time.ns_per_ms;
+            if (c.deadline_ns == no_deadline or limit < c.deadline_ns) c.deadline_ns = limit;
+        }
+    }
+
+    /// Before the fd is closed.
+    fn endTls(self: *Slot) void {
+        if (self.tls) |*t| {
+            t.close();
+            t.deinit();
+        }
+        self.tls = null;
+    }
 
     // No allocation here — record sizes + init the (lazy) arena. Infallible.
     fn init(gpa: std.mem.Allocator, read_buf_size: usize, write_buf_size: usize) Slot {
@@ -902,13 +1034,14 @@ fn expiredCb(slot_idx: usize) void {
         return;
     }
 
+    // The handshake took too long: close without a word.
+    if (slot.handshaking()) return w.closeSlot(slot_idx, fd);
+
     const result = slot.conn.onDeadline();
     switch (result) {
         .want_write => {
             // Send the 408 best-effort.
-            const t = sockTransport(fd);
-            const r2 = slot.conn.step(t, w.dispatcher);
-            w.handleStepResult(slot_idx, fd, r2, &slot.conn);
+            w.stepConn(slot_idx, fd);
         },
         .done_close => {
             w.closeSlot(slot_idx, fd);
