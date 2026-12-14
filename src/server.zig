@@ -265,7 +265,10 @@ pub fn App(comptime AppState: type) type {
         rid_counter: Counter = .{},
         /// Pointers to live evented workers — set by `serveEvented` before threads
         /// start, cleared before the frame returns. `requestShutdown` wakes them.
-        evented_workers: ?[]*worker_mod.Worker = null,
+        evented_workers: std.atomic.Value(?*const []*worker_mod.Worker) = .init(null),
+        /// Calls that may be using `evented_workers`. Not a lock, so that
+        /// `requestShutdown` can run in a signal handler.
+        evented_wakers: std.atomic.Value(usize) = .init(0),
         /// Certificate/key pair for `serveTls` (loaded by `loadTls`); owned by
         /// the App, freed by `deinit`. Null for plain `serve`.
         tls_pair: ?tls_mod.CertKeyPair = null,
@@ -685,7 +688,7 @@ pub fn App(comptime AppState: type) type {
             if (spawn_err == null) {
                 // Register worker pointers BEFORE spawning threads so
                 // requestShutdown can safely wake them.
-                self.evented_workers = worker_ptrs;
+                self.evented_workers.store(&worker_ptrs, .seq_cst);
 
                 // Spawn threads.
                 for (0..n_workers) |i| {
@@ -699,15 +702,15 @@ pub fn App(comptime AppState: type) type {
 
             if (spawn_err) |e| {
                 // Single cleanup path for both init-failure and spawn-failure.
-                // Order: signal shutdown → wake+join live threads → deinit each
-                // initialised worker exactly once → clear evented_workers.
+                // Order: signal shutdown → wake+join live threads → clear
+                // evented_workers → deinit each initialised worker exactly once.
                 self.shutting_down.store(true, .release);
                 for (0..spawned) |j| {
                     workers_slice[j].wake();
                     threads[j].join();
                 }
+                self.forgetEventedWorkers();
                 for (0..inited) |j| workers_slice[j].deinit();
-                self.evented_workers = null;
                 return switch (@as(anyerror, e)) {
                     error.OutOfMemory => error.OutOfMemory,
                     else => error.SystemResources,
@@ -717,13 +720,19 @@ pub fn App(comptime AppState: type) type {
             // Join all threads.
             for (0..n_workers) |i| threads[i].join();
 
-            // Clear evented_workers before frame returns (pointers become dangling).
-            self.evented_workers = null;
+            // Before the workers go: requestShutdown may be about to wake them.
+            self.forgetEventedWorkers();
 
             // Deinit workers exactly once on the normal path.
             for (0..n_workers) |i| workers_slice[i].deinit();
 
             if (comptime build_options.trace_latency) global_trace.dump();
+        }
+
+        /// Returns once no `requestShutdown` uses the workers any more.
+        fn forgetEventedWorkers(self: *Self) void {
+            self.evented_workers.store(null, .seq_cst);
+            while (self.evented_wakers.load(.seq_cst) != 0) std.Thread.yield() catch {};
         }
 
         /// Request a graceful shutdown: stop accepting (by closing the listening
@@ -743,8 +752,10 @@ pub fn App(comptime AppState: type) type {
                 s.socket.close(io);
             }
             // Wake all evented workers so they break out of epoll_wait.
-            if (self.evented_workers) |ws| {
-                for (ws) |w| w.wake();
+            {
+                _ = self.evented_wakers.fetchAdd(1, .seq_cst);
+                defer _ = self.evented_wakers.fetchSub(1, .seq_cst);
+                if (self.evented_workers.load(.seq_cst)) |ws| for (ws.*) |w| w.wake();
             }
             if (comptime build_options.trace_latency) global_trace.dump();
         }
@@ -8048,5 +8059,28 @@ test "requestShutdown may be called more than once" {
     app.requestShutdown(io);
     app.requestShutdown(io);
     loop.await(io);
+    app.requestShutdown(io);
+}
+
+test "requestShutdown may be called more than once (evented)" {
+    if (!evented_supported) return error.SkipZigTest;
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, .{});
+    defer app.deinit();
+    const Serve = struct {
+        fn run(a: *TestApp, i: Io, done: *std.atomic.Value(bool)) void {
+            a.serveEvented(i, .{ .ip4 = .loopback(18526) }, .{ .workers = 2 }) catch {};
+            done.store(true, .release);
+        }
+    };
+    var done: std.atomic.Value(bool) = .init(false);
+    const thread = try std.Thread.spawn(.{}, Serve.run, .{ &app, io, &done });
+    sevWaitListening(18526, 50);
+    // Also while the workers are being freed.
+    while (!done.load(.acquire)) app.requestShutdown(io);
+    thread.join();
     app.requestShutdown(io);
 }
