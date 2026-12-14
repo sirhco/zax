@@ -642,7 +642,8 @@ first route, and a server that merges slashes resolves that to `admin/x`.
 
 Zax can terminate TLS itself: `app.serveTls` serves HTTP/1.1 (and `wss://`)
 over TLS 1.3 on the threaded backend, using the pinned pure-Zig
-[ianic/tls.zig](https://github.com/ianic/tls.zig) package (ALPN `http/1.1`).
+[ianic/tls.zig](https://github.com/ianic/tls.zig) package. With `.http2 = true` it
+also serves HTTP/2 (see [below](#http2)).
 Certificate and key are PEM, from a file path (relative to the process cwd) or
 from bytes:
 
@@ -668,6 +669,21 @@ of plaintext `serve` is still the recommended production setup** — enable
 `.trust_forwarded = true` and read `zax.Forwarded` for the real
 scheme/host/IP. Both, plus an HTTP→HTTPS redirect recipe, are in
 [`docs/deploy-https.md`](docs/deploy-https.md).
+
+## HTTP/2
+
+Off by default; `.http2 = true` turns it on for the threaded backend:
+
+```zig
+var app = try zax.App(*const Db).init(init.gpa, &db, .{ .http2 = true });
+```
+
+`serveTls` then offers HTTP/2 to clients that ask for it, and `serve` accepts it from
+clients that start with it (`curl --http2-prior-knowledge`). HTTP/1.1 keeps working on
+the same port. Handlers need no changes. Requests of one connection run at the same
+time, each in its own thread, at most `http2_max_concurrent_requests` (32). Not
+included: `serveEvented`, WebSocket over HTTP/2, trailers and so gRPC, server push.
+Limits, threads and speed: [docs/http2.md](docs/http2.md).
 
 ## Run
 
@@ -870,8 +886,9 @@ Configurable via `ServerOptions`:
 | `idle_timeout_ms` | `60000` | max wait for a request's first byte, on a new or keep-alive connection → connection closed silently |
 | `max_in_flight` | `0` (unbounded) | threaded backend: open connections served at once; further ones wait in the accept backlog |
 
-`serve` and `serveTls` use one thread per open connection, idle ones included, and
-set no limit of their own. On a server that untrusted clients can reach, set
+`serve` and `serveTls` use one thread per open connection, idle ones included (with
+[HTTP/2](docs/http2.md#limits) two, and one more per running request), and set no
+limit of their own. On a server that untrusted clients can reach, set
 `max_in_flight` to bound the open connections and their buffers. Idle connections
 count towards it, so choose a value well above the number of connections you expect;
 with a cap near the core count, a few idle clients hold up everyone else until
@@ -1016,7 +1033,7 @@ inbound chunked request-body decoding, and a not-ready backoff + idle cap — on
 both the threaded and evented backends, except that the evented backend buffers
 push streams and closes the connection after them.
 
-**Not yet built:** HTTP/2, and TLS on the evented backend (`serveTls` is threaded-only). The evented reactor (`App.serveEvented`, epoll/kqueue) is
+**Not yet built:** TLS and HTTP/2 on the evented backend (both are threaded-only). The evented reactor (`App.serveEvented`, epoll/kqueue) is
 shipped and opt-in; the default backend remains `Io.Threaded`. (Zax's reactor is
 its own epoll/kqueue loop.)
 

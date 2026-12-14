@@ -41,7 +41,7 @@ RSA (2048–4096 bits recommended; nothing rejects smaller keys, and keys up to
 **Behavior.** Everything the threaded backend does works over TLS: keep-alive,
 request/response bodies of any size, streaming (`stream`/`streamPull`/SSE),
 WebSocket (`wss://`), timeouts and 408/400/413/431. The server offers ALPN
-`http/1.1`. Handlers see `ctx.secure == true`, and `zax.Forwarded` reports
+`http/1.1`, and `h2` with the option `http2` ([http2.md](http2.md)). Handlers see `ctx.secure == true`, and `zax.Forwarded` reports
 `scheme = "https"` (with `trust_forwarded`, an `X-Forwarded-Proto` header still
 wins; a missing one falls back to `https`). Connections end with a
 close_notify.
@@ -56,7 +56,7 @@ response and is closed by that deadline.
 **Limits.** Threaded backend only (`serveEvented` has no TLS option); TLS 1.3
 only; one certificate (no SNI / multiple certificates); no client certificates
 (mTLS); no hot certificate reload (restart to rotate); no session resumption or
-0-RTT; no HTTP/2. Each TLS connection allocates about 33 KiB of extra buffers
+0-RTT. Each TLS connection allocates about 33 KiB of extra buffers
 (`max_in_flight` bounds the total). Key-file permissions are not checked.
 Private keys larger than 4096 bytes once decoded (e.g. RSA-8192) are not
 supported (a tls.zig limit).

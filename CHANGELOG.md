@@ -6,6 +6,19 @@ All notable changes to zax are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-13
+
+### Added
+
+- **HTTP/2 on the threaded backend**, over TLS (ALPN `h2`) and without it ("prior knowledge"). It is **off by default**: set `.http2 = true` in the server options. Handlers, middleware, files, streams and SSE work unchanged; requests of one connection run at the same time, each in its own thread. Not included: `serveEvented`, WebSocket over HTTP/2, trailers (so no gRPC), server push. See [docs/http2.md](docs/http2.md).
+- `http2_max_concurrent_requests` (32): requests of one HTTP/2 connection that run at once. **With HTTP/2 on, one connection can use that many threads and more** ([details](docs/http2.md#limits)), so review `max_in_flight`.
+- `Request.version_major` (1 or 2).
+
+### Fixed
+
+- **Slow pull streams (`streamPull`, `ssePull`) arrived late on the threaded backend.** What the producer had made waited in the write buffer until `write_buffer_size` (8 KiB) was full or the stream ended. It is now sent as soon as the producer has nothing more ready.
+- Over TLS, a client that kept sending empty records could get around every timeout and hold up `requestShutdown`.
+
 ## [0.26.0] - 2026-12-13
 
 ### Added
