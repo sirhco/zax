@@ -1061,6 +1061,12 @@ fn writeResponse(w: *Io.Writer, resp: Response, p: response.Plan, date: []const 
         w.flush() catch return false;
         return true;
     }
+    return writeBody(w, resp, chunked, io, arena, repoll_ms, idle_ms);
+}
+
+/// Run the producer of `resp` and write what it makes, chunk-framed if `chunked`.
+/// Returns false when the body was cut off.
+fn writeBody(w: *Io.Writer, resp: Response, chunked: bool, io: Io, arena: std.mem.Allocator, repoll_ms: u32, idle_ms: u32) bool {
     // Pull-streamed response: loop next(buf) writing chunks to the blocking writer.
     if (resp.pull_streamer) |ps| {
         var small_buf: [4096]u8 = undefined;
@@ -1082,6 +1088,8 @@ fn writeResponse(w: *Io.Writer, resp: Response, p: response.Plan, date: []const 
                             w.flush() catch {}; // push head bytes to client before truncating
                             return false; // caller closes; NO terminator
                         }
+                        // What was produced must not wait for more to come.
+                        w.flush() catch return false;
                         if (repoll_ms != 0)
                             Io.sleep(io, Io.Duration.fromMilliseconds(repoll_ms), .awake) catch {};
                         continue;
@@ -7676,4 +7684,56 @@ test "tls: bindTls + acceptLoop serve a large file" {
     const head = semHead(out[0..n]);
     try testing.expect(semHas(head, "content-length: 3145805\r\n"));
     try testing.expect(filesBodyOk(files_whole, out[head.len..n]));
+}
+
+/// Two parts; the second is ready once the client has the first.
+const LiveParts = struct {
+    var first_seen: std.atomic.Value(bool) = .init(false);
+    sent: usize = 0,
+
+    fn next(self: *LiveParts, buf: []u8) response.PullResult {
+        if (self.sent == 2) return .done;
+        if (self.sent == 1 and !first_seen.load(.acquire)) return .{ .chunk = 0 };
+        const part = ([_][]const u8{ "first", "second" })[self.sent];
+        self.sent += 1;
+        @memcpy(buf[0..part.len], part);
+        return .{ .chunk = part.len };
+    }
+};
+fn livePartsHandler(a: @import("extract/alloc.zig").Alloc) !Response {
+    const s = try a.value.create(LiveParts);
+    s.* = .{};
+    return Response.streamPull(LiveParts, s, LiveParts.next, "text/plain");
+}
+
+test "streaming: a pull stream's data does not wait for more to come (threaded)" {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "" };
+    // The idle cap ends the stream if the client never gets the first part.
+    var app = try TestApp.init(testing.allocator, &db, .{ .stream_idle_timeout_ms = 3000 });
+    defer app.deinit();
+    try app.get("/live", livePartsHandler);
+    const port: u16 = 18509;
+    var loop = startTestApp(io, &app, port);
+    defer {
+        app.requestShutdown(io);
+        loop.await(io);
+    }
+    var addr: net.IpAddress = .{ .ip4 = .loopback(port) };
+    const s = try addr.connect(io, .{ .mode = .stream });
+    defer s.close(io);
+    armRecvTimeout(s.socket.handle);
+    var wb: [64]u8 = undefined;
+    var w = s.writer(io, &wb);
+    try w.interface.writeAll("GET /live HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    try w.interface.flush();
+    var rb: [1024]u8 = undefined;
+    var r = s.reader(io, &rb);
+    while (true) {
+        r.interface.fillMore() catch break;
+        if (std.mem.indexOf(u8, r.interface.buffered(), "first") != null) LiveParts.first_seen.store(true, .release);
+    }
+    try testing.expect(std.mem.indexOf(u8, r.interface.buffered(), "second") != null);
 }
