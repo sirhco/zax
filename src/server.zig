@@ -453,6 +453,7 @@ pub fn App(comptime AppState: type) type {
         /// task, then drain in-flight connections. Returns when fully drained.
         /// A failed accept does not end the loop: it is logged and retried.
         /// Closes the listening socket in any case, also when canceled.
+        /// Calling it again while it runs is unsupported.
         pub fn acceptLoop(self: *Self, io: Io) void {
             defer self.awaitShutdowns();
             if (self.server == null) return;
@@ -522,6 +523,10 @@ pub fn App(comptime AppState: type) type {
                 // That is still the fallback when no thread is to be had.
                 const args = .{ self, io, stream, if (cap) sem else null, tls_pair };
                 conn_group.concurrent(io, handleConn, args) catch {
+                    // A shutdown during the accept left the close to us, and the request
+                    // may take long. (Read-modify-write, as in `requestShutdown`: if we do
+                    // not see the shutdown, it sees that the accept is over.)
+                    if (self.shutting_down.cmpxchgStrong(false, false, .acq_rel, .acquire) != null) self.closeListener(io);
                     // May run right here: the shutdown must not cancel a request.
                     const old = io.swapCancelProtection(.blocked);
                     defer _ = io.swapCancelProtection(old);
@@ -8315,9 +8320,19 @@ test "acceptLoop without a thread to accept in can be canceled" {
     try expectPortClosed(io, 18546);
 }
 
-/// Shut down during a request that only ends after the port is closed.
-fn shutdownBehindBusy(opts: Io.Threaded.InitOptions, max_in_flight: usize, port: u16) !void {
+/// Shut down during a request that only ends after the port is closed, or
+/// (`in_accept`) during the accept of its connection.
+fn shutdownBehindBusy(opts: Io.Threaded.InitOptions, max_in_flight: usize, in_accept: bool, port: u16) !void {
     const Busy = struct {
+        var inner: Io = undefined;
+        var accepted: std.atomic.Value(bool) = undefined;
+        var accept_go: std.atomic.Value(bool) = undefined;
+        fn accept(userdata: ?*anyopaque, fd: net.Socket.Handle, o: net.Server.AcceptOptions) net.Server.AcceptError!net.Socket {
+            const s = try inner.vtable.netAccept(userdata, fd, o);
+            accepted.store(true, .release);
+            while (!accept_go.load(.acquire)) std.Thread.yield() catch {};
+            return s;
+        }
         var entered: std.atomic.Value(bool) = undefined;
         var go: std.atomic.Value(bool) = undefined;
         fn handler() Response {
@@ -8331,9 +8346,14 @@ fn shutdownBehindBusy(opts: Io.Threaded.InitOptions, max_in_flight: usize, port:
     };
     Busy.entered = .init(false);
     Busy.go = .init(false);
+    Busy.accepted = .init(false);
+    Busy.accept_go = .init(!in_accept);
     var threaded = Io.Threaded.init(testing.allocator, opts);
     defer threaded.deinit();
-    const io = threaded.io();
+    Busy.inner = threaded.io();
+    var vt = Busy.inner.vtable.*;
+    vt.netAccept = Busy.accept;
+    const io: Io = .{ .userdata = Busy.inner.userdata, .vtable = &vt };
     var client_threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
     defer client_threaded.deinit();
     const cio = client_threaded.io();
@@ -8346,9 +8366,11 @@ fn shutdownBehindBusy(opts: Io.Threaded.InitOptions, max_in_flight: usize, port:
     const loop = try std.Thread.spawn(.{}, TestApp.acceptLoop, .{ &app, io });
     var rb: [2048]u8 = undefined;
     var client = cio.async(Busy.request, .{ cio, port, &rb });
-    while (!Busy.entered.load(.acquire)) std.Thread.yield() catch {};
+    const reached = if (in_accept) &Busy.accepted else &Busy.entered;
+    while (!reached.load(.acquire)) std.Thread.yield() catch {};
     Io.sleep(cio, .fromMilliseconds(20), .awake) catch {}; // the loop goes on to what it does next
     app.requestShutdown(io);
+    Busy.accept_go.store(true, .release);
     const closed = for (0..200) |_| {
         expectPortClosed(cio, port) catch {
             Io.sleep(cio, .fromMilliseconds(10), .awake) catch {};
@@ -8365,12 +8387,14 @@ fn shutdownBehindBusy(opts: Io.Threaded.InitOptions, max_in_flight: usize, port:
 
 test "requestShutdown closes the port while a request is in progress, which ends normally" {
     // At max_in_flight the loop waits for a slot.
-    try shutdownBehindBusy(.{ .async_limit = .unlimited }, 1, 18545);
+    try shutdownBehindBusy(.{ .async_limit = .unlimited }, 1, false, 18545);
     // No task to accept in, but one for the request.
-    try shutdownBehindBusy(.{ .async_limit = .unlimited, .concurrent_limit = .nothing }, 1, 18545);
+    try shutdownBehindBusy(.{ .async_limit = .unlimited, .concurrent_limit = .nothing }, 1, false, 18545);
     // The request runs in the accepting task, or in the loop itself.
-    try shutdownBehindBusy(.{ .async_limit = .nothing, .concurrent_limit = .limited(1) }, 0, 18545);
-    try shutdownBehindBusy(.{ .async_limit = .nothing, .concurrent_limit = .nothing }, 0, 18545);
+    for ([_]bool{ false, true }) |in_accept| {
+        try shutdownBehindBusy(.{ .async_limit = .nothing, .concurrent_limit = .limited(1) }, 0, in_accept, 18545);
+        try shutdownBehindBusy(.{ .async_limit = .nothing, .concurrent_limit = .nothing }, 0, in_accept, 18545);
+    }
 }
 
 test "acceptLoop does not return while requestShutdown still uses the App" {

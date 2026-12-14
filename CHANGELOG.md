@@ -16,7 +16,7 @@ All notable changes to zax are documented here. The format is based on
 
 - The port may now close just after `requestShutdown` returns instead of before, because `acceptLoop` closes the listening socket if it is waiting for a connection.
 - `acceptLoop` always closes the listening socket before it returns, also when it was canceled; `app.server` is `null` after a cancelation. If you cancel it and then close `app.server` yourself, remove that close.
-- `acceptLoop` accepts in a task of its own, which is one more thread per server with `Io.Threaded`, and counts towards a `concurrent_limit` that you set. If the `Io` cannot run one, an idle server takes up to 100 ms to notice a shutdown.
+- `acceptLoop` accepts in a task of its own, which is one more thread per server with `Io.Threaded`, and counts towards a `concurrent_limit` that you set. If the `Io` cannot run one, an idle server takes up to 100 ms to notice a shutdown (on Windows, until the next connection).
 - `acceptLoop` and `serveEvented` wait for a `requestShutdown` that is still running, so the app can be freed as soon as they return.
 
 ## [0.29.0] - 2026-12-14
