@@ -125,5 +125,6 @@ test {
     // `zig build test`.
     std.testing.refAllDecls(@This());
     _ = tls_mod;
+    _ = @import("h2.zig");
     _ = @import("test_util.zig");
 }

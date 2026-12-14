@@ -191,6 +191,8 @@ pub const Request = struct {
     path: []const u8,
     /// Query portion of `target` (after '?'), empty if none. Slice into buffer.
     query: []const u8,
+    /// HTTP major version: 1, or 2 (then the minor version is 0).
+    version_major: u8 = 1,
     /// HTTP minor version (1 for HTTP/1.1, 0 for HTTP/1.0).
     version_minor: u8,
     /// Header fields in order. For an absolute-form target, the `Host` entry
@@ -304,7 +306,7 @@ pub const ExpectAction = enum {
 /// expected and not yet buffered; any other value, or more than one Expect
 /// field, gets `.reject_417`.
 pub fn expectAction(req: *const Request, framing: Framing, body_complete: bool) ExpectAction {
-    if (req.version_minor == 0) return .none;
+    if (req.version_major == 1 and req.version_minor == 0) return .none;
     var count: usize = 0;
     var value: []const u8 = "";
     for (req.headers) |h| {
