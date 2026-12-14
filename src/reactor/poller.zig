@@ -148,6 +148,14 @@ const EpollPoller = struct {
         if (e != .SUCCESS) return std.posix.unexpectedErrno(e);
     }
 
+    /// Report nothing but the peer's closing, until `unpark` and `mod`. Also
+    /// while input is there that nobody reads.
+    pub fn park(self: *EpollPoller, fd: i32, data: u64) !void {
+        return self.mod(fd, data, false, false);
+    }
+
+    pub fn unpark(_: *EpollPoller, _: i32) void {}
+
     /// Deregister `fd`.  Errors are silently ignored (fd may already be closed).
     pub fn del(self: *EpollPoller, fd: i32) void {
         // Linux ≥ 2.6.9 ignores the event pointer for EPOLL_CTL_DEL.

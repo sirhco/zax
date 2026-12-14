@@ -146,6 +146,23 @@ pub const Poller = struct {
         return self.mod(fd, data, false, write);
     }
 
+    /// Report nothing but the peer's closing, until `unpark` and `mod`. EOF comes
+    /// with EVFILT_READ only, so that one stays, with EV_CLEAR: input that nobody
+    /// reads is reported once when it arrives, not all the time.
+    pub fn park(self: *Poller, fd: i32, data: u64) !void {
+        // EV_ADD does not change the flags of a filter that exists already.
+        self.unpark(fd);
+        const changes = [2]NativeEvent{
+            makeKevent(@intCast(fd), std.c.EVFILT.READ, std.c.EV.ADD | std.c.EV.ENABLE | std.c.EV.CLEAR, data),
+            makeKevent(@intCast(fd), std.c.EVFILT.WRITE, std.c.EV.ADD | std.c.EV.DISABLE, data),
+        };
+        try callKevent(self.kqfd, &changes, &.{}, null);
+    }
+
+    pub fn unpark(self: *Poller, fd: i32) void {
+        callKevent(self.kqfd, &.{makeKevent(@intCast(fd), std.c.EVFILT.READ, std.c.EV.DELETE, 0)}, &.{}, null) catch {};
+    }
+
     /// Deregister `fd` from both filters.  Errors are silently ignored.
     pub fn del(self: *Poller, fd: i32) void {
         const changes = [2]NativeEvent{

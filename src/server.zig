@@ -8084,3 +8084,49 @@ test "requestShutdown may be called more than once (evented)" {
     thread.join();
     app.requestShutdown(io);
 }
+
+/// A stream that never has anything, and counts how often it is asked.
+const IdleStream = struct {
+    var asked: std.atomic.Value(usize) = .init(0);
+    var self: IdleStream = .{};
+
+    fn next(_: *IdleStream, _: []u8) response.PullResult {
+        _ = asked.fetchAdd(1, .monotonic);
+        return .{ .chunk = 0 };
+    }
+    fn handler() Response {
+        return Response.streamPull(IdleStream, &self, next, "text/plain");
+    }
+};
+
+test "streaming: input that nobody reads does not keep a waiting stream busy (evented)" {
+    const run = struct {
+        fn run(port: u16, _: []const u8) usize {
+            const fd = sevSocket() catch return 1;
+            if (!sevConnect(fd, port)) return 1;
+            // The second request waits for the end of the stream.
+            sevWrite(fd, "GET /idle HTTP/1.1\r\nHost: x\r\n\r\n") catch return 1;
+            sevSleep(50);
+            sevWrite(fd, "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n") catch return 1;
+            sevSleep(50);
+            const before = IdleStream.asked.load(.monotonic);
+            sevSleep(300);
+            const n = IdleStream.asked.load(.monotonic) - before;
+            // One question every 5 ms.
+            if (n < 5 or n > 100) return n + 1;
+            // The worker still notices that the client is gone.
+            sevCloseFd(fd);
+            sevSleep(100);
+            const end = IdleStream.asked.load(.monotonic);
+            sevSleep(100);
+            return IdleStream.asked.load(.monotonic) - end;
+        }
+    }.run;
+    if (!evented_supported) return error.SkipZigTest;
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, .{});
+    defer app.deinit();
+    try app.get("/idle", IdleStream.handler);
+    try app.get("/ping", pingHandler);
+    try testing.expectEqual(@as(usize, 0), try runServed(&app, 18527, true, run));
+}

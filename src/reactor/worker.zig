@@ -373,6 +373,9 @@ pub const Worker = struct {
                         continue;
                     }
 
+                    // Input for a parked stream: not now (kqueue tells once).
+                    if (slot.parked) continue;
+
                     // If the slot is in WS mode, route to the session.
                     if (slot.ws != null) {
                         const t = sockTransport(fd);
@@ -528,6 +531,7 @@ pub const Worker = struct {
             slot.conn.date_cache = &self.date_cache;
             slot.fd = conn_fd;
             slot.active = true;
+            slot.parked = false;
 
             // Register with poller (start readable).
             self.poller.add(conn_fd, @intCast(slot_idx), true, false) catch {
@@ -567,7 +571,7 @@ pub const Worker = struct {
                     self.closeSlot(slot_idx, fd);
                     return;
                 }
-                self.poller.mod(fd, @intCast(slot_idx), true, false) catch {
+                self.interest(slot_idx, fd, true, false) catch {
                     // epoll_ctl MOD failed — connection is unregisterable; close it.
                     self.closeSlot(slot_idx, fd);
                     return;
@@ -592,15 +596,15 @@ pub const Worker = struct {
             },
             .want_stream_repoll => {
                 // Producer returned chunk(0) — not ready yet (e.g. sparse SSE stream).
-                // Disarm WRITE to stop busy-spin; KEEP READ armed so a peer disconnect
-                // during a parked stream is reaped (RDHUP/EOF → hup → closeSlot).
+                // Wait for nothing but the peer's going away (hup → closeSlot): input has
+                // to wait for the end of the stream, and must not wake the worker.
                 // R7: after the peer's EOF no hup would come to reap it, so it
                 // closes at once (Conn does not park then, but be safe).
                 if (c.peer_eof) {
                     self.closeSlot(slot_idx, fd);
                     return;
                 }
-                self.poller.mod(fd, @intCast(slot_idx), true, false) catch {
+                self.park(slot_idx, fd) catch {
                     self.closeSlot(slot_idx, fd);
                     return;
                 };
@@ -647,15 +651,36 @@ pub const Worker = struct {
             // The last two are not expected from WsSession; treat as close.
             .done_close, .want_stream_repoll, .upgraded => return self.closeWsSlot(slot_idx, fd),
         };
-        self.poller.mod(fd, @intCast(slot_idx), !write, write) catch return self.closeWsSlot(slot_idx, fd);
+        self.interest(slot_idx, fd, !write, write) catch return self.closeWsSlot(slot_idx, fd);
         self.armWsIdle(slot_idx, &self.slots[slot_idx].conn);
     }
 
     /// Re-arm a connection for writing. After the peer's EOF (R7) the hup
     /// (which would be reported forever) is left out.
+    /// Wait for the fd to be readable and/or writable, and for the peer's going away.
+    fn interest(self: *Worker, slot_idx: usize, fd: i32, read: bool, write: bool) !void {
+        self.unpark(slot_idx, fd);
+        try self.poller.mod(fd, @intCast(slot_idx), read, write);
+    }
+
+    /// Wait for the peer's going away only.
+    fn park(self: *Worker, slot_idx: usize, fd: i32) !void {
+        const slot = &self.slots[slot_idx];
+        if (slot.parked) return;
+        try self.poller.park(fd, @intCast(slot_idx));
+        slot.parked = true;
+    }
+
+    fn unpark(self: *Worker, slot_idx: usize, fd: i32) void {
+        const slot = &self.slots[slot_idx];
+        if (slot.parked) self.poller.unpark(fd);
+        slot.parked = false;
+    }
+
     fn rearmWrite(self: *Worker, fd: i32, slot_idx: usize, c: *const Conn) !void {
+        self.unpark(slot_idx, fd);
         if (c.peer_eof) return self.poller.modNoHup(fd, @intCast(slot_idx), true);
-        return self.poller.mod(fd, @intCast(slot_idx), false, true);
+        return self.interest(slot_idx, fd, false, true);
     }
 
     fn closeWsSlot(self: *Worker, slot_idx: usize, fd: i32) void {
@@ -754,6 +779,7 @@ const Slot = struct {
     conn: Conn = undefined, // valid only when active
     fd: i32 = -1,
     active: bool = false,
+    parked: bool = false, // see Worker.park
     free_idx: usize = 0, // index back into Worker.slots (set at alloc time)
     ws: ?ws_session.WsSession = null,
     ws_out_buf: []u8 = &.{}, // outbound WS buffer (lazily allocated on upgrade)
@@ -890,7 +916,7 @@ fn expiredCb(slot_idx: usize) void {
         .want_read => {
             // Shouldn't happen from onDeadline, but handle gracefully.
             if (slot.conn.peer_eof) return w.closeSlot(slot_idx, fd);
-            w.poller.mod(fd, @intCast(slot_idx), true, false) catch {
+            w.interest(slot_idx, fd, true, false) catch {
                 w.closeSlot(slot_idx, fd);
             };
         },
@@ -899,7 +925,7 @@ fn expiredCb(slot_idx: usize) void {
             // This branch is unreachable in practice but required by the exhaustive switch.
             // Treat as another park: keep read armed, re-insert the timer.
             if (slot.conn.peer_eof) return w.closeSlot(slot_idx, fd);
-            w.poller.mod(fd, @intCast(slot_idx), true, false) catch {
+            w.interest(slot_idx, fd, true, false) catch {
                 w.closeSlot(slot_idx, fd);
                 return;
             };
