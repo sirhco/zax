@@ -179,7 +179,8 @@ pub const Options = struct {
     /// Disable Nagle's algorithm (set `TCP_NODELAY`) on each accepted
     /// connection so small responses go out immediately instead of waiting to
     /// coalesce. On by default (matches axum/hyper and Go net/http). Set false
-    /// only to deliberately measure the Nagle/delayed-ACK effect.
+    /// only to deliberately measure the Nagle/delayed-ACK effect. Has no effect
+    /// on Windows.
     tcp_nodelay: bool = true,
     /// Cap concurrent in-flight connections (backpressure). When this many
     /// connections are being served, the accept loop stops accepting until one

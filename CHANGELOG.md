@@ -10,12 +10,12 @@ All notable changes to zax are documented here. The format is based on
 
 ### Fixed
 
-- **zax builds for Windows.** `serve` set `TCP_NODELAY` through libc's `setsockopt`, so linking failed without libc. On Windows zax now leaves that option alone: std's sockets there are AFD handles, which Winsock's `setsockopt` does not take. The test suite still runs only on Linux and macOS.
+- **zax builds for Windows.** `serve` set `TCP_NODELAY` through libc's `setsockopt`, and `rateLimit` read the clock through libc's `clock_gettime`, so linking failed without libc. On Windows `rateLimit` now uses the performance counter, and `tcp_nodelay` has no effect there: std's sockets on Windows are AFD handles, which Winsock's `setsockopt` does not take. The `websocket-live` example reads its arguments in a way that works on Windows too. zax is built for Windows in CI but not run or tested there; the test suite runs on Linux and macOS.
 - **On Linux, a full evented worker no longer closes connections that other workers had room for.** Each worker has its own `SO_REUSEPORT` socket, and the kernel kept giving connections to a worker whose `max_connections` slots were all in use, which closed them at once. Now such a worker closes its socket while another worker still listens, so the kernel sends new connections to the others, and opens it again when one of its connections closes. Connections already waiting on its socket at that moment are reset, as they would have been closed before. The last worker listening keeps its socket, so the port stays bound, and it still closes connections it has no room for. With one worker nothing changes.
 
 ### Added
 
-- CI builds zax for Windows (x86_64, aarch64, x86), 32-bit Linux (x86, ARM) and FreeBSD, with and without TLS.
+- CI builds zax for Windows (x86_64, aarch64, x86), 32-bit Linux (x86, ARM) and FreeBSD, with and without TLS, together with `tools/portability-check`, a program that uses the platform-specific parts of the API (both backends, TLS, HTTP/2, middleware, files, WebSocket), and the examples for Windows.
 
 ## [0.29.2] - 2026-12-14
 

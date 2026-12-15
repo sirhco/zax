@@ -41,9 +41,17 @@ pub const Decision = struct {
 // ---------------------------------------------------------------------------
 
 /// Current monotonic time in nanoseconds.
-/// Uses the Linux vDSO clock_gettime on Linux, std.c on other platforms.
+/// Uses the Linux vDSO clock_gettime on Linux, the performance counter on
+/// Windows, and std.c elsewhere.
 pub fn nowNs() i128 {
-    if (builtin.os.tag == .linux) {
+    if (builtin.os.tag == .windows) {
+        const ntdll = std.os.windows.ntdll;
+        var count: std.os.windows.LARGE_INTEGER = undefined;
+        var freq: std.os.windows.LARGE_INTEGER = undefined;
+        _ = ntdll.RtlQueryPerformanceCounter(&count);
+        _ = ntdll.RtlQueryPerformanceFrequency(&freq);
+        return @divTrunc(@as(i128, count) * 1_000_000_000, @max(1, freq));
+    } else if (builtin.os.tag == .linux) {
         var ts: std.os.linux.timespec = undefined;
         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
         return @as(i128, ts.sec) * 1_000_000_000 + @as(i128, ts.nsec);

@@ -953,8 +953,13 @@ pub const Worker = struct {
         if (self.listen_fd < 0) {
             // Not while draining for shutdown: the port is about to close.
             if (self.shutdown.load(.acquire)) return;
-            self.listen_fd = openListen(self.addr) catch {
-                self.accept_retry_at = monotonicNow() + accept_retry_ms * std.time.ns_per_ms;
+            self.listen_fd = openListen(self.addr) catch |e| {
+                const now = monotonicNow();
+                if (now >= self.accept_warn_at) {
+                    std.log.warn("listen again: {t}, retrying every {d} ms", .{ e, accept_retry_ms });
+                    self.accept_warn_at = now + accept_warn_ms * std.time.ns_per_ms;
+                }
+                self.accept_retry_at = now + accept_retry_ms * std.time.ns_per_ms;
                 return;
             };
             _ = self.listeners.?.fetchAdd(1, .acq_rel);

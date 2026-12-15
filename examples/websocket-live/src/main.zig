@@ -46,7 +46,8 @@ pub fn main(init: std.process.Init) !void {
 
     // Parse the optional "evented" arg via the iterator API (Zig 0.16 Juicy Main).
     var use_evented = false;
-    var it = init.minimal.args.iterate();
+    var it = try init.minimal.args.iterateAllocator(init.gpa); // also on Windows
+    defer it.deinit();
     _ = it.skip(); // argv[0]
     while (it.next()) |a| {
         if (std.mem.eql(u8, a, "evented")) use_evented = true;

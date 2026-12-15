@@ -1,0 +1,14 @@
+.{
+    .name = .portability_check,
+    .version = "0.0.0",
+    .fingerprint = 0x16f9e35ef65f5e29,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .zax = .{ .path = "../.." },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

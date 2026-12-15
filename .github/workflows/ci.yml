@@ -30,7 +30,7 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - name: Build the library and demo for other targets
+      - name: Build the library, demo, portability check and examples for other targets
         run: |
           set -e
           for t in x86_64-windows aarch64-windows x86-windows x86-linux arm-linux-musleabihf aarch64-freebsd; do
@@ -38,6 +38,12 @@ jobs:
               echo "== $t (tls=$tls) =="
               zig build -Dtarget=$t -Dtls=$tls
             done
+            echo "== tools/portability-check: $t =="
+            (cd tools/portability-check && zig build -Dtarget=$t)
+          done
+          for d in examples/*/; do
+            echo "== $d: x86_64-windows =="
+            (cd "$d" && zig build -Dtarget=x86_64-windows)
           done
 
   bench-build:
