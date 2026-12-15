@@ -41,8 +41,8 @@ pub fn main(init: std.process.Init) !void {
 - `workers: usize = 0` — number of worker threads. `0` = the CPU **affinity** count
   (`sched_getaffinity` / online CPUs), so it respects `taskset`/cgroup/container limits.
 - `max_connections: usize = 1024` — per-worker cap; excess connections are shed (accept+close).
-  On macOS and the BSDs, a full worker leaves new connections to the other workers instead, and
-  when all are full, they wait in the listen backlog.
+  On macOS and the BSDs with more than one worker, a full worker leaves new connections to the
+  other workers instead, and when all are full, they wait in the listen backlog.
 
 **How connections reach the workers.** On Linux each worker has its own `SO_REUSEPORT` socket and
 the kernel spreads new connections over them. macOS and the BSDs would give them all to one of

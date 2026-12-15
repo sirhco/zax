@@ -14,7 +14,7 @@ All notable changes to zax are documented here. The format is based on
 
 ### Changed
 
-- On macOS and the BSDs, a worker whose `max_connections` slots are all in use no longer accepts and closes new connections. It leaves them to the other workers, and when every worker is full, they wait in the listen backlog. Linux still closes them.
+- On macOS and the BSDs, with more than one worker, a worker whose `max_connections` slots are all in use no longer accepts and closes new connections. It leaves them to the other workers, and when every worker is full, they wait in the listen backlog. Linux still closes them.
 - With handlers that do almost no work, spreading connections costs more CPU per request than one busy worker does: on loopback, about 18% less throughput in our test. Set `.workers = 1` to keep the old behaviour there.
 
 ## [0.29.1] - 2026-12-14

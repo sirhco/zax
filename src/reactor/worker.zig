@@ -540,6 +540,8 @@ pub const Worker = struct {
             slot.ensureBuffers(self.gpa) catch {
                 closeFd(conn_fd);
                 self.freeSlot(slot_idx);
+                // Another worker sharing the socket may manage the next one.
+                if (self.shared_listen) return;
                 continue;
             };
 
@@ -551,6 +553,8 @@ pub const Worker = struct {
                 slot.tls = TlsSession.init(&self.tls_buffers, sockTransport(conn_fd), config) catch {
                     closeFd(conn_fd);
                     self.freeSlot(slot_idx);
+                    // Another worker sharing the socket may manage the next one.
+                    if (self.shared_listen) return;
                     continue;
                 };
             }
@@ -567,6 +571,8 @@ pub const Worker = struct {
                 slot.endTls();
                 closeFd(conn_fd);
                 self.freeSlot(slot_idx);
+                // Another worker sharing the socket may manage the next one.
+                if (self.shared_listen) return;
                 continue;
             };
 
@@ -906,7 +912,8 @@ pub const Worker = struct {
     fn pauseFull(self: *Worker) void {
         self.poller.del(self.listen_fd);
         self.accept_paused = true;
-        self.accept_retry_at = std.math.maxInt(i96);
+        // No timed retry; far enough out that adding a wait to it can't overflow.
+        self.accept_retry_at = std.math.maxInt(i64);
     }
 
     /// The poller is level-triggered, so connections already waiting are
