@@ -636,9 +636,10 @@ first route, and a server that merges slashes resolves that to `admin/x`.
   responses are sent immediately instead of being held for the peer's delayed
   ACK (~40 ms) — standard for low-latency HTTP servers.
 - **Graceful drain.** `app.requestShutdown(io)` tells the accept loop to stop. The
-  loop closes the listening socket, closes connections that wait for a request, and
-  awaits the connections whose requests run; each of those gets its answer with
-  `connection: close`.
+  loop closes the listening socket, closes connections that wait for a request
+  (threaded backend, not on Windows), and awaits the connections whose requests run;
+  each of those gets its answer with `connection: close`. WebSocket sessions and
+  open streams are awaited until they end.
 
 ## HTTPS
 

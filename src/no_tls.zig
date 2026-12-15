@@ -40,6 +40,12 @@ pub const TlsConn = struct {
     pub fn canClose(_: *const TlsConn, _: i32) bool {
         unreachable;
     }
+    pub fn watchIdle(_: *TlsConn, _: *std.atomic.Value(bool)) void {
+        unreachable;
+    }
+    pub fn hasBuffered(_: *const TlsConn) bool {
+        unreachable;
+    }
     pub fn alpn(_: *const TlsConn) ?[]const u8 {
         unreachable;
     }

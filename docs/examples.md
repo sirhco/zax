@@ -93,7 +93,8 @@ Key file: [`src/main.zig`](../examples/websocket-live/src/main.zig).
 
 A service ready for Google Cloud Run: listens on all addresses on `PORT`, speaks HTTP/2 to
 the front end, trusts its `X-Forwarded-*` headers, and stops cleanly on SIGTERM
-(`stopOnSignals`). `ZAX_EVENTED=1` switches to the evented backend. Its Dockerfile builds a
+(`stopOnSignals`). `ZAX_EVENTED=1` switches to the evented backend, with `ZAX_WORKERS`
+workers. Its Dockerfile builds a
 static binary into an image of about 2.5 MB. See [docs/cloud-run.md](cloud-run.md).
 
 ```

@@ -6,7 +6,9 @@
 //!   "end-to-end HTTP/2" option, `--use-http2`).
 //! - Stops cleanly on SIGTERM, which Cloud Run sends 10 seconds before it kills
 //!   an instance: no new connections, running requests are answered.
-//! - `ZAX_EVENTED=1` uses the evented backend instead of the threaded one.
+//! - `ZAX_EVENTED=1` uses the evented backend instead of the threaded one, with
+//!   `ZAX_WORKERS` workers: set it to the CPUs you deploy with (`--cpu`), as zax
+//!   would otherwise start one per CPU of the host.
 //!
 //!   zig build run   # http://127.0.0.1:8080
 //!   docker build -f examples/cloud-run/Dockerfile -t zax-cloud-run .   # from the repo root
@@ -62,6 +64,11 @@ pub fn main(init: std.process.Init) !void {
         return error.BadPort;
     };
 
+    const workers = std.fmt.parseInt(usize, env.get("ZAX_WORKERS") orelse "0", 10) catch {
+        std.log.err("ZAX_WORKERS must be a number", .{});
+        return error.BadWorkers;
+    };
+
     var app = try Api.init(init.gpa, {}, .{
         .http2 = true,
         // Only Cloud Run's front end reaches the container, and it sets these.
@@ -74,10 +81,12 @@ pub fn main(init: std.process.Init) !void {
     try app.get("/health", health);
 
     stopOnSignals(&app, init.io);
+    // Before `app.deinit`: a later signal must not reach a freed App.
+    defer app_ptr = null;
     const addr: std.Io.net.IpAddress = .{ .ip4 = .unspecified(port) };
     const evented = env.get("ZAX_EVENTED") != null;
     std.log.info("listening on port {d} ({s} backend)", .{ port, if (evented) "evented" else "threaded" });
-    if (evented) try app.serveEvented(init.io, addr, .{}) else try app.serve(init.io, addr);
+    if (evented) try app.serveEvented(init.io, addr, .{ .workers = workers }) else try app.serve(init.io, addr);
     std.log.info("stopped", .{});
 }
 

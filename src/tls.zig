@@ -453,6 +453,8 @@ pub const SocketReader = struct {
     last: Last = .none,
     /// Something was received since `deadline` was set.
     received: bool = false,
+    /// Cleared when bytes come: the connection is no longer waiting for a request.
+    idle: ?*std.atomic.Value(bool) = null,
 
     pub const Last = enum { none, timeout, closed };
 
@@ -485,6 +487,7 @@ pub const SocketReader = struct {
             return error.EndOfStream;
         }
         self.received = true;
+        if (self.idle) |f| f.store(false, .seq_cst);
         return msg.data.len;
     }
 
@@ -576,6 +579,16 @@ pub const TlsConn = struct {
             if (n > 0) return n;
             if (self.conn.eof() or self.reader.last != .none) return error.Closed;
         }
+    }
+
+    /// `flag` is cleared whenever bytes come in.
+    pub fn watchIdle(self: *TlsConn, flag: *std.atomic.Value(bool)) void {
+        self.reader.idle = flag;
+    }
+
+    /// Whether received bytes wait here, decrypted or not.
+    pub fn hasBuffered(self: *const TlsConn) bool {
+        return self.conn.cleartext_buf.len != 0 or self.reader.interface.end != self.reader.interface.seek;
     }
 
     /// Plaintext writer: flushing encrypts into records and flushes the socket.

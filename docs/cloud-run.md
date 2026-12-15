@@ -29,7 +29,10 @@ from your project's directory, and set its `WORKDIR` to `/src`.
   own; call `requestShutdown` from one, as the example's `stopOnSignals` does. The serve
   function then stops accepting, answers the requests that run (each as the last one of its
   connection, with `connection: close`), closes connections that wait for a request, and
-  returns. A request that takes longer than the 10 seconds is cut off when the instance is killed.
+  returns. A request that takes longer than the 10 seconds is cut off when the instance is
+  killed, and so is a WebSocket session or a stream that is still open: end those yourself
+  when the shutdown starts. The evented backend does not wait for requests whose bytes are
+  still coming in.
 
 - **Avoid paths that end in `z`**, such as `/healthz`: Cloud Run answers those itself with a
   404, and they never reach the container. Use `/health`.
@@ -65,8 +68,9 @@ with 4 CPUs and 1000 requests over HTTP/1.1, every worker served between 10% and
   handler that blocks holds up every connection of its worker
   ([evented-backend.md](evented-backend.md)).
 
-**Set `.workers` to the number of CPUs you deploy with** (`--cpu`). zax counts the CPUs it may
-run on, and in Cloud Run that is the host's count: with `--cpu=4` it started 8 or 9 workers.
+**Set `.workers` to the number of CPUs you deploy with** (`--cpu`; `ZAX_WORKERS` in the example).
+zax counts the CPUs it may run on, and in Cloud Run that is the host's count: with `--cpu=4` it
+started 8 or 9 workers.
 
 ## Concurrency
 
