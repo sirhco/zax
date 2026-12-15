@@ -127,6 +127,9 @@ pub const Worker = struct {
     poller: Poller,
     timer: TimerWheel,
     listen_fd: i32,
+    /// Set: `listen_fd` is shared with other workers (`initShared`), and the
+    /// worker that opened it, which also shares it once another worker does.
+    shared_listen: bool = false,
     /// Self-pipe wake: write 1 byte to wake_wr to break epoll_wait;
     /// the loop drains wake_rd.  Both are CLOEXEC | NONBLOCK.
     wake_rd: i32,
@@ -168,6 +171,32 @@ pub const Worker = struct {
         addr: net.IpAddress,
         shutdown: *std.atomic.Value(bool),
     ) !Worker {
+        return initWith(gpa, dispatcher, opts, addr, shutdown, null);
+    }
+
+    /// Like `init`, but the worker accepts on a duplicate of `listen_fd`, another
+    /// worker's listen socket, instead of opening its own. It then takes one
+    /// connection per wake-up, and none while all its slots are in use, so that
+    /// the workers sharing the socket divide the connections between them.
+    pub fn initShared(
+        gpa: std.mem.Allocator,
+        dispatcher: Dispatcher,
+        opts: WorkerOpts,
+        addr: net.IpAddress,
+        shutdown: *std.atomic.Value(bool),
+        listen_fd: i32,
+    ) !Worker {
+        return initWith(gpa, dispatcher, opts, addr, shutdown, listen_fd);
+    }
+
+    fn initWith(
+        gpa: std.mem.Allocator,
+        dispatcher: Dispatcher,
+        opts: WorkerOpts,
+        addr: net.IpAddress,
+        shutdown: *std.atomic.Value(bool),
+        listen_from: ?i32,
+    ) !Worker {
         if (!reactor_supported) unreachable;
 
         const slots = try gpa.alloc(Slot, opts.max_connections);
@@ -188,51 +217,11 @@ pub const Worker = struct {
         var timer = try TimerWheel.init(gpa, TW_TICK_MS, TW_WHEEL);
         errdefer timer.deinit();
 
-        // Create listen socket.
-        // Linux: linux.socket returns usize (raw syscall); macOS/BSD: std.c.socket returns c_int.
-        const lfd: i32 = if (builtin.os.tag == .linux) blk: {
-            const rc = linux.socket(
-                std.posix.AF.INET,
-                std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC,
-                0,
-            );
-            if (linux.errno(rc) != .SUCCESS) return std.posix.unexpectedErrno(linux.errno(rc));
-            break :blk @intCast(rc);
-        } else blk: {
-            const rc = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
-            if (rc < 0) return std.posix.unexpectedErrno(std.posix.errno(rc));
-            // Set NONBLOCK + CLOEXEC via fcntl.
-            setFdFlags(rc, std.c.O{ .NONBLOCK = true, .CLOEXEC = true });
-            break :blk rc;
-        };
+        // Linux spreads connections over SO_REUSEPORT sockets, so each worker
+        // has its own. Other systems give them all to one socket: the workers
+        // there share one (see `initShared`).
+        const lfd = if (listen_from) |fd| try dupFd(fd) else try openListen(addr);
         errdefer closeFd(lfd);
-
-        // SO_REUSEADDR and SO_REUSEPORT via std.posix.setsockopt (available on
-        // both Linux and macOS in Zig 0.16).
-        const one: c_int = 1;
-        try std.posix.setsockopt(lfd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&one));
-        try std.posix.setsockopt(lfd, std.posix.SOL.SOCKET, std.posix.SO.REUSEPORT, std.mem.asBytes(&one));
-
-        // Bind. Back the sockaddr with `sockaddr.storage` (aligned + sized for
-        // IPv6); a bare `sockaddr` would trap on the alignment cast on Linux.
-        var ss: std.posix.sockaddr.storage = undefined;
-        const sa_len = ipAddrToSockaddr(addr, &ss);
-        if (builtin.os.tag == .linux) {
-            const rc = linux.bind(lfd, @ptrCast(&ss), sa_len);
-            if (linux.errno(rc) != .SUCCESS) return std.posix.unexpectedErrno(linux.errno(rc));
-        } else {
-            const rc = std.c.bind(lfd, @ptrCast(&ss), sa_len);
-            if (rc != 0) return std.posix.unexpectedErrno(std.posix.errno(rc));
-        }
-
-        // Listen.
-        if (builtin.os.tag == .linux) {
-            const rc = linux.listen(lfd, BACKLOG);
-            if (linux.errno(rc) != .SUCCESS) return std.posix.unexpectedErrno(linux.errno(rc));
-        } else {
-            const rc = std.c.listen(lfd, BACKLOG);
-            if (rc != 0) return std.posix.unexpectedErrno(std.posix.errno(rc));
-        }
 
         // Self-pipe for wake(): CLOEXEC | NONBLOCK on both ends.
         // Linux: pipe2 (atomic). macOS: pipe + fcntl (no pipe2 on macOS).
@@ -272,6 +261,7 @@ pub const Worker = struct {
             .poller = p,
             .timer = timer,
             .listen_fd = lfd,
+            .shared_listen = listen_from != null,
             .wake_rd = wake_rd,
             .wake_wr = wake_wr,
             .tls_buffers = .{ .gpa = gpa },
@@ -435,6 +425,11 @@ pub const Worker = struct {
 
     fn acceptLoop(self: *Worker) void {
         while (true) {
+            // A connection this worker can't take is left to the others.
+            if (self.shared_listen and self.free_len == 0) {
+                self.pauseFull();
+                return;
+            }
             // Peer address sink — `sockaddr.storage` so an IPv6 peer fits and
             // the buffer is correctly aligned (a bare `sockaddr` is 16 B/align 2).
             var ss: std.posix.sockaddr.storage = undefined;
@@ -592,6 +587,8 @@ pub const Worker = struct {
             if (slot.tls != null and self.opts.read_timeout_ms != 0)
                 slot.conn.deadline_ns = monotonicNow() + @as(i96, self.opts.read_timeout_ms) * std.time.ns_per_ms;
             if (slot.conn.deadline_ns != no_deadline) self.timer.insert(slot_idx, slot.conn.deadline_ns);
+            // One at a time: the other workers woke for the rest.
+            if (self.shared_listen) return;
         }
     }
 
@@ -904,6 +901,14 @@ pub const Worker = struct {
         self.accept_retry_at = now + accept_retry_ms * std.time.ns_per_ms;
     }
 
+    /// Stop listening until one of this worker's connections closes. No warning:
+    /// the other workers sharing the socket may have room.
+    fn pauseFull(self: *Worker) void {
+        self.poller.del(self.listen_fd);
+        self.accept_paused = true;
+        self.accept_retry_at = std.math.maxInt(i96);
+    }
+
     /// The poller is level-triggered, so connections already waiting are
     /// reported at once. If the poller refuses, stay paused and retry.
     fn resumeAccept(self: *Worker) void {
@@ -1210,6 +1215,68 @@ fn expiredCb(slot_idx: usize) void {
 // ---------------------------------------------------------------------------
 
 /// Close a file descriptor.  Works on Linux (linux.close) and macOS/BSD (std.c.close).
+/// A non-blocking listen socket on `addr` with SO_REUSEADDR and SO_REUSEPORT.
+fn openListen(addr: net.IpAddress) !i32 {
+    // Create listen socket.
+    // Linux: linux.socket returns usize (raw syscall); macOS/BSD: std.c.socket returns c_int.
+    const lfd: i32 = if (builtin.os.tag == .linux) blk: {
+        const rc = linux.socket(
+            std.posix.AF.INET,
+            std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC,
+            0,
+        );
+        if (linux.errno(rc) != .SUCCESS) return std.posix.unexpectedErrno(linux.errno(rc));
+        break :blk @intCast(rc);
+    } else blk: {
+        const rc = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+        if (rc < 0) return std.posix.unexpectedErrno(std.posix.errno(rc));
+        // Set NONBLOCK + CLOEXEC via fcntl.
+        setFdFlags(rc, std.c.O{ .NONBLOCK = true, .CLOEXEC = true });
+        break :blk rc;
+    };
+    errdefer closeFd(lfd);
+
+    // SO_REUSEADDR and SO_REUSEPORT via std.posix.setsockopt (available on
+    // both Linux and macOS in Zig 0.16).
+    const one: c_int = 1;
+    try std.posix.setsockopt(lfd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&one));
+    try std.posix.setsockopt(lfd, std.posix.SOL.SOCKET, std.posix.SO.REUSEPORT, std.mem.asBytes(&one));
+
+    // Bind. Back the sockaddr with `sockaddr.storage` (aligned + sized for
+    // IPv6); a bare `sockaddr` would trap on the alignment cast on Linux.
+    var ss: std.posix.sockaddr.storage = undefined;
+    const sa_len = ipAddrToSockaddr(addr, &ss);
+    if (builtin.os.tag == .linux) {
+        const rc = linux.bind(lfd, @ptrCast(&ss), sa_len);
+        if (linux.errno(rc) != .SUCCESS) return std.posix.unexpectedErrno(linux.errno(rc));
+    } else {
+        const rc = std.c.bind(lfd, @ptrCast(&ss), sa_len);
+        if (rc != 0) return std.posix.unexpectedErrno(std.posix.errno(rc));
+    }
+
+    // Listen.
+    if (builtin.os.tag == .linux) {
+        const rc = linux.listen(lfd, Worker.BACKLOG);
+        if (linux.errno(rc) != .SUCCESS) return std.posix.unexpectedErrno(linux.errno(rc));
+    } else {
+        const rc = std.c.listen(lfd, Worker.BACKLOG);
+        if (rc != 0) return std.posix.unexpectedErrno(std.posix.errno(rc));
+    }
+    return lfd;
+}
+
+/// A CLOEXEC duplicate of `fd`, for a worker that shares another worker's socket.
+fn dupFd(fd: i32) !i32 {
+    if (builtin.os.tag == .linux) {
+        const rc = linux.fcntl(fd, linux.F.DUPFD_CLOEXEC, 0);
+        if (linux.errno(rc) != .SUCCESS) return std.posix.unexpectedErrno(linux.errno(rc));
+        return @intCast(rc);
+    }
+    const rc = std.c.fcntl(fd, std.c.F.DUPFD_CLOEXEC, @as(c_int, 0));
+    if (rc < 0) return std.posix.unexpectedErrno(std.posix.errno(rc));
+    return rc;
+}
+
 fn closeFd(fd: i32) void {
     if (builtin.os.tag == .linux) {
         _ = linux.close(@intCast(fd));
@@ -1447,6 +1514,136 @@ fn testReadNonblock(fd: i32, buf: []u8) isize {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+// A worker that counts the requests it serves.
+const SpreadCounter = struct {
+    n: std.atomic.Value(u32) = .init(0),
+    fn dispatch(ctx: *anyopaque, req: *const request.Request, arena: *std.heap.ArenaAllocator) Response {
+        _ = req;
+        _ = arena;
+        const c: *SpreadCounter = @ptrCast(@alignCast(ctx));
+        _ = c.n.fetchAdd(1, .monotonic);
+        return Response.text("ok");
+    }
+};
+
+const spread_opts = WorkerOpts{
+    .max_connections = 64,
+    .read_buffer_size = 4096,
+    .write_buffer_size = 4096,
+    .keep_alive = true,
+    .max_keep_alive_requests = 100,
+    .max_body_size = 0,
+    .read_timeout_ms = 5000,
+    .idle_timeout_ms = 5000,
+    .tcp_nodelay = true,
+};
+
+test "worker: workers sharing a socket divide a burst of connections" {
+    if (!reactor_supported) return error.SkipZigTest;
+    const testing = std.testing;
+    const n_workers = 4;
+    const n_conns = 64;
+
+    var shutdown = std.atomic.Value(bool).init(false);
+    var counters: [n_workers]SpreadCounter = @splat(.{});
+    var workers: [n_workers]Worker = undefined;
+    var threads: [n_workers]std.Thread = undefined;
+    const addr = net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+
+    var inited: usize = 0;
+    defer for (workers[0..inited]) |*w| w.deinit();
+    for (0..n_workers) |i| {
+        const disp = Dispatcher{ .ctx = @ptrCast(&counters[i]), .dispatchFn = SpreadCounter.dispatch };
+        workers[i] = if (i == 0)
+            try Worker.init(testing.allocator, disp, spread_opts, addr, &shutdown)
+        else
+            try Worker.initShared(testing.allocator, disp, spread_opts, addr, &shutdown, workers[0].listen_fd);
+        inited += 1;
+    }
+    workers[0].shared_listen = true;
+    const port = testGetPort(workers[0].listen_fd);
+
+    for (0..n_workers) |i| threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+    defer {
+        shutdown.store(true, .release);
+        for (&workers) |*w| w.wake();
+        for (threads) |t| t.join();
+    }
+    testSleep(10);
+
+    // All at once, as a load generator opens them; each one stays open.
+    var fds: [n_conns]i32 = undefined;
+    var opened: usize = 0;
+    defer for (fds[0..opened]) |fd| closeFd(fd);
+    for (&fds) |*fd| {
+        fd.* = try testConnect(port);
+        opened += 1;
+    }
+    for (fds) |fd| try testWrite(fd, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    for (fds) |fd| {
+        var buf: [1024]u8 = undefined;
+        try testing.expect(std.mem.indexOf(u8, testRecvResponse(fd, &buf), "200") != null);
+    }
+
+    // Not all four need a share: with fewer free cores than workers, the
+    // workers that run take the connections. But one worker taking all of
+    // them is what a socket per worker does on macOS.
+    var total: u32 = 0;
+    var serving: usize = 0;
+    for (&counters) |*c| {
+        const n = c.n.load(.monotonic);
+        if (n > 0) serving += 1;
+        total += n;
+    }
+    try testing.expect(serving >= 2);
+    try testing.expectEqual(@as(u32, n_conns), total);
+}
+
+test "worker: a full worker leaves a shared socket's connections to the others" {
+    if (!reactor_supported) return error.SkipZigTest;
+    const testing = std.testing;
+
+    var shutdown = std.atomic.Value(bool).init(false);
+    var counters: [2]SpreadCounter = @splat(.{});
+    const addr = net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+    var one = spread_opts;
+    one.max_connections = 1;
+
+    var full = try Worker.init(testing.allocator, .{ .ctx = @ptrCast(&counters[0]), .dispatchFn = SpreadCounter.dispatch }, one, addr, &shutdown);
+    defer full.deinit();
+    var other = try Worker.initShared(testing.allocator, .{ .ctx = @ptrCast(&counters[1]), .dispatchFn = SpreadCounter.dispatch }, spread_opts, addr, &shutdown, full.listen_fd);
+    defer other.deinit();
+    full.shared_listen = true;
+    const port = testGetPort(full.listen_fd);
+
+    var t_full = try std.Thread.spawn(.{}, Worker.run, .{&full});
+    var t_other: ?std.Thread = null;
+    defer {
+        shutdown.store(true, .release);
+        full.wake();
+        other.wake();
+        t_full.join();
+        if (t_other) |t| t.join();
+    }
+
+    // Only `full` runs: it takes the first connection and has no room left.
+    const c1 = try testConnect(port);
+    defer closeFd(c1);
+    var buf: [1024]u8 = undefined;
+    try testWrite(c1, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    try testing.expect(std.mem.indexOf(u8, testRecvResponse(c1, &buf), "200") != null);
+    try testing.expectEqual(@as(u32, 1), counters[0].n.load(.monotonic));
+
+    // The second one waits for a worker with room instead of being shed.
+    const c2 = try testConnect(port);
+    defer closeFd(c2);
+    try testWrite(c2, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    testSleep(150); // past accept_retry_ms
+    t_other = try std.Thread.spawn(.{}, Worker.run, .{&other});
+    try testing.expect(std.mem.indexOf(u8, testRecvResponse(c2, &buf), "200") != null);
+    try testing.expectEqual(@as(u32, 1), counters[1].n.load(.monotonic));
+}
 
 test "worker: integration — accept, keep-alive, shutdown" {
     // Skip only on platforms without a reactor backend (Windows, wasm).

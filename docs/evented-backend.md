@@ -6,7 +6,7 @@ zax ships two server backends:
   (`max_in_flight` caps open connections, off by default; see [Limits & timeouts](../README.md#limits--timeouts)).
   Portable (every platform), simple, great median latency.
 - **`app.serveEvented(io, addr, opts)`** — **opt-in**: a non-blocking epoll/kqueue reactor with
-  N shared-nothing workers and `SO_REUSEPORT`. Dramatically higher throughput and a flat tail
+  N shared-nothing workers. Dramatically higher throughput and a flat tail
   under load. Linux (epoll) + macOS/BSD (kqueue).
   With HTTPS: `app.serveEventedTls(io, addr, tls, opts)`
   ([details](deploy-https.md#on-the-evented-backend)).
@@ -41,6 +41,13 @@ pub fn main(init: std.process.Init) !void {
 - `workers: usize = 0` — number of worker threads. `0` = the CPU **affinity** count
   (`sched_getaffinity` / online CPUs), so it respects `taskset`/cgroup/container limits.
 - `max_connections: usize = 1024` — per-worker cap; excess connections are shed (accept+close).
+  On macOS and the BSDs, a full worker leaves new connections to the other workers instead, and
+  when all are full, they wait in the listen backlog.
+
+**How connections reach the workers.** On Linux each worker has its own `SO_REUSEPORT` socket and
+the kernel spreads new connections over them. macOS and the BSDs would give them all to one of
+those sockets, so there the workers share one socket instead, and each takes one connection per
+wake-up. Each connection then stays on the worker that accepted it.
 
 **Lazy connection buffers.** Each worker's per-connection read/write buffers are allocated on the
 first accept into a slot and retained for reuse, so an idle worker commits almost no per-connection

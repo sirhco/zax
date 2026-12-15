@@ -608,8 +608,11 @@ pub fn App(comptime AppState: type) type {
 
         /// Start the evented backend (epoll on Linux, kqueue on macOS and the BSDs).
         ///
-        /// Spawns `opts.workers` (0 → affinity-mask CPU count) worker threads each owning a
-        /// `SO_REUSEPORT` listen socket on `addr`. Blocks until all workers
+        /// Spawns `opts.workers` (0 → affinity-mask CPU count) worker threads. On Linux
+        /// each owns a `SO_REUSEPORT` listen socket on `addr`, and the kernel spreads
+        /// connections over them; macOS and the BSDs don't spread them, so there the
+        /// workers share one socket, each taking one connection per wake-up and none
+        /// while all its `max_connections` slots are in use. Blocks until all workers
         /// exit (triggered by `requestShutdown`).
         ///
         /// The `io` parameter is passed to each handler's context (it is stored
@@ -761,16 +764,28 @@ pub fn App(comptime AppState: type) type {
                     .dispatchFn = DispatchFn.dispatch,
                     .finishFn = DispatchFn.finish,
                 };
-                workers_slice[i] = Worker.init(
+                // Linux spreads connections over SO_REUSEPORT sockets, one per
+                // worker. Other systems give them all to one of those sockets,
+                // so there the workers share the first worker's socket.
+                const share = builtin.os.tag != .linux and i > 0;
+                workers_slice[i] = (if (share) Worker.initShared(
                     self.gpa,
                     disp,
                     worker_opts,
                     addr,
                     &self.shutting_down,
-                ) catch |e| {
+                    workers_slice[0].listen_fd,
+                ) else Worker.init(
+                    self.gpa,
+                    disp,
+                    worker_opts,
+                    addr,
+                    &self.shutting_down,
+                )) catch |e| {
                     spawn_err = e;
                     break;
                 };
+                if (share) workers_slice[0].shared_listen = true;
                 worker_ptrs[i] = &workers_slice[i];
                 inited += 1;
             }

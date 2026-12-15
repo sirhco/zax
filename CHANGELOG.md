@@ -6,6 +6,17 @@ All notable changes to zax are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.29.2] - 2026-12-14
+
+### Fixed
+
+- **On macOS and the BSDs, the evented backend served every connection on one worker** (`serveEvented`, `serveEventedTls`). Each worker had its own `SO_REUSEPORT` socket, and unlike Linux these systems give all new connections to one of them, so the other workers sat idle. The workers there now share one socket. In a test with a handler that computes for about 40 µs, throughput went from 22k to 105k requests per second on an 18-core Mac, and p99 latency fell from 5.8 ms to 0.7 ms. Linux is unchanged.
+
+### Changed
+
+- On macOS and the BSDs, a worker whose `max_connections` slots are all in use no longer accepts and closes new connections. It leaves them to the other workers, and when every worker is full, they wait in the listen backlog. Linux still closes them.
+- With handlers that do almost no work, spreading connections costs more CPU per request than one busy worker does: on loopback, about 18% less throughput in our test. Set `.workers = 1` to keep the old behaviour there.
+
 ## [0.29.1] - 2026-12-14
 
 ### Fixed
