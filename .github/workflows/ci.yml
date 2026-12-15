@@ -21,6 +21,25 @@ jobs:
           version: 0.17.1
       - run: zig build test --summary all
 
+  cross-build:
+    name: cross-build (Windows, 32-bit, FreeBSD)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Build the library and demo for other targets
+        run: |
+          set -e
+          for t in x86_64-windows aarch64-windows x86-windows x86-linux arm-linux-musleabihf aarch64-freebsd; do
+            for tls in true false; do
+              echo "== $t (tls=$tls) =="
+              zig build -Dtarget=$t -Dtls=$tls
+            done
+          done
+
   bench-build:
     name: bench build-check
     runs-on: ubuntu-latest

@@ -130,6 +130,12 @@ pub const Worker = struct {
     /// Set: `listen_fd` is shared with other workers (`initShared`), and the
     /// worker that opened it, which also shares it once another worker does.
     shared_listen: bool = false,
+    /// Linux with several workers (set by `serveEvented`): how many of them have
+    /// their socket open. A full worker closes its socket while another one
+    /// listens, so that the kernel gives new connections to the others instead of
+    /// queueing them for a worker that would only close them, and opens it again
+    /// when one of its connections closes (`listen_fd` is -1 meanwhile).
+    listeners: ?*std.atomic.Value(u32) = null,
     /// Self-pipe wake: write 1 byte to wake_wr to break epoll_wait;
     /// the loop drains wake_rd.  Both are CLOEXEC | NONBLOCK.
     wake_rd: i32,
@@ -222,6 +228,9 @@ pub const Worker = struct {
         // there share one (see `initShared`).
         const lfd = if (listen_from) |fd| try dupFd(fd) else try openListen(addr);
         errdefer closeFd(lfd);
+        // The port really bound, for opening the socket again (`listeners`).
+        var bound = addr;
+        bound.setPort(boundPort(lfd));
 
         // Self-pipe for wake(): CLOEXEC | NONBLOCK on both ends.
         // Linux: pipe2 (atomic). macOS: pipe + fcntl (no pipe2 on macOS).
@@ -253,7 +262,7 @@ pub const Worker = struct {
             .gpa = gpa,
             .dispatcher = dispatcher,
             .opts = opts,
-            .addr = addr,
+            .addr = bound,
             .shutdown = shutdown,
             .slots = slots,
             .free = free,
@@ -271,7 +280,7 @@ pub const Worker = struct {
 
     pub fn deinit(self: *Worker) void {
         if (!reactor_supported) unreachable;
-        closeFd(self.listen_fd);
+        if (self.listen_fd >= 0) closeFd(self.listen_fd);
         closeFd(self.wake_rd);
         closeFd(self.wake_wr);
         self.poller.deinit();
@@ -426,9 +435,12 @@ pub const Worker = struct {
     fn acceptLoop(self: *Worker) void {
         while (true) {
             // A connection this worker can't take is left to the others.
-            if (self.shared_listen and self.free_len == 0) {
-                self.pauseFull();
-                return;
+            if (self.free_len == 0) {
+                if (self.shared_listen) {
+                    self.pauseFull();
+                    return;
+                }
+                if (self.leaveListeners()) return;
             }
             // Peer address sink — `sockaddr.storage` so an IPv6 peer fits and
             // the buffer is correctly aligned (a bare `sockaddr` is 16 B/align 2).
@@ -595,6 +607,8 @@ pub const Worker = struct {
             if (slot.conn.deadline_ns != no_deadline) self.timer.insert(slot_idx, slot.conn.deadline_ns);
             // One at a time: the other workers woke for the rest.
             if (self.shared_listen) return;
+            // Full now: before the kernel queues more for this worker.
+            if (self.free_len == 0 and self.leaveListeners()) return;
         }
     }
 
@@ -916,9 +930,35 @@ pub const Worker = struct {
         self.accept_retry_at = std.math.maxInt(i64);
     }
 
+    /// Close the listen socket if another worker still listens (see `listeners`).
+    /// Connections already queued on it are reset, as a full worker would have
+    /// closed them anyway.
+    fn leaveListeners(self: *Worker) bool {
+        const group = self.listeners orelse return false;
+        var n = group.load(.acquire);
+        while (n > 1) n = group.cmpxchgWeak(n, n - 1, .acq_rel, .acquire) orelse {
+            self.poller.del(self.listen_fd);
+            closeFd(self.listen_fd);
+            self.listen_fd = -1;
+            self.accept_paused = true;
+            self.accept_retry_at = std.math.maxInt(i64);
+            return true;
+        };
+        return false;
+    }
+
     /// The poller is level-triggered, so connections already waiting are
     /// reported at once. If the poller refuses, stay paused and retry.
     fn resumeAccept(self: *Worker) void {
+        if (self.listen_fd < 0) {
+            // Not while draining for shutdown: the port is about to close.
+            if (self.shutdown.load(.acquire)) return;
+            self.listen_fd = openListen(self.addr) catch {
+                self.accept_retry_at = monotonicNow() + accept_retry_ms * std.time.ns_per_ms;
+                return;
+            };
+            _ = self.listeners.?.fetchAdd(1, .acq_rel);
+        }
         self.poller.add(self.listen_fd, LISTEN_TOKEN, true, false) catch {
             self.accept_retry_at = monotonicNow() + accept_retry_ms * std.time.ns_per_ms;
             return;
@@ -1388,7 +1428,8 @@ fn ipAddrToSockaddr(addr: net.IpAddress, out: *std.posix.sockaddr.storage) std.p
 // ---------------------------------------------------------------------------
 
 /// Get the bound port from a listening fd via getsockname.
-fn testGetPort(fd: i32) u16 {
+/// The port a socket is bound to (the same offset in sockaddr.in and .in6).
+fn boundPort(fd: i32) u16 {
     var ss: std.posix.sockaddr.storage = undefined;
     var sa_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
     if (builtin.os.tag == .linux) {
@@ -1569,7 +1610,7 @@ test "worker: workers sharing a socket divide a burst of connections" {
         inited += 1;
     }
     workers[0].shared_listen = true;
-    const port = testGetPort(workers[0].listen_fd);
+    const port = boundPort(workers[0].listen_fd);
 
     for (0..n_workers) |i| threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
     defer {
@@ -1622,7 +1663,7 @@ test "worker: a full worker leaves a shared socket's connections to the others" 
     var other = try Worker.initShared(testing.allocator, .{ .ctx = @ptrCast(&counters[1]), .dispatchFn = SpreadCounter.dispatch }, spread_opts, addr, &shutdown, full.listen_fd);
     defer other.deinit();
     full.shared_listen = true;
-    const port = testGetPort(full.listen_fd);
+    const port = boundPort(full.listen_fd);
 
     var t_full = try std.Thread.spawn(.{}, Worker.run, .{&full});
     var t_other: ?std.Thread = null;
@@ -1650,6 +1691,66 @@ test "worker: a full worker leaves a shared socket's connections to the others" 
     t_other = try std.Thread.spawn(.{}, Worker.run, .{&other});
     try testing.expect(std.mem.indexOf(u8, testRecvResponse(c2, &buf), "200") != null);
     try testing.expectEqual(@as(u32, 1), counters[1].n.load(.monotonic));
+}
+
+test "worker: on Linux a full worker leaves new connections to the others" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const testing = std.testing;
+
+    var shutdown = std.atomic.Value(bool).init(false);
+    var counters: [2]SpreadCounter = @splat(.{});
+    var one = spread_opts;
+    one.max_connections = 1;
+
+    var full = try Worker.init(testing.allocator, .{ .ctx = @ptrCast(&counters[0]), .dispatchFn = SpreadCounter.dispatch }, one, .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } }, &shutdown);
+    defer full.deinit();
+    const port = boundPort(full.listen_fd);
+    var other = try Worker.init(testing.allocator, .{ .ctx = @ptrCast(&counters[1]), .dispatchFn = SpreadCounter.dispatch }, spread_opts, .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } }, &shutdown);
+    defer other.deinit();
+    var listeners = std.atomic.Value(u32).init(2);
+    full.listeners = &listeners;
+    other.listeners = &listeners;
+
+    const t_full = try std.Thread.spawn(.{}, Worker.run, .{&full});
+    const t_other = try std.Thread.spawn(.{}, Worker.run, .{&other});
+    defer {
+        shutdown.store(true, .release);
+        full.wake();
+        other.wake();
+        t_full.join();
+        t_other.join();
+    }
+
+    // The kernel picks a socket per connection; about half go to `full` until
+    // it takes one. Every one is served: none is shed.
+    var buf: [1024]u8 = undefined;
+    var fds: [40]i32 = undefined;
+    var opened: usize = 0;
+    defer for (fds[0..opened]) |fd| closeFd(fd);
+    for (&fds) |*fd| {
+        fd.* = try testConnect(port);
+        opened += 1;
+        try testWrite(fd.*, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+        try testing.expect(std.mem.indexOf(u8, testRecvResponse(fd.*, &buf), "200") != null);
+    }
+    try testing.expectEqual(@as(u32, 1), counters[0].n.load(.monotonic));
+    try testing.expectEqual(@as(u32, 39), counters[1].n.load(.monotonic));
+    try testing.expectEqual(@as(u32, 1), listeners.load(.acquire));
+
+    // Its connection closes: it listens again and takes new ones.
+    for (fds[0..opened]) |fd| closeFd(fd);
+    opened = 0;
+    var waited: usize = 0;
+    while (listeners.load(.acquire) != 2 and waited < 200) : (waited += 1) testSleep(5);
+    try testing.expectEqual(@as(u32, 2), listeners.load(.acquire));
+    for (&fds) |*fd| {
+        fd.* = try testConnect(port);
+        opened += 1;
+        try testWrite(fd.*, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+        try testing.expect(std.mem.indexOf(u8, testRecvResponse(fd.*, &buf), "200") != null);
+        if (counters[0].n.load(.monotonic) == 2) break;
+    }
+    try testing.expectEqual(@as(u32, 2), counters[0].n.load(.monotonic));
 }
 
 test "worker: integration — accept, keep-alive, shutdown" {
@@ -1703,7 +1804,7 @@ test "worker: integration — accept, keep-alive, shutdown" {
     var worker = try Worker.init(testing.allocator, disp, opts, listen_addr, &shutdown);
     defer worker.deinit();
 
-    const port = testGetPort(worker.listen_fd);
+    const port = boundPort(worker.listen_fd);
 
     const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
 
@@ -1773,7 +1874,7 @@ test "worker: idle connection closed after read timeout (no bytes sent)" {
     var worker = try Worker.init(testing.allocator, disp, opts, listen_addr, &shutdown);
     defer worker.deinit();
 
-    const port = testGetPort(worker.listen_fd);
+    const port = boundPort(worker.listen_fd);
     const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
 
     testSleep(10);
@@ -1872,7 +1973,7 @@ test "worker: write-stall deadline — server reaps a peer that stops reading" {
     var worker = try Worker.init(testing.allocator, disp, opts, listen_addr, &shutdown);
     defer worker.deinit();
 
-    const port = testGetPort(worker.listen_fd);
+    const port = boundPort(worker.listen_fd);
     const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
 
     testSleep(10);
@@ -2083,7 +2184,7 @@ fn testRequestThenFin(disp: Dispatcher, raw: []const u8, buf: []u8) !struct { go
     const listen_addr = net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
     var worker = try Worker.init(testing.allocator, disp, opts, listen_addr, &shutdown);
     defer worker.deinit();
-    const port = testGetPort(worker.listen_fd);
+    const port = boundPort(worker.listen_fd);
 
     const cfd = try testConnect(port);
     defer closeFd(cfd);
@@ -2213,7 +2314,7 @@ test "worker: a paused worker without connections accepts again" {
     worker.pauseAccept(.MFILE);
     const t0 = monotonicNow();
 
-    const cfd = try testConnect(testGetPort(worker.listen_fd));
+    const cfd = try testConnect(boundPort(worker.listen_fd));
     defer closeFd(cfd);
     try testWrite(cfd, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
     const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});

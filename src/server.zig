@@ -790,6 +790,13 @@ pub fn App(comptime AppState: type) type {
                 inited += 1;
             }
 
+            // Linux: a full worker may close its socket while others listen.
+            var listeners = std.atomic.Value(u32).init(@intCast(n_workers));
+            if (builtin.os.tag == .linux and n_workers > 1 and spawn_err == null)
+                for (workers_slice) |*w| {
+                    w.listeners = &listeners;
+                };
+
             if (spawn_err == null) {
                 // Register worker pointers BEFORE spawning threads so
                 // requestShutdown can safely wake them.
@@ -1434,9 +1441,14 @@ fn msTimeout(ms_val: u32) Io.Timeout {
 /// The raw call, not `std.posix.setsockopt`: that one treats EINVAL as
 /// `unreachable`, and macOS returns EINVAL when the peer has already reset the
 /// connection, so any client could crash the process.
+///
+/// Not on Windows: there std's sockets are AFD handles, which Winsock's
+/// `setsockopt` does not take, and std has no public call for the option.
 fn setNoDelay(handle: net.Socket.Handle) void {
     const one: c_int = 1;
-    if (builtin.os.tag == .linux) {
+    if (builtin.os.tag == .windows) {
+        return;
+    } else if (builtin.os.tag == .linux) {
         _ = std.os.linux.setsockopt(
             handle,
             std.posix.IPPROTO.TCP,
