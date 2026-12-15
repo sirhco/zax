@@ -272,6 +272,10 @@ pub fn App(comptime AppState: type) type {
         /// before they return, because the App may be gone then. Not a lock, so that
         /// `requestShutdown` can run in a signal handler.
         shutdowns: std.atomic.Value(usize) = .init(0),
+        /// HTTP/1.1 connections of the threaded backend, so that a shutdown can end
+        /// those that wait for a request (`closeIdle`). Locked only to add and remove.
+        conns: std.DoublyLinkedList = .{},
+        conns_lock: Io.Mutex = .init,
         rid_counter: Counter = .{},
         /// Pointers to live evented workers — set by `serveEvented` before threads
         /// start, cleared before the frame returns. `requestShutdown` wakes them.
@@ -472,6 +476,7 @@ pub fn App(comptime AppState: type) type {
                 acceptor.cancel(io);
             } else |_| self.acceptConnections(io, &conn_group, &sem, false);
             self.closeListener(io);
+            if (self.shutting_down.load(.seq_cst)) self.closeIdle(io);
             conn_group.await(io) catch {};
 
             // Ended without a shutdown: the App can serve again. A shutdown that comes
@@ -482,6 +487,21 @@ pub fn App(comptime AppState: type) type {
                 self.listener.store(.none, .release);
                 self.stop.reset();
                 if (self.shutting_down.cmpxchgStrong(false, false, .acq_rel, .acquire) != null) self.stop.set(io);
+            }
+        }
+
+        /// End the connections that wait for a request, so that the drain does not wait
+        /// out `idle_timeout_ms`. A client may have sent one just then; as with any
+        /// keep-alive connection a server closes, it can send it again (RFC 9112, 9.6).
+        fn closeIdle(self: *Self, io: Io) void {
+            self.conns_lock.lockUncancelable(io);
+            defer self.conns_lock.unlock(io);
+            var it = self.conns.first;
+            while (it) |n| : (it = n.next) {
+                const e: *ConnEntry = @fieldParentPtr("node", n);
+                // seq_cst, with the store of `shutting_down` before and the connection's
+                // store and load in `handleConn`: one of the two sides sees the other.
+                if (e.idle.load(.seq_cst) and !hasInput(e.stream)) e.stream.shutdown(io, .recv) catch {};
             }
         }
 
@@ -949,6 +969,17 @@ pub fn App(comptime AppState: type) type {
                 if (offered and secure) return;
             }
 
+            // Known to `closeIdle` from here on; removed before the socket closes.
+            var entry: ConnEntry = .{ .stream = stream };
+            self.conns_lock.lockUncancelable(io);
+            self.conns.append(&entry.node);
+            self.conns_lock.unlock(io);
+            defer {
+                self.conns_lock.lockUncancelable(io);
+                self.conns.remove(&entry.node);
+                self.conns_lock.unlock(io);
+            }
+
             var served: usize = 0;
             while (true) {
                 cleanup.run();
@@ -963,11 +994,20 @@ pub fn App(comptime AppState: type) type {
                 var req_deadline: ?Io.Timeout = first_deadline;
                 first_deadline = null;
                 var hs: [request.max_headers]Header = undefined;
+                // Waiting for a request with nothing of it here: a shutdown ends the
+                // connection, now or through `closeIdle`.
+                const idle = cr.buffered().len == 0;
+                if (idle) {
+                    entry.idle.store(true, .seq_cst);
+                    // A request that has come in already is still answered.
+                    if (self.shutting_down.load(.seq_cst) and !hasInput(stream)) break;
+                }
                 var parsed = readHead(&cr, &hs, &req_deadline, read_to, idle_to) catch |e| {
                     terminalResponse(io, w, e, dateNow(io, &date_cache));
                     linger = e != error.Closed; // every terminal error response
                     break;
                 };
+                if (idle) entry.idle.store(false, .seq_cst);
 
                 const t_head: i96 = if (comptime build_options.trace_latency) nowNs(io) else 0;
 
@@ -1074,6 +1114,8 @@ pub fn App(comptime AppState: type) type {
                 // and before observers; the 500 has no streamer and closes.
                 if (!resp.headersValid()) resp = Response.invalidHeaders();
                 persistent = persistent and !resp.close_connection;
+                // A shutdown: this is the connection's last answer (`connection: close`).
+                if (self.shutting_down.load(.acquire)) persistent = false;
                 // R1: the single framing decision; it also settles persistence
                 // (a close-delimited stream ends the connection).
                 const p = response.plan(resp, parsed.request.method, parsed.request.version_minor, persistent);
@@ -1429,6 +1471,21 @@ fn allowHeader(arena: std.mem.Allocator, allowed: router.MethodSet) error{OutOfM
 }
 
 /// Build an Io.Timeout from milliseconds; 0 means no timeout (blocking).
+/// Whether bytes wait on the socket; true where that cannot be told (Windows).
+fn hasInput(stream: net.Stream) bool {
+    if (builtin.os.tag == .windows) return true;
+    var fds = [1]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    return (std.posix.poll(&fds, 0) catch return true) != 0;
+}
+
+/// A threaded HTTP/1.1 connection, in `App.conns`.
+const ConnEntry = struct {
+    node: std.DoublyLinkedList.Node = .{},
+    stream: net.Stream,
+    /// Waiting for a request of which nothing has come yet.
+    idle: std.atomic.Value(bool) = .init(false),
+};
+
 fn msTimeout(ms_val: u32) Io.Timeout {
     if (ms_val == 0) return .none;
     return .{ .duration = .{ .raw = Io.Duration.fromMilliseconds(@intCast(ms_val)), .clock = .awake } };
@@ -8476,6 +8533,89 @@ test "requestShutdown may be called more than once (evented)" {
     while (!done.load(.acquire)) app.requestShutdown(io);
     thread.join();
     app.requestShutdown(io);
+}
+
+/// Answers `/slow` 300 ms after the request came.
+fn slowMw(ctx: *const TestApp.Context, next: *TestApp.Next) anyerror!Response {
+    if (std.mem.eql(u8, ctx.req.path, "/slow")) try ctx.io.sleep(.fromMilliseconds(300), .awake);
+    return next.run();
+}
+
+/// A shutdown with three connections open: one answered that waits for its next
+/// request, one that never sent anything, and one whose request runs. The serve
+/// function must return soon (not after `idle_timeout_ms`), the running request
+/// must get its answer as the connection's last, and the others must be closed.
+fn testShutdownEndsIdle(evented: bool, port: u16) !void {
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, .{ .idle_timeout_ms = 60_000 });
+    defer app.deinit();
+    try app.use(&slowMw);
+    try app.get("/ping", pingHandler);
+    try app.get("/slow", pingHandler);
+    const Serve = struct {
+        fn run(a: *TestApp, i: Io, p: u16, ev: bool) void {
+            const addr: net.IpAddress = .{ .ip4 = .loopback(p) };
+            if (ev) a.serveEvented(i, addr, .{ .workers = 2 }) catch |e| std.debug.panic("serveEvented: {t}", .{e}) else a.serve(i, addr) catch |e| std.debug.panic("serve: {t}", .{e});
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Serve.run, .{ &app, io, port, evented });
+    // A failed expectation must still stop the server before `app` goes.
+    var joined = false;
+    defer if (!joined) {
+        app.requestShutdown(io);
+        thread.join();
+    };
+    sevWaitListening(port, 50);
+
+    var addr: net.IpAddress = .{ .ip4 = .loopback(port) };
+    var conns: [3]net.Stream = undefined;
+    for (&conns) |*c| {
+        c.* = try addr.connect(io, .{ .mode = .stream });
+        armRecvTimeout(c.socket.handle);
+    }
+    defer for (&conns) |*c| c.close(io);
+    const kept, const silent, const busy = .{ &conns[0], &conns[1], &conns[2] };
+    var bufs: [3][4096]u8 = undefined;
+    var readers = [3]net.Stream.Reader{ kept.reader(io, &bufs[0]), silent.reader(io, &bufs[1]), busy.reader(io, &bufs[2]) };
+
+    var wb: [256]u8 = undefined;
+    var kw = kept.writer(io, &wb);
+    try kw.interface.writeAll("GET /ping HTTP/1.1\r\nHost: x\r\n\r\n");
+    try kw.interface.flush();
+    var out: [2048]u8 = undefined;
+    const first = readResp(&readers[0].interface, &out);
+    try testing.expect(std.mem.indexOf(u8, first, "connection: keep-alive") != null);
+
+    var bw = busy.writer(io, &wb);
+    try bw.interface.writeAll("GET /slow HTTP/1.1\r\nHost: x\r\n\r\n");
+    try bw.interface.flush();
+    try io.sleep(.fromMilliseconds(100), .awake);
+
+    const t0 = nowNs(io);
+    app.requestShutdown(io);
+    const last = readResp(&readers[2].interface, &out);
+    try testing.expect(std.mem.startsWith(u8, last, "HTTP/1.1 200 OK"));
+    try testing.expect(std.mem.indexOf(u8, last, "connection: close") != null);
+    try testing.expect(std.mem.endsWith(u8, last, "pong"));
+    thread.join();
+    joined = true;
+    // Far less than idle_timeout_ms; the slow request takes 200 ms of it.
+    try testing.expect(nowNs(io) - t0 < 5 * std.time.ns_per_s);
+    for (readers[0..2]) |*r| {
+        if (r.interface.peekByte()) |_| return error.TestUnexpectedResult else |_| {}
+    }
+}
+
+test "a shutdown ends connections that wait for a request, and answers running ones last (threaded)" {
+    try testShutdownEndsIdle(false, 18620);
+}
+
+test "a shutdown ends connections that wait for a request, and answers running ones last (evented)" {
+    if (!evented_supported) return error.SkipZigTest;
+    try testShutdownEndsIdle(true, 18621);
 }
 
 /// A stream that never has anything, and counts how often it is asked.

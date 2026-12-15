@@ -219,6 +219,8 @@ pub const Conn = struct {
     max_keep_alive_requests: usize = 100,
     /// Number of requests fully served on this connection so far.
     served: usize = 0,
+    /// Set when the server shuts down: the answer being made is the connection's last.
+    stopping: ?*const std.atomic.Value(bool) = null,
     /// When true, `step` must close after the current write completes
     /// (used when a response overflowed the write buffer or was a stream).
     close_after_write: bool = false,
@@ -1012,6 +1014,7 @@ pub const Conn = struct {
                             const resp = d.dispatch(&p.request, self.arena);
                             // A response may demand a close (e.g. the R15 500).
                             persistent = persistent and !resp.close_connection;
+                            if (self.stopping) |s| persistent = persistent and !s.load(.acquire);
                             if (resp.close_connection) self.linger_after_write = true; // R6
 
                             // R10: report what write_buf now holds, not what the

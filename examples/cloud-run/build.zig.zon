@@ -1,0 +1,16 @@
+.{
+    .name = .cloud_run,
+    .version = "0.0.0",
+    .fingerprint = 0x72590fee0a712282, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        // A local path, so the example tracks this repo. Your own service would
+        // run `zig fetch --save git+https://github.com/sirhco/zax` instead.
+        .zax = .{ .path = "../.." },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

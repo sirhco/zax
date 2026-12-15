@@ -89,6 +89,20 @@ cd examples/websocket-live && zig build run -- evented  # evented backend
 
 Key file: [`src/main.zig`](../examples/websocket-live/src/main.zig).
 
+## [cloud-run](../examples/cloud-run)
+
+A service ready for Google Cloud Run: listens on all addresses on `PORT`, speaks HTTP/2 to
+the front end, trusts its `X-Forwarded-*` headers, and stops cleanly on SIGTERM
+(`stopOnSignals`). `ZAX_EVENTED=1` switches to the evented backend. Its Dockerfile builds a
+static binary into an image of about 2.5 MB. See [docs/cloud-run.md](cloud-run.md).
+
+```
+cd examples/cloud-run && zig build run   # http://127.0.0.1:8080
+docker build -f examples/cloud-run/Dockerfile -t zax-cloud-run .   # from the repo root
+```
+
+Key file: [`src/main.zig`](../examples/cloud-run/src/main.zig).
+
 ## Built-in middleware
 
 zax ships four comptime-configured middleware. Each is a factory `zax.x(Ctx, config)` returning a

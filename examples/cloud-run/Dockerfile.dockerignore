@@ -1,0 +1,8 @@
+# Used by `docker build -f examples/cloud-run/Dockerfile .` (BuildKit).
+.git
+**/.zig-cache
+**/zig-out
+**/zig-pkg
+.agent-memory
+.orchestration
+docs/superpowers

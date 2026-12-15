@@ -6,6 +6,17 @@ All notable changes to zax are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.29.4] - 2026-12-15
+
+### Fixed
+
+- **A shutdown no longer waits for idle connections on the threaded backend** (`serve`, `serveTls`). An HTTP/1.1 connection waiting for its next request held up `requestShutdown` until `idle_timeout_ms` (60 s by default) ran out, which is longer than container platforms wait after SIGTERM; Cloud Run kills an instance after 10 s. Such connections are now closed when the shutdown starts. A client may have sent a request at that moment; as with any keep-alive connection a server closes, it can send it again.
+- On both backends, a request answered during a shutdown is the last of its connection and says so (`connection: close`).
+
+### Added
+
+- [`examples/cloud-run`](examples/cloud-run): a service for Google Cloud Run or a similar platform. It listens on `PORT`, speaks HTTP/2 to the front end (`--use-http2`), and stops on SIGTERM; its Dockerfile builds an image of about 2.5 MB. [docs/cloud-run.md](docs/cloud-run.md) covers deploying, HTTP/2, forwarded headers, the choice of backend and concurrency. Tested on Cloud Run with both backends and both execution environments: the evented backend's workers all get connections there.
+
 ## [0.29.3] - 2026-12-15
 
 ### Fixed

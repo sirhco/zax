@@ -32,6 +32,7 @@ that depends on this repo, so `cd examples/<name> && zig build run` just works. 
 | [`auth-sessions`](examples/auth-sessions) | Cookie sessions + a guard middleware (401 on missing/invalid) |
 | [`file-upload`](examples/file-upload) | `multipart/form-data` uploads + static file serving |
 | [`websocket-live`](examples/websocket-live) | WebSocket echo on both `serve` and `serveEvented` |
+| [`cloud-run`](examples/cloud-run) | Ready for Cloud Run: `PORT`, HTTP/2, stops on SIGTERM, Dockerfile ([guide](docs/cloud-run.md)) |
 
 ```zig
 const zax = @import("zax");
@@ -635,8 +636,9 @@ first route, and a server that merges slashes resolves that to `admin/x`.
   responses are sent immediately instead of being held for the peer's delayed
   ACK (~40 ms) — standard for low-latency HTTP servers.
 - **Graceful drain.** `app.requestShutdown(io)` tells the accept loop to stop. The
-  loop closes the listening socket and then awaits an `Io.Group` of in-flight
-  connections before returning.
+  loop closes the listening socket, closes connections that wait for a request, and
+  awaits the connections whose requests run; each of those gets its answer with
+  `connection: close`.
 
 ## HTTPS
 
@@ -1056,4 +1058,5 @@ evented backend answers requests sent just before a client's FIN. See
 [docs/http-semantics.md](docs/http-semantics.md).
 
 A `SIGINT`/`SIGTERM` handler is not auto-installed (`Io.Threaded` uses signals
-for cancellation) — wire one to call `app.requestShutdown(io)`.
+for cancellation) — wire one to call `app.requestShutdown(io)`, as
+[`examples/cloud-run`](examples/cloud-run) does ([docs/cloud-run.md](docs/cloud-run.md)).
