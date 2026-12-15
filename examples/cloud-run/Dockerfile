@@ -3,8 +3,9 @@
 #
 # In this repo, build from the repository root (the example uses zax from ../..):
 #   docker build -f examples/cloud-run/Dockerfile -t zax-cloud-run .
-# In a project of your own, with zax fetched into build.zig.zon, build from the
-# project's directory, and set WORKDIR below to /src.
+# In a project of your own, with zax fetched into build.zig.zon (zig fetch --save),
+# copy this file to the project's directory and build from there:
+#   docker build -t my-service .
 
 # Zig cross-compiles, so the build stage runs on the build machine's own
 # architecture, and only the target follows the image's platform.
@@ -28,18 +29,29 @@ RUN set -eu; \
     rm /tmp/zig.tar.xz
 
 COPY . /src
-WORKDIR /src/examples/cloud-run
+WORKDIR /src
 RUN set -eu; \
     case "$TARGETARCH" in \
       amd64) target=x86_64-linux-musl ;; \
       arm64) target=aarch64-linux-musl ;; \
       *) echo "no target for $TARGETARCH" >&2; exit 1 ;; \
     esac; \
-    /opt/zig/zig build -Doptimize=ReleaseSafe -Dtarget=$target; \
-    cp zig-out/bin/cloud-run /cloud-run
+    if [ -d examples/cloud-run ]; then \
+      cd examples/cloud-run; \
+    elif grep -q '"\.\./\.\."' build.zig.zon; then \
+      echo "This example uses zax from ../.., which is not in the build context." >&2; \
+      echo "Build from the repository root: docker build -f examples/cloud-run/Dockerfile ." >&2; \
+      exit 1; \
+    fi; \
+    /opt/zig/zig build -Doptimize=ReleaseSafe -Dtarget=$target --prefix /out; \
+    set -- /out/bin/*; \
+    if [ $# -ne 1 ]; then echo "expected one executable in zig-out/bin, found: $*" >&2; exit 1; fi; \
+    cp "$1" /app
 
+# The one executable the project installs is the image's entry point, whatever its
+# name; in the repository, the example is built when the context is the root.
 FROM scratch
-COPY --from=build /cloud-run /cloud-run
+COPY --from=build /app /app
 # Not root.
 USER 65532:65532
-ENTRYPOINT ["/cloud-run"]
+ENTRYPOINT ["/app"]

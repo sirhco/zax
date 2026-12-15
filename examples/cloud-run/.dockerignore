@@ -1,0 +1,5 @@
+# Used when the build context is this directory (a project of your own).
+.git
+.zig-cache
+zig-out
+zig-pkg

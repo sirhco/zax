@@ -11,8 +11,11 @@ docker push REGION-docker.pkg.dev/PROJECT/REPO/zax-app
 gcloud run deploy zax-app --image=REGION-docker.pkg.dev/PROJECT/REPO/zax-app --region=REGION --use-http2
 ```
 
-In a project of your own, with zax in your `build.zig.zon`, copy the Dockerfile, build
-from your project's directory, and set its `WORKDIR` to `/src`.
+In a project of your own, with zax in your `build.zig.zon` (`zig fetch --save`), copy the
+Dockerfile and `.dockerignore` into your project's directory and build from there
+(`docker build -t my-service .`); the image runs the one executable your project installs.
+In this repository the context must be the root, as above: built from
+`examples/cloud-run`, the example cannot reach zax, and the build says so.
 
 ## What a service needs
 
