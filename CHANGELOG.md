@@ -6,6 +6,18 @@ All notable changes to zax are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.29.5] - 2026-12-16
+
+### Fixed
+
+- **The evented backend finishes what is under way when it shuts down** (`serveEvented`, `serveEventedTls`). It used to close every connection as soon as a worker saw the shutdown, so a request still arriving was lost and a response on its way to a slow client was cut off. Now each worker closes its listening socket and the connections that wait for a request, then serves the others until they end, within their usual `read_timeout_ms` deadlines; their answers say `connection: close`. HTTP/2 connections get a GOAWAY, their open streams are answered, and then they close. WebSocket sessions and streams of unknown length (such as SSE), which may never end, are still closed at once (HTTP/2 streams of that kind are reset).
+- **Pipelined requests are answered during a shutdown** (both backends). A response made during a shutdown ended its connection even when complete requests waited behind it, which were then dropped. Now those are answered too, the last with `connection: close`. Half of a request at the end is still dropped; the client can send it again.
+- **On the threaded backend over TLS, a record that has begun to arrive between requests gets `read_timeout_ms`** (30 s by default) to complete, like a request head that has begun, instead of `idle_timeout_ms` (60 s). During a shutdown, that is how long such a connection can hold it up.
+
+### Known limits
+
+- On the threaded backend, WebSocket sessions and open streams still hold up a shutdown until they end. On Windows, connections that wait for a request still do. With `read_timeout_ms = 0`, a client that stops sending in the middle of a request can hold up a shutdown on either backend.
+
 ## [0.29.4] - 2026-12-15
 
 ### Fixed

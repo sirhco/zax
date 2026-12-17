@@ -637,9 +637,11 @@ first route, and a server that merges slashes resolves that to `admin/x`.
   ACK (~40 ms) — standard for low-latency HTTP servers.
 - **Graceful drain.** `app.requestShutdown(io)` tells the accept loop to stop. The
   loop closes the listening socket, closes connections that wait for a request
-  (threaded backend, not on Windows), and awaits the connections whose requests run;
-  each of those gets its answer with `connection: close`. WebSocket sessions and
-  open streams are awaited until they end.
+  (not on Windows), and awaits the connections whose requests run or are still
+  arriving; the last answer of each says `connection: close`, after any complete
+  pipelined requests. HTTP/2 connections get a GOAWAY. On the threaded backend,
+  WebSocket sessions and open streams are awaited until they end; the evented
+  backend closes them, and streams of unknown length, at once.
 
 ## HTTPS
 

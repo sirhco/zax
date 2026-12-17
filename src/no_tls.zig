@@ -28,6 +28,9 @@ pub const TlsConn = struct {
     pub fn handshake(_: *TlsConn, _: Io, _: *CertKeyPair, _: Io.Timeout, _: bool) !void {
         unreachable;
     }
+    pub fn recvFirst(_: *TlsConn, _: []u8, _: Io.Timeout, _: Io.Timeout) error{ Timeout, Closed }!usize {
+        unreachable;
+    }
     pub fn recv(_: *TlsConn, _: []u8, _: Io.Timeout) error{ Timeout, Closed }!usize {
         unreachable;
     }

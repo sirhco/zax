@@ -152,6 +152,9 @@ pub const Worker = struct {
     accept_retry_at: i96 = 0,
     /// When the next warning about a failing accept may be logged.
     accept_warn_at: i96 = std.math.minInt(i96),
+    /// Shutting down: the listen socket is closed, connections that wait for a request
+    /// are closed, and the others run on until they end (`startDrain`).
+    draining: bool = false,
     /// R3: one formatted Date per second for every connection on this worker.
     date_cache: @import("../http/response.zig").DateCache = .{},
 
@@ -421,10 +424,12 @@ pub const Worker = struct {
             if (self.accept_paused and now2 >= self.accept_retry_at) self.resumeAccept();
 
             // Check shutdown after processing events + timers.
-            if (self.shutdown.load(.acquire)) break;
+            if (!self.draining and self.shutdown.load(.acquire)) self.startDrain();
+            // Drained: no connection is left.
+            if (self.draining and self.free_len == self.opts.max_connections) break;
         }
 
-        // Graceful drain: close all active connections.
+        // Whatever is left (nothing, after a drain).
         self.drainAll();
     }
 
@@ -661,6 +666,8 @@ pub const Worker = struct {
     fn stepH2(self: *Worker, slot_idx: usize, fd: i32) void {
         const slot = &self.slots[slot_idx];
         const h2 = slot.h2.?;
+        // While draining: GOAWAY, and the connection ends once its streams have.
+        if (self.draining) h2.stop();
         var result: h2_conn.Conn.Result = undefined;
         var turn = h2_conn.Turn{};
         for (0..max_tls_rounds) |_| {
@@ -750,6 +757,11 @@ pub const Worker = struct {
     ) void {
         switch (result) {
             .want_read => {
+                // Draining: a connection that waits for its next request ends.
+                if (self.draining and self.waitsForRequest(slot_idx)) {
+                    self.closeSlot(slot_idx, fd);
+                    return;
+                }
                 // R7: after the peer's EOF nothing more can arrive; a read wait
                 // would never end (Conn does not ask for one, but be safe).
                 if (c.peer_eof and !self.slots[slot_idx].readable()) {
@@ -784,8 +796,9 @@ pub const Worker = struct {
                 // Wait for nothing but the peer's going away (hup → closeSlot): input has
                 // to wait for the end of the stream, and must not wake the worker.
                 // R7: after the peer's EOF no hup would come to reap it, so it
-                // closes at once (Conn does not park then, but be safe).
-                if (c.peer_eof) {
+                // closes at once (Conn does not park then, but be safe). Draining: a
+                // stream that waits for its producer may never end; it closes too.
+                if (c.peer_eof or self.draining) {
                     self.closeSlot(slot_idx, fd);
                     return;
                 }
@@ -803,6 +816,11 @@ pub const Worker = struct {
                 self.closeSlot(slot_idx, fd);
             },
             .upgraded => {
+                // Draining: no WebSocket session starts.
+                if (self.draining) {
+                    self.closeSlot(slot_idx, fd);
+                    return;
+                }
                 const slot = &self.slots[slot_idx];
                 const up = c.ws_upgrade.?;
                 slot.ensureWsOut(self.gpa) catch {
@@ -981,6 +999,50 @@ pub const Worker = struct {
         _ = slot.arena.reset(.retain_capacity);
         self.free[self.free_len] = slot_idx;
         self.free_len += 1;
+    }
+
+    /// The shutdown begins: stop listening, and close the connections that would
+    /// hold the drain without a request in progress. The rest run on under their
+    /// own deadlines; their answers say `connection: close` (`Conn.stopping`).
+    fn startDrain(self: *Worker) void {
+        self.draining = true;
+        if (self.listen_fd >= 0) {
+            if (!self.accept_paused) self.poller.del(self.listen_fd);
+            closeFd(self.listen_fd);
+            self.listen_fd = -1;
+        }
+        // Never again: `resumeAccept` also refuses during a shutdown.
+        self.accept_paused = true;
+        self.accept_retry_at = std.math.maxInt(i64);
+        for (self.slots, 0..) |*slot, i| {
+            if (!slot.active) continue;
+            const fd = slot.fd;
+            if (slot.ws != null) {
+                self.closeWsSlot(i, fd);
+            } else if (slot.h2 != null) {
+                self.stepH2(i, fd);
+            } else if (slot.handshaking() or slot.parked or slot.conn.state == .streaming or endless(&slot.conn) or self.waitsForRequest(i)) {
+                self.closeSlot(i, fd);
+            }
+        }
+    }
+
+    /// Whether the connection sends a stream of unknown length, such as SSE: it may never end.
+    fn endless(c: *const Conn) bool {
+        const ps = c.pull_streamer orelse return false;
+        return ps.length == null;
+    }
+
+    /// Whether an HTTP/1.1 connection waits for a request with nothing of one here:
+    /// nothing buffered, no TLS record begun, and nothing in the kernel.
+    fn waitsForRequest(self: *Worker, slot_idx: usize) bool {
+        const slot = &self.slots[slot_idx];
+        const c = &slot.conn;
+        if (c.state != .keep_alive_idle and c.state != .reading_head) return false;
+        if (c.r_end != c.r_start) return false;
+        if (slot.tls) |*t| if (t.readable() or t.partial()) return false;
+        var fds = [1]std.posix.pollfd{.{ .fd = slot.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        return (std.posix.poll(&fds, 0) catch 1) == 0;
     }
 
     fn drainAll(self: *Worker) void {
@@ -2343,8 +2405,8 @@ test "worker: a paused worker without connections accepts again" {
     try testing.expect(n > 0);
     // An idle worker polls for 1000 ms at a time unless the retry shortens it.
     try testing.expect(ms < 900);
+    // The answer shows that it accepted again (the shutdown has closed the socket since).
     try testing.expect(std.mem.startsWith(u8, buf[0..@intCast(n)], "HTTP/1.1 200 "));
-    try testing.expect(!worker.accept_paused);
 }
 
 test "worker: acceptFailure" {

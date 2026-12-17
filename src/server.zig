@@ -1120,8 +1120,10 @@ pub fn App(comptime AppState: type) type {
                 // and before observers; the 500 has no streamer and closes.
                 if (!resp.headersValid()) resp = Response.invalidHeaders();
                 persistent = persistent and !resp.close_connection;
-                // A shutdown: this is the connection's last answer (`connection: close`).
-                if (self.shutting_down.load(.acquire)) persistent = false;
+                // A shutdown: this is the connection's last answer (`connection: close`),
+                // unless another complete request is buffered behind it, which is answered too.
+                if (self.shutting_down.load(.acquire))
+                    persistent = persistent and conn_mod.requestComplete(cr.buffered()[consumed..], cr.buf.len, self.opts.max_body_size, arena.allocator());
                 // R1: the single framing decision; it also settles persistence
                 // (a close-delimited stream ends the connection).
                 const p = response.plan(resp, parsed.request.method, parsed.request.version_minor, persistent);
@@ -1585,6 +1587,16 @@ const ConnReader = struct {
         self.end += try self.recvInto(self.buf[self.end..], timeout);
     }
 
+    /// Wait for a request's first bytes up to `idle_to`. Over TLS, a record that has
+    /// begun has to be complete within `read_to`, like a request head that has begun.
+    fn fillFirst(self: *ConnReader, idle_to: Io.Timeout, read_to: Io.Timeout) FillError!void {
+        if (self.end == self.buf.len) return error.BufferFull;
+        self.end += switch (self.src) {
+            .plain => try self.recvInto(self.buf[self.end..], idle_to),
+            .tls => |tc| try tc.recvFirst(self.buf[self.end..], idle_to, read_to),
+        };
+    }
+
     /// One receive into `dst` (not the window) with `timeout`; > 0 bytes or an
     /// error. Shared by `fill` and the WebSocket takeover loop.
     pub fn recvInto(self: *ConnReader, dst: []u8, timeout: Io.Timeout) FillError!usize {
@@ -1632,7 +1644,7 @@ fn readPreface(cr: *ConnReader, deadline: *?Io.Timeout, read_to: Io.Timeout, idl
             return true;
         }
         if (deadline.* == null and n != 0) deadline.* = read_to.toDeadline(cr.io);
-        cr.fill(deadline.* orelse idle_to) catch |e| return if (n != 0) false else e;
+        (if (deadline.*) |d| cr.fill(d) else cr.fillFirst(idle_to, read_to)) catch |e| return if (n != 0) false else e;
     }
 }
 
@@ -1651,7 +1663,7 @@ fn readHead(cr: *ConnReader, hs: *[request.max_headers]Header, deadline: *?Io.Ti
             return p;
         } else |err| if (err != error.Incomplete) return err;
         const waiting_for_first_byte = deadline.* == null;
-        cr.fill(deadline.* orelse idle_to) catch |e| switch (e) {
+        (if (deadline.*) |d| cr.fill(d) else cr.fillFirst(idle_to, read_to)) catch |e| switch (e) {
             error.Timeout => return if (waiting_for_first_byte) error.Closed else error.Timeout,
             // Head larger than the read buffer: 414 or 431 (R4).
             error.BufferFull => return parser.headOverflowError(cr.buffered()),
@@ -8551,8 +8563,8 @@ fn slowMw(ctx: *const TestApp.Context, next: *TestApp.Next) anyerror!Response {
 }
 
 /// A shutdown with four connections open: one answered that waits for its next
-/// request, one that never sent anything, one whose request runs, and (threaded)
-/// one that has sent half a request head. The serve function must return soon (not
+/// request, one that never sent anything, one whose request runs, and one that has
+/// sent half a request head. The serve function must return soon (not
 /// after `idle_timeout_ms`), the running and the half-sent request must be answered as
 /// their connection's last, and the others must be closed.
 fn testShutdownEndsIdle(evented: bool, http2: bool, port: u16) !void {
@@ -8604,22 +8616,19 @@ fn testShutdownEndsIdle(evented: bool, http2: bool, port: u16) !void {
 
     try writers[busy].interface.writeAll("GET /slow HTTP/1.1\r\nHost: x\r\n\r\n");
     try writers[busy].interface.flush();
-    if (!evented) {
-        try writers[partial].interface.writeAll("GET /ping HTTP/1.1\r\n");
-        try writers[partial].interface.flush();
-    }
+    try writers[partial].interface.writeAll("GET /ping HTTP/1.1\r\n");
+    try writers[partial].interface.flush();
     try io.sleep(.fromMilliseconds(100), .awake);
 
     const t0 = nowNs(io);
     app.requestShutdown(io);
-    if (!evented) {
-        try io.sleep(.fromMilliseconds(50), .awake);
-        try writers[partial].interface.writeAll("Host: x\r\n\r\n");
-        try writers[partial].interface.flush();
-        const half = readResp(&readers[partial].interface, &out);
-        try testing.expect(std.mem.startsWith(u8, half, "HTTP/1.1 200 OK"));
-        try testing.expect(std.mem.indexOf(u8, half, "connection: close") != null);
-    }
+    // After /slow is answered: an evented worker must not have stopped by then.
+    try io.sleep(.fromMilliseconds(400), .awake);
+    try writers[partial].interface.writeAll("Host: x\r\n\r\n");
+    try writers[partial].interface.flush();
+    const half = readResp(&readers[partial].interface, &out);
+    try testing.expect(std.mem.startsWith(u8, half, "HTTP/1.1 200 OK"));
+    try testing.expect(std.mem.indexOf(u8, half, "connection: close") != null);
     const last = readResp(&readers[busy].interface, &out);
     try testing.expect(std.mem.startsWith(u8, last, "HTTP/1.1 200 OK"));
     try testing.expect(std.mem.indexOf(u8, last, "connection: close") != null);
@@ -8642,6 +8651,183 @@ test "a shutdown ends connections that wait for a request, and answers running o
 test "a shutdown ends connections that wait for a request, and answers running ones last (evented)" {
     if (!evented_supported) return error.SkipZigTest;
     try testShutdownEndsIdle(true, false, 18621);
+}
+
+
+/// Serves the test app on `port` in a thread of its own until `stop`.
+const ShutdownBench = struct {
+    threaded: Io.Threaded,
+    db: Db = .{ .msg = "pong" },
+    app: TestApp,
+    thread: std.Thread = undefined,
+    joined: bool = false,
+    port: u16,
+
+    fn init(b: *ShutdownBench, port: u16, opts: Options) !void {
+        b.* = .{ .threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited }), .app = undefined, .port = port };
+        errdefer b.threaded.deinit();
+        b.app = try TestApp.init(testing.allocator, &b.db, opts);
+    }
+
+    fn start(b: *ShutdownBench, evented: bool) !void {
+        const Serve = struct {
+            fn run(a: *TestApp, i: Io, p: u16, ev: bool) void {
+                const addr: net.IpAddress = .{ .ip4 = .loopback(p) };
+                if (ev) a.serveEvented(i, addr, .{ .workers = 2 }) catch |e| std.debug.panic("serveEvented: {t}", .{e}) else a.serve(i, addr) catch |e| std.debug.panic("serve: {t}", .{e});
+            }
+        };
+        b.thread = try std.Thread.spawn(.{}, Serve.run, .{ &b.app, b.threaded.io(), b.port, evented });
+        sevWaitListening(b.port, 50);
+    }
+
+    fn join(b: *ShutdownBench) void {
+        if (b.joined) return;
+        b.app.requestShutdown(b.threaded.io());
+        b.thread.join();
+        b.joined = true;
+    }
+
+    fn deinit(b: *ShutdownBench) void {
+        b.join();
+        b.app.deinit();
+        b.threaded.deinit();
+    }
+};
+
+var big_body: [8 << 20]u8 = undefined;
+fn bigBodyHandler() Response {
+    return Response.text(&big_body);
+}
+
+/// A shutdown while a large response is on its way to a slow reader: the reader
+/// gets all of it, and then the connection closes.
+fn testShutdownFinishesWrites(evented: bool, port: u16) !void {
+    @memset(&big_body, 'x');
+    var b: ShutdownBench = undefined;
+    try b.init(port, .{ .idle_timeout_ms = 60_000 });
+    defer b.deinit();
+    try b.app.get("/big", bigBodyHandler);
+    try b.start(evented);
+    const io = b.threaded.io();
+
+    var addr: net.IpAddress = .{ .ip4 = .loopback(port) };
+    var c = try addr.connect(io, .{ .mode = .stream });
+    defer c.close(io);
+    armRecvTimeout(c.socket.handle);
+    var wb: [256]u8 = undefined;
+    var w = c.writer(io, &wb);
+    try w.interface.writeAll("GET /big HTTP/1.1\r\nHost: x\r\n\r\n");
+    try w.interface.flush();
+    var rb: [64 * 1024]u8 = undefined;
+    var r = c.reader(io, &rb);
+    while (std.mem.indexOf(u8, r.interface.buffered(), "\r\n\r\n") == null) try r.interface.fillMore();
+    const he = std.mem.indexOf(u8, r.interface.buffered(), "\r\n\r\n").? + 4;
+    try testing.expectEqual(big_body.len, parseClen(r.interface.buffered()[0..he]));
+    r.interface.toss(he);
+    var got: usize = 0;
+    while (got < 64 * 1024) {
+        got += r.interface.buffered().len;
+        r.interface.toss(r.interface.buffered().len);
+        try r.interface.fillMore();
+    }
+
+    const t0 = nowNs(io);
+    b.app.requestShutdown(io);
+    try io.sleep(.fromMilliseconds(200), .awake);
+    while (true) {
+        got += r.interface.buffered().len;
+        r.interface.toss(r.interface.buffered().len);
+        r.interface.fillMore() catch break;
+    }
+    try testing.expectEqual(big_body.len, got);
+    b.join();
+    try testing.expect(nowNs(io) - t0 < 5 * std.time.ns_per_s);
+}
+
+test "a shutdown lets a response on its way finish (threaded)" {
+    try testShutdownFinishesWrites(false, 18623);
+}
+
+test "a shutdown lets a response on its way finish (evented)" {
+    if (!evented_supported) return error.SkipZigTest;
+    try testShutdownFinishesWrites(true, 18624);
+}
+
+/// A shutdown while the first of two complete pipelined requests runs, with half
+/// a third behind them: both complete ones are answered, the second as the last.
+fn testShutdownPipelined(evented: bool, port: u16) !void {
+    var b: ShutdownBench = undefined;
+    try b.init(port, .{ .idle_timeout_ms = 60_000 });
+    defer b.deinit();
+    try b.app.use(&slowMw);
+    try b.app.get("/ping", pingHandler);
+    try b.app.get("/slow", pingHandler);
+    try b.start(evented);
+    const io = b.threaded.io();
+
+    var addr: net.IpAddress = .{ .ip4 = .loopback(port) };
+    var c = try addr.connect(io, .{ .mode = .stream });
+    defer c.close(io);
+    armRecvTimeout(c.socket.handle);
+    var wb: [256]u8 = undefined;
+    var w = c.writer(io, &wb);
+    try w.interface.writeAll("GET /slow HTTP/1.1\r\nHost: x\r\n\r\nGET /ping HTTP/1.1\r\nHost: x\r\n\r\nGET /ping HTTP/1.1\r\nHo");
+    try w.interface.flush();
+    try io.sleep(.fromMilliseconds(100), .awake);
+    b.app.requestShutdown(io);
+
+    var rb: [4096]u8 = undefined;
+    var r = c.reader(io, &rb);
+    var out: [2048]u8 = undefined;
+    const first = readResp(&r.interface, &out);
+    try testing.expect(std.mem.startsWith(u8, first, "HTTP/1.1 200 OK"));
+    try testing.expect(std.mem.indexOf(u8, first, "connection: keep-alive") != null);
+    const second = readResp(&r.interface, &out);
+    try testing.expect(std.mem.startsWith(u8, second, "HTTP/1.1 200 OK"));
+    try testing.expect(std.mem.indexOf(u8, second, "connection: close") != null);
+    try testing.expect(std.mem.endsWith(u8, second, "pong"));
+    if (r.interface.peekByte()) |_| return error.TestUnexpectedResult else |_| {}
+    b.join();
+}
+
+test "a shutdown answers the complete pipelined requests (threaded)" {
+    try testShutdownPipelined(false, 18625);
+}
+
+test "a shutdown answers the complete pipelined requests (evented)" {
+    if (!evented_supported) return error.SkipZigTest;
+    try testShutdownPipelined(true, 18626);
+}
+
+test "tls: a record begun while waiting for a request has read_timeout_ms, not idle_timeout_ms" {
+    if (!build_options.tls) return error.SkipZigTest;
+    var threaded = Io.Threaded.init(testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = Db{ .msg = "pong" };
+    var app = try TestApp.init(testing.allocator, &db, .{ .read_timeout_ms = 500, .idle_timeout_ms = 60_000 });
+    defer app.deinit();
+    try app.get("/ping", pingHandler);
+    const port: u16 = 18627;
+    var loop_fut = try startTlsTestApp(io, &app, port, tls_fx.ec_pem);
+    defer {
+        app.requestShutdown(io);
+        loop_fut.await(io);
+    }
+
+    const c = try TlsTestClient.connect(io, port, .{});
+    defer c.deinit(io);
+    // A request first: the record then begins while the connection waits for the next.
+    try c.send("GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    var o: [1024]u8 = undefined;
+    try testing.expect(std.mem.startsWith(u8, readResp(c.reader(), &o), "HTTP/1.1 200 OK"));
+    // The header of an application data record of 256 bytes, and 10 of them.
+    const begun = [_]u8{ 0x17, 0x03, 0x03, 0x01, 0x00 } ++ @as([10]u8, @splat(0));
+    try c.sock_w.interface.writeAll(&begun);
+    try c.sock_w.interface.flush();
+    var got: [256]u8 = undefined;
+    const closed = try waitServerClose(io, c.stream.socket, &got);
+    try testing.expect(closed.ms < 1500);
 }
 
 /// A stream that never has anything, and counts how often it is asked.

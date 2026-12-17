@@ -634,6 +634,14 @@ pub const Session = struct {
         self.detach(st);
     }
 
+    /// Reset a handed-out stream from our side, such as one that may never end when the
+    /// server shuts down. Its handler finds out when it next sends.
+    pub fn cancel(self: *Session, st: *Stream) void {
+        self.reset(st, .cancel) catch {
+            self.broken = true;
+        };
+    }
+
     /// A handed-out stream for which there is nobody to run the handler.
     pub fn refuse(self: *Session, st: *Stream) void {
         self.queueReset(st.id, .refused_stream) catch {

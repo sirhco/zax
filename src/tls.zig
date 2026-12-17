@@ -455,6 +455,8 @@ pub const SocketReader = struct {
     received: bool = false,
     /// Cleared when bytes come: the connection is no longer waiting for a request.
     idle: ?*std.atomic.Value(bool) = null,
+    /// When bytes come, `deadline` becomes this from then on (see `TlsConn.recvFirst`).
+    then: ?Io.Timeout = null,
 
     pub const Last = enum { none, timeout, closed };
 
@@ -488,6 +490,10 @@ pub const SocketReader = struct {
         }
         self.received = true;
         if (self.idle) |f| f.store(false, .seq_cst);
+        if (self.then) |t| {
+            self.deadline = t.toDeadline(self.io);
+            self.then = null;
+        }
         return msg.data.len;
     }
 
@@ -570,6 +576,21 @@ pub const TlsConn = struct {
     /// (`.none` stays unbounded). `Timeout` only when the socket timed out;
     /// EOF, close_notify, and every TLS/socket error are `Closed`.
     pub fn recv(self: *TlsConn, buf: []u8, timeout: Io.Timeout) error{ Timeout, Closed }!usize {
+        self.reader.then = null;
+        return self.recvLoop(buf, timeout);
+    }
+
+    /// `recv` while waiting for a request: its first bytes may take `idle`, but a
+    /// record that has begun (now, or when bytes come) has to be complete within
+    /// `busy`, like a request head that has begun.
+    pub fn recvFirst(self: *TlsConn, buf: []u8, idle: Io.Timeout, busy: Io.Timeout) error{ Timeout, Closed }!usize {
+        const begun = self.reader.interface.end != self.reader.interface.seek;
+        self.reader.then = if (begun) null else busy;
+        defer self.reader.then = null;
+        return self.recvLoop(buf, if (begun) busy else idle);
+    }
+
+    fn recvLoop(self: *TlsConn, buf: []u8, timeout: Io.Timeout) error{ Timeout, Closed }!usize {
         self.reader.deadline = timeout.toDeadline(self.reader.io);
         self.reader.last = .none;
         self.reader.received = false;

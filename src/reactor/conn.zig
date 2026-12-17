@@ -170,6 +170,30 @@ pub fn realtimeSec() i64 {
     }
 }
 
+/// Whether `buf` starts with a request that will get a response: a complete one, or
+/// one that already fails (bad head, or a body too large even at the front of a read
+/// buffer of `cap` bytes). Never changes `buf` (a chunked body is checked on a copy
+/// from `gpa`). Shared by both backends.
+pub fn requestComplete(buf: []const u8, cap: usize, max_body_size: usize, gpa: std.mem.Allocator) bool {
+    if (buf.len == 0) return false;
+    var hs: [request.max_headers]Header = undefined;
+    var scan: usize = 0;
+    const p = parser.parseHeadFrom(buf, &hs, &scan) catch |e| return e != error.Incomplete;
+    const body = buf[p.head_len..];
+    switch (p.framing) {
+        .none => return true,
+        .length => |n| {
+            const buf_bound = cap - p.head_len;
+            const limit = if (max_body_size == 0) buf_bound else @min(max_body_size, buf_bound);
+            return n > limit or body.len >= n;
+        },
+        .chunked => {
+            const copy = gpa.dupe(u8, body) catch return true;
+            return chunked_mod.decodeInPlace(copy, max_body_size) != .incomplete;
+        },
+    }
+}
+
 pub const Conn = struct {
     /// Front bytes of `write_buf` reserved for a chunk's `<hexlen>\r\n` header so a
     /// producer chunk can be framed in place without shifting its data.
@@ -219,7 +243,8 @@ pub const Conn = struct {
     max_keep_alive_requests: usize = 100,
     /// Number of requests fully served on this connection so far.
     served: usize = 0,
-    /// Set when the server shuts down: the answer being made is the connection's last.
+    /// Set when the server shuts down: the answer being made is the connection's last,
+    /// unless a complete request is buffered behind it.
     stopping: ?*const std.atomic.Value(bool) = null,
     /// When true, `step` must close after the current write completes
     /// (used when a response overflowed the write buffer or was a stream).
@@ -692,24 +717,7 @@ pub const Conn = struct {
     /// mutates the buffer (a chunked body is checked on an arena copy, since a
     /// complete decode compacts in place).
     fn nextRequestComplete(self: *Conn) bool {
-        const buf = self.read_buf[self.r_start..self.r_end];
-        if (buf.len == 0) return false;
-        var hs: [request.max_headers]Header = undefined;
-        var scan: usize = 0;
-        const p = parser.parseHeadFrom(buf, &hs, &scan) catch |e| return e != error.Incomplete;
-        const body = buf[p.head_len..];
-        switch (p.framing) {
-            .none => return true,
-            .length => |n| {
-                const buf_bound = self.read_buf.len - p.head_len;
-                const limit = if (self.max_body_size == 0) buf_bound else @min(self.max_body_size, buf_bound);
-                return n > limit or body.len >= n;
-            },
-            .chunked => {
-                const copy = self.arena.allocator().dupe(u8, body) catch return true;
-                return chunked_mod.decodeInPlace(copy, self.max_body_size) != .incomplete;
-            },
-        }
+        return requestComplete(self.read_buf[self.r_start..self.r_end], self.read_buf.len, self.max_body_size, self.arena.allocator());
     }
 
     /// R6: half-close and enter `.lingering` with a fixed deadline. The
@@ -1014,7 +1022,11 @@ pub const Conn = struct {
                             const resp = d.dispatch(&p.request, self.arena);
                             // A response may demand a close (e.g. the R15 500).
                             persistent = persistent and !resp.close_connection;
-                            if (self.stopping) |s| persistent = persistent and !s.load(.acquire);
+                            // A shutdown: the last answer, unless another complete request
+                            // is buffered behind this one (it is answered too).
+                            if (self.stopping) |s| if (s.load(.acquire)) {
+                                persistent = persistent and self.nextRequestComplete();
+                            };
                             if (resp.close_connection) self.linger_after_write = true; // R6
 
                             // R10: report what write_buf now holds, not what the

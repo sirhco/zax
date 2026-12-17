@@ -30,12 +30,14 @@ In this repository the context must be the root, as above: built from
 - **Stop on SIGTERM.** When Cloud Run stops an instance (scaling down, a new revision), it
   sends SIGTERM and kills the instance 10 seconds later. zax installs no signal handler of its
   own; call `requestShutdown` from one, as the example's `stopOnSignals` does. The serve
-  function then stops accepting, answers the requests that run (each as the last one of its
-  connection, with `connection: close`), closes connections that wait for a request, and
-  returns. A request that takes longer than the 10 seconds is cut off when the instance is
-  killed, and so is a WebSocket session or a stream that is still open: end those yourself
-  when the shutdown starts. The evented backend does not wait for requests whose bytes are
-  still coming in.
+  function then stops accepting and closes connections that wait for a request. It answers
+  the requests that run or are still coming in, and complete requests pipelined behind them,
+  the last one of each connection with `connection: close`; it finishes responses that are
+  on their way, and returns. HTTP/2 connections get a GOAWAY and end once their streams have.
+  A request that takes longer than the 10 seconds is cut off when the instance is killed.
+  The evented backend closes WebSocket sessions and streams of unknown length (such as SSE)
+  when the shutdown starts; on the threaded backend they hold it up until they end, so end
+  those yourself when the shutdown starts.
 
 - **Avoid paths that end in `z`**, such as `/healthz`: Cloud Run answers those itself with a
   404, and they never reach the container. Use `/health`.

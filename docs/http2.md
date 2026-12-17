@@ -89,8 +89,9 @@ Limits and timeouts are the same, and a connection needs no thread. These points
   HTTP/1.1 ([details](evented-backend.md#streaming)); otherwise the answer is a 500. Use
   `streamPull` and `ssePull`.
 - `stream_repoll_ms` and `stream_idle_timeout_ms` come from `EventedOptions`.
-- `requestShutdown` does not wait: clients get a GOAWAY and what the network takes at
-  once, then the connections are closed.
+- On `requestShutdown`, clients get a GOAWAY and the streams that are open are answered,
+  as on the threaded backend, except streams of unknown length (`streamPull` without a
+  length, `ssePull`), which may never end: those are reset.
 - An idle connection needs about 17 KB, or 20 to 32 KB with TLS (measured on Linux with the
   default buffer sizes); after bursts of 100 requests it was 25 to 55 KB, however many there
   were. One whose client does not keep up with its responses has an output buffer of 64 KB

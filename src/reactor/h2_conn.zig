@@ -187,6 +187,20 @@ pub const Conn = struct {
         _ = self.write(t, &turn);
     }
 
+    /// The server shuts down: GOAWAY, and a stream of unknown length, which may never
+    /// end, is reset. The others are answered; then the connection ends. Called at each
+    /// step while the shutdown lasts.
+    pub fn stop(self: *Conn) void {
+        self.session.goAway();
+        var some = false;
+        for (self.session.streams.items) |st| {
+            if (!st.eager or st.aborted) continue;
+            self.session.cancel(st);
+            some = true;
+        }
+        if (some) self.reap();
+    }
+
     /// Only what must still be said goes out.
     fn end(self: *Conn) void {
         self.ending = monotonicNow() + drain_ms * ms;
