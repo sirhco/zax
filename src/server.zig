@@ -8660,6 +8660,7 @@ const ShutdownBench = struct {
     db: Db = .{ .msg = "pong" },
     app: TestApp,
     thread: std.Thread = undefined,
+    started: bool = false,
     joined: bool = false,
     port: u16,
 
@@ -8677,11 +8678,12 @@ const ShutdownBench = struct {
             }
         };
         b.thread = try std.Thread.spawn(.{}, Serve.run, .{ &b.app, b.threaded.io(), b.port, evented });
+        b.started = true;
         sevWaitListening(b.port, 50);
     }
 
     fn join(b: *ShutdownBench) void {
-        if (b.joined) return;
+        if (!b.started or b.joined) return;
         b.app.requestShutdown(b.threaded.io());
         b.thread.join();
         b.joined = true;

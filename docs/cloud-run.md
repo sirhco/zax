@@ -34,7 +34,8 @@ In this repository the context must be the root, as above: built from
   the requests that run or are still coming in, and complete requests pipelined behind them,
   the last one of each connection with `connection: close`; it finishes responses that are
   on their way, and returns. HTTP/2 connections get a GOAWAY and end once their streams have.
-  A request that takes longer than the 10 seconds is cut off when the instance is killed.
+  A request that takes longer than the 10 seconds, or a large response to a slow client, is cut
+  off when the instance is killed.
   The evented backend closes WebSocket sessions and streams of unknown length (such as SSE)
   when the shutdown starts; on the threaded backend they hold it up until they end, so end
   those yourself when the shutdown starts.

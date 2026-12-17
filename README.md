@@ -641,7 +641,8 @@ first route, and a server that merges slashes resolves that to `admin/x`.
   arriving; the last answer of each says `connection: close`, after any complete
   pipelined requests. HTTP/2 connections get a GOAWAY. On the threaded backend,
   WebSocket sessions and open streams are awaited until they end; the evented
-  backend closes them, and streams of unknown length, at once.
+  backend closes WebSocket sessions and streams of unknown length (such as SSE)
+  at once, and finishes the others.
 
 ## HTTPS
 

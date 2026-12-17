@@ -797,8 +797,8 @@ pub const Worker = struct {
                 // to wait for the end of the stream, and must not wake the worker.
                 // R7: after the peer's EOF no hup would come to reap it, so it
                 // closes at once (Conn does not park then, but be safe). Draining: a
-                // stream that waits for its producer may never end; it closes too.
-                if (c.peer_eof or self.draining) {
+                // stream of unknown length may never end; it closes too.
+                if (c.peer_eof or (self.draining and endless(c))) {
                     self.closeSlot(slot_idx, fd);
                     return;
                 }
@@ -1010,6 +1010,7 @@ pub const Worker = struct {
             if (!self.accept_paused) self.poller.del(self.listen_fd);
             closeFd(self.listen_fd);
             self.listen_fd = -1;
+            if (self.listeners) |group| _ = group.fetchSub(1, .acq_rel);
         }
         // Never again: `resumeAccept` also refuses during a shutdown.
         self.accept_paused = true;
@@ -1021,7 +1022,7 @@ pub const Worker = struct {
                 self.closeWsSlot(i, fd);
             } else if (slot.h2 != null) {
                 self.stepH2(i, fd);
-            } else if (slot.handshaking() or slot.parked or slot.conn.state == .streaming or endless(&slot.conn) or self.waitsForRequest(i)) {
+            } else if (slot.handshaking() or endless(&slot.conn) or self.waitsForRequest(i)) {
                 self.closeSlot(i, fd);
             }
         }
